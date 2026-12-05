@@ -356,8 +356,18 @@ fn build() -> OwnedGrammar {
     g.production(statement, [preproc_dir]);
 
     // 2. Macro-call / macro-label head at start of line (`ENTRY(ironoak_parse):` or `SYM_FUNC_START(foo)`)
-    g.production(label, [macro_call_open, opt_expr_list, rparen, colon]);
-    g.production(macro_invocation, [macro_call_open, opt_expr_list, rparen]);
+    let macro_arg = g.nonterminal("macro_arg", false);
+    let macro_arg_list = g.nonterminal("macro_arg_list", false);
+    let opt_macro_args = g.nonterminal("opt_macro_args", false);
+    g.production(opt_macro_args, []);
+    g.production(opt_macro_args, [macro_arg_list]);
+    g.production(macro_arg_list, [macro_arg]);
+    g.production(macro_arg_list, [macro_arg_list, comma, macro_arg]);
+    g.production(macro_arg, [expr]);
+    g.production(macro_arg, [dollar, expr]);
+    g.production(macro_arg, [word_ident, lparen, opt_macro_args, rparen]);
+    g.production(label, [macro_call_open, opt_macro_args, rparen, colon]);
+    g.production(macro_invocation, [macro_call_open, opt_macro_args, rparen]);
     g.production(statement, [macro_invocation]);
 
     // 3. Standard labels (`foo:`, `.Lbar:`, `1:`, `lock:`, `ptr:`)

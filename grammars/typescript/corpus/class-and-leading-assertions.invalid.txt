@@ -21,7 +21,6 @@
 /* Malformed: missing keyof operand */ const invalid = value as & keyof;
 /* Malformed: missing chained assertion target */ const invalid = value as | A as;
 /* ValidTS unsupported: trailing implements comma; native syntax-only acceptance */ const unsupported = class implements Contract, {};
-/* ValidTS unsupported: generic class expression */ const unsupported = class Named<T> implements Contract {};
 /* ValidTS unsupported: decorated definite field initializer; native syntax-only acceptance */ class Unsupported { @dec field!: Item = source; }
 /* ValidTS unsupported: async definite field */ class Unsupported { @dec async!: Item; }
 /* ValidTS unsupported: union after leading intersection */ const unsupported = value as & A | B;

@@ -16,7 +16,6 @@
 /* Malformed: missing class closing brace */ const invalid = class Named extends Base { constructor() { super(); }
 /* ValidTS unsupported: generic generator method */ const unsupported = { *values<T>(value: T): T { return value; } };
 /* ValidTS unsupported: generic async method */ const unsupported = { async load<T>(value: T): T { return value; } };
-/* ValidTS unsupported: generic class expression */ const unsupported = class Named<T> extends Base<T> {};
 /* Malformed: missing qualified implements name */ const invalid = class extends Base implements api. {};
 /* ValidTS unsupported: bodyless async generator; native parse-only acceptance */ const o={async *[key]()};
 /* ValidTS unsupported: empty heritage; native parse-only acceptance */ const C=class extends {};

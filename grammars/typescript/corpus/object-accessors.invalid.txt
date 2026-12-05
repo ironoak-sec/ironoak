@@ -13,11 +13,5 @@
 /* ValidTS unsupported: getter parameter accepted by syntax-only parsing */ const unsupported = { get value(arg) {} };
 /* ValidTS unsupported: multiple setter parameters accepted by syntax-only parsing */ const unsupported = { set value(first, second) {} };
 /* ValidTS unsupported: setter return type accepted by syntax-only parsing */ const unsupported = { set value(value): void {} };
-/* ValidTS unsupported: quoted getter key */ const unsupported = { get 'value'() {} };
-/* ValidTS unsupported: quoted setter key */ const unsupported = { set 'value'(value) {} };
-/* ValidTS unsupported: computed getter key */ const unsupported = { get [keys.value]() {} };
-/* ValidTS unsupported: computed setter key */ const unsupported = { set [keys.value](value) {} };
 /* ValidTS unsupported: numeric getter key */ const unsupported = { get 0() {} };
 /* ValidTS unsupported: numeric setter key */ const unsupported = { set 0(value) {} };
-/* ValidTS unsupported: unchanged quoted class getter key */ class Unsupported { get 'value'() {} }
-/* ValidTS unsupported: unchanged computed class setter key */ class Unsupported { set [keys.value](value) {} }

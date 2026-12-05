@@ -11,4 +11,3 @@ export default enabled ? config : ;
 export default base + ;
 export default config satisfies ;
 export type { Config as };
-export default class Generic<T> {};

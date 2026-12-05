@@ -293,12 +293,13 @@ fn build() -> OwnedGrammar {
         Regex::Bytes(vec![(0, b'\n' - 1), (b'\n' + 1, 255)]).zero_or_more(),
     ]);
     let not_star = Regex::choice([Regex::range(0, b'*' - 1), Regex::range(b'*' + 1, 0xff)]);
-    let not_slash = Regex::choice([Regex::range(0, b'/' - 1), Regex::range(b'/' + 1, 0xff)]);
+    let not_star_or_slash =
+        Regex::Bytes(vec![(0, b'*' - 1), (b'*' + 1, b'/' - 1), (b'/' + 1, 0xff)]);
     let block_comment = Regex::sequence([
         Regex::literal("/*"),
         Regex::choice([
             not_star,
-            Regex::sequence([Regex::byte(b'*').one_or_more(), not_slash]),
+            Regex::sequence([Regex::byte(b'*').one_or_more(), not_star_or_slash]),
         ])
         .zero_or_more(),
         Regex::byte(b'*').one_or_more(),
@@ -850,6 +851,7 @@ fn build() -> OwnedGrammar {
     b.production(member, [modifiers, field_decl]);
     b.production(member, [modifiers, method_decl]);
     b.production(member, [modifiers, type_params, method_decl]);
+    b.production(member, [modifiers, type_params, annotations, method_decl]);
     b.production(member, [modifiers, constructor_decl]);
     b.production(member, [modifiers, type_params, constructor_decl]);
     b.production(member, [modifiers, class_decl]);
@@ -1263,6 +1265,8 @@ fn build() -> OwnedGrammar {
     b.production(non_expr_cast_ty, [annotations, unann_ty, cast_bounds]);
     b.production(unary_not_pm, [lp, non_expr_cast_ty, rp, unary_not_pm]);
     b.production(unary_not_pm, [lp, expr, rp, unary_not_pm]);
+    b.production(assignment, [lp, non_expr_cast_ty, rp, lambda]);
+    b.production(assignment, [lp, expr, rp, lambda]);
 
     // Postfix expressions (keep `qualified.id` inside `qualified` to prevent `.` conflicts).
     let p_postfix_qual = b.production_id(postfix, [qualified]);
@@ -1341,6 +1345,8 @@ fn build() -> OwnedGrammar {
     b.production(primary, [this_kw]);
     b.production(primary, [super_kw]);
     b.production(primary, [record_kw]);
+    b.production(primary, [module_kw]);
+    b.production(primary, [open_kw]);
     b.production(primary, [number]);
     b.production(primary, [string]);
     b.production(primary, [character]);
@@ -1404,6 +1410,8 @@ fn build() -> OwnedGrammar {
     b.production(stmt_expr, [s_assign]);
     b.production(s_assign, [s_cond]);
     b.production(s_assign, [lambda]);
+    b.production(s_assign, [lp, non_expr_cast_ty, rp, lambda]);
+    b.production(s_assign, [lp, expr, rp, lambda]);
     for aop in [
         assign, plus_eq, minus_eq, star_eq, slash_eq, percent_eq, amp_eq, pipe_eq, caret_eq,
         shl_eq, shr_eq, ushr_eq,
@@ -1488,6 +1496,8 @@ fn build() -> OwnedGrammar {
     b.production(s_primary, [this_kw]);
     b.production(s_primary, [super_kw]);
     b.production(s_primary, [record_kw]);
+    b.production(s_primary, [module_kw]);
+    b.production(s_primary, [open_kw]);
     b.production(s_primary, [number]);
     b.production(s_primary, [string]);
     b.production(s_primary, [character]);

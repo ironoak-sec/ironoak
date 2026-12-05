@@ -26,4 +26,3 @@
 /* Malformed: missing async loop closing parenthesis */ async function invalid() { for await (var value of source {} }
 /* Malformed: missing async loop body */ async function invalid() { for await (const value of source) }
 /* Malformed: missing async loop else body */ async function invalid() { for await (const value of source) if (ok) use(value); else }
-/* ValidTS unsupported: bare async loop binding */ async function unsupported() { for await (value of source) {} }

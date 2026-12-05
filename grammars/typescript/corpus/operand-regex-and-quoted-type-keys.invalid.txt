@@ -18,4 +18,3 @@
 /* Malformed: initializer is not a type property */ interface Invalid { 'x-y' = value; }
 /* ValidTS unsupported: non-ASCII flag; native parse-only acceptance */ const unsupported = /flags/é;
 /* ValidTS unsupported: quoted type method */ interface Unsupported { 'method'(): void; }
-/* ValidTS unsupported: numeric type property */ type Unsupported = { 0: string; };

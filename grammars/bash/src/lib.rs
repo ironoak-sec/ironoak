@@ -2209,6 +2209,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     );
     g.production(case_patterns, [word, case_pattern_tail]);
     g.production(case_patterns, [case_reserved_word, case_pattern_tail]);
+    g.production(
+        case_patterns,
+        [assignment_open, word_tail, case_pattern_tail],
+    );
     g.production(case_pattern_tail, [optspace, case_pattern_next]);
     g.production(
         case_pattern_tail,
@@ -2219,6 +2223,16 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(
         case_pattern_next,
         [pipe, optspace, case_reserved_word, case_pattern_tail],
+    );
+    g.production(
+        case_pattern_next,
+        [
+            pipe,
+            optspace,
+            assignment_open,
+            word_tail,
+            case_pattern_tail,
+        ],
     );
     g.production(case_pattern, [case_patterns]);
     g.production(case_pattern, [left_paren, optspace, case_patterns]);
@@ -2247,6 +2261,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             .chain([test_equal, test_not_equal, test_less, test_greater])
     {
         g.production(test_atom, [test_operand, token, linebreak, word, linebreak]);
+        g.production(test_atom, [test_operand, token, linebreak, bang, linebreak]);
     }
     g.production(
         test_atom,

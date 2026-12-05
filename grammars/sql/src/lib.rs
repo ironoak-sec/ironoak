@@ -157,6 +157,13 @@ fn build() -> OwnedGrammar {
     let kchar = token(&mut g, "char_type", ci("char"));
     let kblob = token(&mut g, "blob_type", ci("blob"));
     let kdatetime = token(&mut g, "datetime_type", ci("datetime"));
+    let kfloat = token(
+        &mut g,
+        "float_type",
+        Regex::choice([ci("float"), ci("double")]),
+    );
+    let krename = token(&mut g, "rename", ci("rename"));
+    let kcollate = token(&mut g, "collate", ci("collate"));
     let knumeric = token(
         &mut g,
         "numeric_type",
@@ -175,6 +182,8 @@ fn build() -> OwnedGrammar {
     let lte = token(&mut g, "<=", Regex::literal("<="));
     let gte = token(&mut g, ">=", Regex::literal(">="));
     let concat = token(&mut g, "||", Regex::literal("||"));
+    let coloncolon = token(&mut g, "::", Regex::literal("::"));
+    let tilde = token(&mut g, "~", Regex::literal("~"));
     let eq = token(&mut g, "=", Regex::literal("="));
     let lt = token(&mut g, "<", Regex::literal("<"));
     let gt = token(&mut g, ">", Regex::literal(">"));
@@ -562,7 +571,7 @@ fn build() -> OwnedGrammar {
     g.production(reference_action, [kon, kupdate, kset, kdefault]);
 
     for t in [
-        kint, ktext, kbool_type, ktimestamp, knumeric, knvarchar, kdatetime,
+        kint, ktext, kbool_type, ktimestamp, knumeric, knvarchar, kdatetime, kfloat,
     ] {
         g.production(data_type, [t]);
     }
@@ -659,6 +668,43 @@ fn build() -> OwnedGrammar {
         alter_table_stmt,
         [kalter, ktable, qualified_name, kadd, table_constraint],
     );
+    g.production(
+        alter_table_stmt,
+        [kalter, ktable, qualified_name, krename, kto, qualified_name],
+    );
+    g.production(
+        alter_table_stmt,
+        [
+            kalter,
+            ktable,
+            qualified_name,
+            krename,
+            kcolumn,
+            id,
+            kto,
+            id,
+        ],
+    );
+    g.production(
+        alter_table_stmt,
+        [kalter, ktable, qualified_name, krename, id, kto, id],
+    );
+    g.production(
+        alter_table_stmt,
+        [
+            kalter,
+            ktable,
+            qualified_name,
+            kdrop,
+            kcolumn,
+            opt_if_exists,
+            id,
+        ],
+    );
+    g.production(
+        alter_table_stmt,
+        [kalter, ktable, qualified_name, kdrop, opt_if_exists, id],
+    );
     g.production(pragma_stmt, [kpragma, id, eq, expr]);
     g.production(pragma_stmt, [kpragma, id, lp, expr, rp]);
     g.production(index_columns, [id]);
@@ -724,11 +770,13 @@ fn build() -> OwnedGrammar {
     }
     g.production(unary, [primary]);
     g.production(unary, [unary_op, unary]);
-    for op in [plus, minus] {
+    for op in [plus, minus, tilde] {
         g.production(unary_op, [op]);
     }
 
     g.production(primary, [column_ref]);
+    g.production(primary, [primary, coloncolon, data_type]);
+    g.production(primary, [primary, kcollate, id]);
     g.production(primary, [number]);
     g.production(primary, [string]);
     g.production(primary, [ktrue]);
@@ -824,7 +872,7 @@ fn number_pattern() -> Regex {
 fn single_quoted_string() -> Regex {
     let escaped_quote = Regex::literal("''");
     Regex::sequence([
-        Regex::bytes(b"nN").optional(),
+        Regex::bytes(b"nNxX").optional(),
         Regex::byte(b'\''),
         Regex::choice([escaped_quote, not_bytes(b"'\r\n")]).zero_or_more(),
         Regex::byte(b'\''),

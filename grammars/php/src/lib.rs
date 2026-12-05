@@ -419,13 +419,18 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
         ]),
     );
     let not_star = Regex::Bytes(vec![(0, b'*' - 1), (b'*' + 1, 255)]);
-    let not_slash = Regex::Bytes(vec![(0, b'/' - 1), (b'/' + 1, 255)]);
+    let not_star_or_slash =
+        Regex::Bytes(vec![(0, b'*' - 1), (b'*' + 1, b'/' - 1), (b'/' + 1, 255)]);
     let stars = Regex::byte(b'*').one_or_more();
     g.skip(
         "block_comment",
         Regex::sequence([
             Regex::literal("/*"),
-            Regex::choice([not_star, Regex::sequence([stars.clone(), not_slash])]).zero_or_more(),
+            Regex::choice([
+                not_star,
+                Regex::sequence([stars.clone(), not_star_or_slash]),
+            ])
+            .zero_or_more(),
             stars,
             Regex::byte(b'/'),
         ]),

@@ -1276,6 +1276,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(stmt, [statement_attributes, static_item]);
     g.production(stmt, [extern_crate_item]);
     g.production(stmt, [extern_block_item]);
+    g.production(stmt, [module_item]);
     g.production(stmt, [macro_rules_definition]);
     let block_function = g.nonterminal("block_function_item", true);
     g.production(stmt, [block_function]);
@@ -1311,6 +1312,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(attributed_stmt, [statement_attributes, impl_item]);
     g.production(attributed_stmt, [statement_attributes, use_item]);
     g.production(attributed_stmt, [statement_attributes, alias_item]);
+    g.production(attributed_stmt, [statement_attributes, module_item]);
     g.production(attributed_stmt, [statement_attributes, block_function]);
     g.production(attributed_stmt, [statement_attributes, if_statement]);
     g.production(attributed_stmt, [statement_attributes, if_expr]);
@@ -1526,7 +1528,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         [outer_attribute, struct_pattern_field],
     );
     g.production(struct_pattern_rest, [range]);
-    g.production(full_range, [range]);
+    let p_full_range = g.production_id(full_range, [range]);
+    let mut expr_andand_shifts = Vec::new();
     // A body brace must not become a struct literal in an unparenthesized condition.
     let shift_expr = g.nonterminal("shift_expression", false);
     let shift_tail = g.nonterminal("shift_expression_tail", false);
@@ -1665,9 +1668,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         if expression == expr {
             g.production(prefix_range_node, [range, block]);
         }
+        let mut range_from_reduces = vec![p_full_range];
         for endpoint in [add, additive_tail] {
             g.production(prefix_range_node, [range, endpoint]);
-            g.production(comparison, [endpoint, range]);
+            range_from_reduces.push(g.production_id(comparison, [endpoint, range]));
             if expression == expr {
                 g.production(comparison, [endpoint, range, block]);
                 g.production(comparison, [endpoint, inclusive_range, block]);
@@ -1734,6 +1738,20 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(prefix, [amp, mut_kw, prefix]);
         g.production(prefix, [amp, raw_kw, const_kw, prefix]);
         g.production(prefix, [amp, raw_kw, mut_kw, prefix]);
+        let andand_shifts = [
+            g.production_id(prefix, [andand, prefix]),
+            g.production_id(prefix, [andand, mut_kw, prefix]),
+            g.production_id(prefix, [andand, raw_kw, const_kw, prefix]),
+            g.production_id(prefix, [andand, raw_kw, mut_kw, prefix]),
+        ];
+        for &reduce_rule in &range_from_reduces {
+            for shift_rule in andand_shifts {
+                g.commit_shift(reduce_rule, shift_rule, andand);
+            }
+        }
+        if expression == expr {
+            expr_andand_shifts.extend_from_slice(&andand_shifts);
+        }
         g.production(suffix, [atom]);
         g.production(suffix, [suffix, args]);
         g.production(suffix, [suffix, dot, ident, path_sep, type_arguments, args]);
@@ -1856,6 +1874,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(block_postfix_base, [unsafe_block]);
     g.production(block_postfix_base, [const_block]);
     g.production(block_postfix_base, [try_block]);
+    g.production(block_postfix_base, [gen_block]);
+    g.production(block_postfix_base, [if_expr]);
+    g.production(block_postfix_base, [loop_expr]);
+    g.production(block_postfix_base, [while_expr]);
+    g.production(block_postfix_base, [for_expr]);
     let top_assign = g.nonterminal("top_assign", false);
     let top_or = g.nonterminal("top_or", false);
     let top_and = g.nonterminal("top_and", false);
@@ -1989,7 +2012,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(s_prefix_range, [range, add_tail]);
         g.production(s_prefix_range, [range, block]);
         for endpoint in [s_add, s_add_tail] {
-            g.production(s_compare, [endpoint, range]);
+            let p_s_range_from = g.production_id(s_compare, [endpoint, range]);
+            for &shift_rule in &expr_andand_shifts {
+                g.commit_shift(p_s_range_from, shift_rule, andand);
+            }
             g.production(s_compare, [endpoint, range, block]);
             g.production(s_compare, [endpoint, inclusive_range, block]);
             for end in [additive, add_tail] {
@@ -2081,12 +2107,15 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(s_cast_tail, [s_unary, as_kw, cast_type]);
         g.production(s_cast_tail, [s_cast_tail, as_kw, cast_type]);
         g.production(s_unary, [s_postfix]);
-        for op in [minus, bang, star, amp] {
+        for op in [minus, bang, star, amp, andand] {
             g.production(s_unary, [op, unary]);
         }
         g.production(s_unary, [amp, mut_kw, unary]);
         g.production(s_unary, [amp, raw_kw, const_kw, unary]);
         g.production(s_unary, [amp, raw_kw, mut_kw, unary]);
+        g.production(s_unary, [andand, mut_kw, unary]);
+        g.production(s_unary, [andand, raw_kw, const_kw, unary]);
+        g.production(s_unary, [andand, raw_kw, mut_kw, unary]);
         if is_block {
             g.production(s_postfix, [s_primary]);
             // A bare match, block, or brace macro ends before a following call or array expression.
@@ -2242,7 +2271,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     );
     g.production(struct_expr_field, [ident]);
     g.production(struct_expr_field, [ident, colon, expr]);
+    g.production(struct_expr_field, [ident, colon, block]);
     g.production(struct_expr_field, [integer, colon, expr]);
+    g.production(struct_expr_field, [integer, colon, block]);
     g.production(struct_expr_field, [struct_expr_field_attributes, ident]);
     g.production(
         struct_expr_field,
@@ -2250,7 +2281,15 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     );
     g.production(
         struct_expr_field,
+        [struct_expr_field_attributes, ident, colon, block],
+    );
+    g.production(
+        struct_expr_field,
         [struct_expr_field_attributes, integer, colon, expr],
+    );
+    g.production(
+        struct_expr_field,
+        [struct_expr_field_attributes, integer, colon, block],
     );
     g.production(struct_update, [range, expr]);
     let tuple_elem = g.nonterminal("tuple_element", false);
@@ -2327,7 +2366,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         );
     }
     for repeat in [star, plus, question] {
-        for separator in [comma, semi] {
+        for separator in [
+            comma, semi, path_sep, pipe, colon, dot, slash, minus, arrow, fat_arrow,
+        ] {
             g.production(
                 macro_matcher_repetition,
                 [dollar, lp, macro_matcher_nonempty, rp, separator, repeat],
@@ -3022,10 +3063,14 @@ fn nested_block_comment(depth: usize) -> Regex {
     ]);
     let mut comment = {
         let not_star = Regex::Bytes(vec![(0, b'*' - 1), (b'*' + 1, 255)]);
-        let not_slash = Regex::Bytes(vec![(0, b'/' - 1), (b'/' + 1, 255)]);
+        let not_star_or_slash =
+            Regex::Bytes(vec![(0, b'*' - 1), (b'*' + 1, b'/' - 1), (b'/' + 1, 255)]);
         let stars = Regex::byte(b'*').one_or_more();
-        let body =
-            Regex::choice([not_star, Regex::sequence([stars.clone(), not_slash])]).zero_or_more();
+        let body = Regex::choice([
+            not_star,
+            Regex::sequence([stars.clone(), not_star_or_slash]),
+        ])
+        .zero_or_more();
         Regex::sequence([Regex::literal("/*"), body, stars, Regex::byte(b'/')])
     };
     for _ in 1..depth {

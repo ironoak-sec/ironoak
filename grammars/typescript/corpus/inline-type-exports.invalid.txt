@@ -16,7 +16,6 @@ export { type Item = Value };
 export { type * } from './types';
 export type { Item as };
 export type { Item as Value } from;
-export type * from './types';
 export { type type };
 export { type type as Value };
 export { type as as Value };

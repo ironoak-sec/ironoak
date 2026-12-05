@@ -17,5 +17,4 @@
 /* Malformed: unclosed return class */ function invalid() { return /[abc/; }
 /* Malformed: incomplete return comment is not a regex */ function invalid() { return /*abc/; }
 /* Malformed: adjacent as belongs to flags */ function invalid() { return /plain/as Pattern; }
-/* ValidTS unsupported: async binding identifier */ const async = value;
 /* ValidTS unsupported: optional untyped async field initializer */ class Unsupported { async? = true; }

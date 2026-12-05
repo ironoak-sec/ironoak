@@ -10,7 +10,6 @@ type Invalid = api.is.;
 class Invalid { is?: Item = ; }
 function invalid(value: unknown): value is ;
 const invalid = ({ is: true };
-const is = value;
 const shorthand = { is };
 const { is } = source;
 function unsupported(is: Item) {}

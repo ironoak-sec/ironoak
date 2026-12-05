@@ -22,5 +22,4 @@
 /* ValidTS unsupported: optional untyped contextual initializer */ class Unsupported { type? = value; }
 /* ValidTS unsupported: optional declared computed field */ class Unsupported { declare [key]?: Item; }
 /* ValidTS unsupported: optional declared contextual field */ class Unsupported { declare type?: Item; }
-/* ValidTS unsupported: contextual class method */ class Unsupported { type(value: Item): Item { return value; } }
 /* Malformed: missing array parameter type */ const invalid = async <T>([value]:) => value;

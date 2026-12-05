@@ -72,7 +72,19 @@ fn build() -> OwnedGrammar {
         |word: &str| Regex::sequence([Regex::byte(b'#'), pp_gap.clone(), Regex::literal(word)]);
     let preproc_include_tok = token(&mut g, "include_directive", directive("include"));
     let preproc_define_tok = token(&mut g, "define_directive", directive("define"));
-    let preproc_error_tok = token(&mut g, "error_directive", directive("error"));
+    let preproc_error_tok = token(
+        &mut g,
+        "error_directive",
+        Regex::sequence([
+            Regex::byte(b'#'),
+            pp_gap.clone(),
+            Regex::choice([
+                Regex::literal("error"),
+                Regex::literal("warning"),
+                Regex::literal("line"),
+            ]),
+        ]),
+    );
     let preproc_if_tok = token(&mut g, "if_directive", directive("if"));
     let preproc_ifdef_tok = token(&mut g, "ifdef_directive", directive("ifdef"));
     let preproc_ifndef_tok = token(&mut g, "ifndef_directive", directive("ifndef"));
@@ -1713,6 +1725,8 @@ fn build() -> OwnedGrammar {
     g.production(init_value, [assign_expr]);
     g.production(init_value, [init_list]);
     g.production(init_list, [lb, rb]);
+    g.production(init_list, [lb, preproc_lines, rb]);
+    g.production(init_list, [lb, preproc_line, rb]);
     g.production(init_list, [lb, init_items, rb]);
     g.production(init_list, [lb, init_items, comma, rb]);
     g.production(init_items, [init_item]);

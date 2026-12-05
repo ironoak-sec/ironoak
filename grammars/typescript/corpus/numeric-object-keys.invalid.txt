@@ -10,8 +10,6 @@ const unclosedNested = { 11: { 12: value };
 const unclosedArray = [{ 13: value };
 consume({ 14: value );
 const arrow = item => ({ 15: });
-type NumericType = { 1: string; };
-interface NumericInterface { 2: number; }
 const numericMethod = { 5() { return 0; } };
 const numericGetter = { get 6() { return 0; } };
 const numericSetter = { set 7(value: number) {} };

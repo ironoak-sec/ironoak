@@ -77,13 +77,15 @@ fn run() -> Result<bool, Box<dyn Error>> {
         "json" => &["json"],
         "rust" => &["rs"],
         "typescript" => &["ts"],
-        "php" => &["php"],
+        "php" | "php_only" => &["php"],
         "bash" => &["sh", "bash"],
         "yaml" => &["yml", "yaml"],
         "dockerfile" => &["dockerfile"],
         "ruby" => &["rb"],
         "kotlin" => &["kt", "kts"],
         "swift" => &["swift"],
+        "asm" => &["s", "S", "asm"],
+        "hcl" => &["tf", "tfvars", "hcl"],
         _ => return Err("unsupported corpus extension".into()),
     };
     let mut extensions: Vec<String> = defaults

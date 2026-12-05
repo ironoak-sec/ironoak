@@ -29,8 +29,12 @@ fn build() -> OwnedGrammar {
         ..ironoak_grammar::Limits::default()
     });
 
-    let ws =
-        Regex::choice([Regex::bytes(b" \t\r\n\x0c"), Regex::literal("\u{feff}")]).one_or_more();
+    let ws = Regex::choice([
+        Regex::bytes(b" \t\r\n\x0c"),
+        Regex::literal("\u{feff}"),
+        Regex::literal("\u{00a0}"),
+    ])
+    .one_or_more();
     b.skip("whitespace", ws);
     let not_nl = Regex::Bytes(vec![(0x00, b'\n' - 1), (b'\n' + 1, 0xff)]);
     b.skip(
@@ -2485,9 +2489,13 @@ fn build() -> OwnedGrammar {
 
 fn ident() -> Regex {
     let cont = Regex::range(0x80, 0xbf);
-    // Exclude UTF-8 BOM (0xEF 0xBB 0xBF) so skipped BOM never merges with a leading keyword!
+    // Exclude UTF-8 BOM (0xEF 0xBB 0xBF) and NBSP (0xC2 0xA0) so skipped whitespace never merges with identifiers!
     let utf8_non_bom = Regex::choice([
-        Regex::sequence([Regex::range(0xc2, 0xdf), cont.clone()]),
+        Regex::sequence([
+            Regex::byte(0xc2),
+            Regex::Bytes(vec![(0x80, 0x9f), (0xa1, 0xbf)]),
+        ]),
+        Regex::sequence([Regex::range(0xc3, 0xdf), cont.clone()]),
         Regex::sequence([Regex::range(0xe0, 0xee), cont.clone(), cont.clone()]),
         Regex::sequence([
             Regex::byte(0xef),

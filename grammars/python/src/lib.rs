@@ -757,6 +757,7 @@ fn build() -> OwnedGrammar {
         paren_with_items,
         [named_expr, kas, target_elem, comma, with_items, comma],
     );
+    b.production(paren_with_items, [expr_or_star, comma, paren_with_items]);
     b.production(withnode, [kwith, with_items, colon, suite]);
     b.production(withnode, [kwith, with_items, comma, colon, suite]);
     b.production(

@@ -627,10 +627,19 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         Regex::sequence([Regex::literal("extends"), non_ident_after_kw.clone()]),
         Regex::sequence([Regex::literal("implements"), non_ident_after_kw.clone()]),
         Regex::sequence([Regex::literal("from"), non_ident_after_kw.clone()]),
-        Regex::sequence([Regex::literal("else"), non_ident_after_kw.clone()]),
         Regex::sequence([Regex::literal("catch"), non_ident_after_kw.clone()]),
-        Regex::sequence([Regex::literal("finally"), non_ident_after_kw]),
+        Regex::sequence([Regex::literal("finally"), non_ident_after_kw.clone()]),
     ]);
+    let nl_before_else = g.terminal(
+        "nl_before_else",
+        Regex::sequence([
+            Regex::bytes(b"\r\n"),
+            any_trivia.clone(),
+            Regex::literal("else"),
+            non_ident_after_kw,
+        ]),
+        false,
+    );
     let nl_before_gt_ascii = g.skip(
         "nl_before_gt_ascii",
         Regex::sequence([Regex::bytes(b"\r\n"), any_trivia.clone(), Regex::byte(b'>')]),
@@ -668,6 +677,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.set_token_modes(nl_before_gt_unicode, &[LexerMode::DEFAULT]);
     g.set_token_modes(nl_before_cont_ascii, &[LexerMode::DEFAULT]);
     g.set_token_modes(nl_before_cont_unicode, &[LexerMode::DEFAULT]);
+    g.set_token_modes(nl_before_else, &[LexerMode::DEFAULT]);
     g.set_token_modes(asi_nl, &[LexerMode::DEFAULT]);
     g.set_token_modes(restricted_nl, &[]);
 
@@ -695,6 +705,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.set_token_modes(nl_before_gt_unicode, &[LexerMode::DEFAULT]);
     g.set_token_modes(nl_before_cont_ascii, &[LexerMode::DEFAULT]);
     g.set_token_modes(nl_before_cont_unicode, &[LexerMode::DEFAULT]);
+    g.set_token_modes(nl_before_else, &[LexerMode::DEFAULT]);
     g.set_token_modes(asi_nl, &[LexerMode::DEFAULT]);
     g.set_token_modes(regex_lit, &[LexerMode::DEFAULT, template_expression_mode]);
     g.set_token_modes(regex_start, &[LexerMode::DEFAULT, template_expression_mode]);
@@ -801,6 +812,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.set_token_modes(nl_before_gt_unicode, &[LexerMode::DEFAULT]);
     g.set_token_modes(nl_before_cont_ascii, &[LexerMode::DEFAULT]);
     g.set_token_modes(nl_before_cont_unicode, &[LexerMode::DEFAULT]);
+    g.set_token_modes(nl_before_else, &[LexerMode::DEFAULT]);
     g.set_token_modes(asi_nl, &[LexerMode::DEFAULT]);
     g.set_token_modes(restricted_nl, &[restricted_operand_mode]);
     g.set_token_modes(html_close_comment, &[operand_mode, type_colon_mode]);
@@ -952,6 +964,15 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     );
     g.mode_action(
         LexerMode::DEFAULT,
+        nl_before_else,
+        ModeAction {
+            operation: MODE_SWITCH,
+            target: operand_mode.id(),
+        }
+        .with_prefix(1),
+    );
+    g.mode_action(
+        LexerMode::DEFAULT,
         nl_before_cont_unicode,
         ModeAction {
             operation: MODE_SWITCH,
@@ -1077,7 +1098,6 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         klet,
         kvar,
         kfunction,
-        kclass,
         kinterface,
         kenum,
         kexport,
@@ -1298,6 +1318,15 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     );
     g.mode_action(
         jsx_expr_mode,
+        nl_before_else,
+        ModeAction {
+            operation: MODE_SWITCH,
+            target: jsx_expr_operand_mode.id(),
+        }
+        .with_prefix(1),
+    );
+    g.mode_action(
+        jsx_expr_mode,
         nl_before_cont_unicode,
         ModeAction {
             operation: MODE_SWITCH,
@@ -1379,7 +1408,6 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         klet,
         kvar,
         kfunction,
-        kclass,
         kinterface,
         kenum,
         kexport,
@@ -2351,6 +2379,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         kmodule,
         kusing,
         kis,
+        kreadonly,
         kof,
         ktype,
         kmeta,
@@ -2534,6 +2563,20 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
             open_stmt,
             [kexport, ktype, lb, export_names, rb, kfrom, opt_asi, string],
         );
+        g.production(open_stmt, [kexport, ktype, star, kfrom, opt_asi, string]);
+        g.production(
+            open_stmt,
+            [
+                kexport,
+                ktype,
+                star,
+                as_token,
+                identifier_name,
+                kfrom,
+                opt_asi,
+                string,
+            ],
+        );
         g.production(open_stmt, [kexport, ktype, identifier, assign, ty]);
         g.production(
             open_stmt,
@@ -2543,7 +2586,37 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.production(open_stmt, [kexport, klet, vars]);
     g.production(open_stmt, [kexport, kconst, opt_asi, vars]);
     g.production(open_stmt, [kexport, kvar, vars]);
+    let open_if_consequent = g.nonterminal("open_if_consequent", false);
     g.production(open_stmt, [kif, lp, expr_seq, rp, opt_asi, open_stmt]);
+    g.production(
+        open_stmt,
+        [
+            kif,
+            lp,
+            expr_seq,
+            rp,
+            opt_asi,
+            matched_stmt,
+            kelse,
+            opt_asi,
+            open_stmt,
+        ],
+    );
+    g.production(
+        open_stmt,
+        [
+            kif,
+            lp,
+            expr_seq,
+            rp,
+            opt_asi,
+            open_if_consequent,
+            nl_before_else,
+            kelse,
+            opt_asi,
+            open_stmt,
+        ],
+    );
     g.production(open_stmt, [kwhile, lp, expr_seq, rp, opt_asi, open_stmt]);
     g.production(open_stmt, [identifier_name, colon, open_stmt]);
     g.production(
@@ -2871,6 +2944,32 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         export_decl,
         [kexport, star, kfrom, opt_asi, string, stmt_end],
     );
+    if typescript {
+        g.production(
+            export_decl,
+            [kexport, ktype, star, kfrom, opt_asi, string, stmt_end],
+        );
+        g.production(
+            export_decl,
+            [
+                kexport,
+                ktype,
+                star,
+                as_token,
+                identifier_name,
+                kfrom,
+                opt_asi,
+                string,
+                stmt_end,
+            ],
+        );
+        g.production(
+            export_decl,
+            [
+                kexport, ktype, star, as_token, string, kfrom, opt_asi, string, stmt_end,
+            ],
+        );
+    }
     g.production(
         export_decl,
         [
@@ -2894,11 +2993,9 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.production(export_names, [export_names, comma, export_name]);
     g.production(trailing_export_names, [export_names, comma]);
     g.production(export_name, [identifier_name]);
-    g.production(export_name, [identifier_name, as_token, identifier_name]);
-    g.production(export_name, [identifier_name, as_token, kdefault]);
+    g.production(export_name, [identifier_name, as_token, property_name]);
     g.production(export_name, [identifier_name, as_token, string]);
-    g.production(export_name, [string, as_token, identifier_name]);
-    g.production(export_name, [string, as_token, kdefault]);
+    g.production(export_name, [string, as_token, property_name]);
     g.production(export_name, [string, as_token, string]);
     g.production(export_name, [exported_type_name]);
     g.production(exported_type_name, [ktype, identifier]);
@@ -3108,6 +3205,8 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.production(var, [binding_pattern, opttype, optinit]);
     g.production(var, [identifier_name, not, colon, ty]);
     g.production(binding_pattern, [identifier_name]);
+    g.production(binding_pattern, [kis]);
+    g.production(binding_pattern, [kasync]);
     g.production(binding_pattern, [object_binding_pattern]);
     g.production(binding_pattern, [array_binding_pattern]);
     let p_array_binding_ls =
@@ -3236,6 +3335,13 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
             }
             expr_is.extend([lp, runtime_params, rp, optreturn, opt_asi, block]);
             g.production(function_expression, expr_is);
+            let mut expr_async = prefix.clone();
+            expr_async.push(kasync);
+            if generic {
+                expr_async.push(generic_parameters);
+            }
+            expr_async.extend([lp, runtime_params, rp, optreturn, opt_asi, block]);
+            g.production(function_expression, expr_async);
         }
     }
     g.production(
@@ -3251,6 +3357,19 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
             block,
         ],
     );
+    for kw_fn in [kmeta, kfrom, kof, ktype] {
+        for generic in [false, true] {
+            if generic && !typescript {
+                continue;
+            }
+            let mut body = vec![kfunction, kw_fn];
+            if generic {
+                body.push(generic_parameters);
+            }
+            body.extend([lp, runtime_params, rp, optreturn, opt_asi, block]);
+            g.production(function, body);
+        }
+    }
     g.production(params, []);
     g.production(params, [param_list]);
     g.production(params, [trailing_param_list]);
@@ -3566,10 +3685,30 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.production(ret, [kreturn, semi]);
     g.production(ret, [kreturn, restricted_nl]);
     g.production(ret, [kreturn, expr_seq, stmt_end]);
-    g.production(ret, [kreturn, kasync, stmt_end]);
+    g.production(open_if_consequent, [stmt_expr_seq]);
+    g.production(open_if_consequent, [kreturn]);
+    g.production(open_if_consequent, [kreturn, expr_seq]);
+    g.production(open_if_consequent, [kthrow, expr_seq]);
+    g.production(open_if_consequent, [kbreak]);
+    g.production(open_if_consequent, [kcontinue]);
     g.production(
         matched_if,
         [kif, lp, expr_seq, rp, opt_asi, matched_stmt, optelse],
+    );
+    g.production(
+        matched_if,
+        [
+            kif,
+            lp,
+            expr_seq,
+            rp,
+            opt_asi,
+            open_if_consequent,
+            nl_before_else,
+            kelse,
+            opt_asi,
+            matched_stmt,
+        ],
     );
     g.production(
         unmatched_if,
@@ -3578,6 +3717,21 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.production(
         unmatched_if,
         [kif, lp, expr_seq, rp, opt_asi, matched_stmt, open_else],
+    );
+    g.production(
+        unmatched_if,
+        [
+            kif,
+            lp,
+            expr_seq,
+            rp,
+            opt_asi,
+            open_if_consequent,
+            nl_before_else,
+            kelse,
+            opt_asi,
+            unmatched_stmt,
+        ],
     );
     g.production(try_statement, [ktry, block, catch_clause]);
     g.production(try_statement, [ktry, block, finally_clause]);
@@ -3589,7 +3743,9 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.production(catch_clause, [kcatch, block]);
     g.production(finally_clause, [kfinally, block]);
     g.production(optelse, [kelse, opt_asi, matched_stmt]);
+    g.production(optelse, [nl_before_else, kelse, opt_asi, matched_stmt]);
     g.production(open_else, [kelse, opt_asi, unmatched_stmt]);
+    g.production(open_else, [nl_before_else, kelse, opt_asi, unmatched_stmt]);
     g.production(empty_else, []);
     g.production(
         matched_while,
@@ -3754,6 +3910,34 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
             kawait,
             kusing,
             identifier_token,
+            kof,
+            expr,
+            rp,
+            opt_asi,
+            unmatched_stmt,
+        ],
+    );
+    g.production(
+        matched_for,
+        [
+            kfor,
+            kawait,
+            lp,
+            postfix,
+            kof,
+            expr,
+            rp,
+            opt_asi,
+            matched_stmt,
+        ],
+    );
+    g.production(
+        unmatched_for,
+        [
+            kfor,
+            kawait,
+            lp,
+            postfix,
             kof,
             expr,
             rp,
@@ -4442,13 +4626,32 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         final_member,
         [kreadonly, identifier_name, question, colon, ty],
     );
-    // Quoted names apply only to type members. Value and class names keep their old routes.
-    g.production(member, [string, opttype, member_end]);
-    g.production(member, [string, question, opttype, member_end]);
-    g.production(final_member, [string, colon, ty]);
-    g.production(final_member, [string, question, colon, ty]);
-    g.production(member, [kreadonly, string, opttype, member_end]);
-    g.production(member, [kreadonly, string, question, opttype, member_end]);
+    g.production(member, [kreadonly, kasync, opttype, member_end]);
+    g.production(member, [kreadonly, kasync, question, opttype, member_end]);
+    g.production(final_member, [kreadonly, kasync, colon, ty]);
+    g.production(final_member, [kreadonly, kasync, question, colon, ty]);
+    g.production(
+        method_signature,
+        [kreadonly, lp, runtime_params, rp, optreturn, member_end],
+    );
+    g.production(
+        final_method_signature,
+        [kreadonly, lp, runtime_params, rp, optreturn],
+    );
+    // Quoted and numeric names apply only to type members. Value and class names keep their old routes.
+    for literal_key in [string, number] {
+        g.production(member, [literal_key, opttype, member_end]);
+        g.production(member, [literal_key, question, opttype, member_end]);
+        g.production(final_member, [literal_key, colon, ty]);
+        g.production(final_member, [literal_key, question, colon, ty]);
+        g.production(member, [kreadonly, literal_key, opttype, member_end]);
+        g.production(
+            member,
+            [kreadonly, literal_key, question, opttype, member_end],
+        );
+        g.production(final_member, [kreadonly, literal_key, colon, ty]);
+        g.production(final_member, [kreadonly, literal_key, question, colon, ty]);
+    }
     g.production(member, [method_signature]);
     g.production(final_member, [final_method_signature]);
     g.production(member, [call_signature]);
@@ -4829,6 +5032,32 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
             rb,
         ],
     );
+    if typescript {
+        for (with_name, with_ext, with_impl) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let mut rhs = vec![kclass];
+            if with_name {
+                rhs.push(identifier);
+            }
+            rhs.push(generic_parameters);
+            if with_ext {
+                rhs.push(class_expression_extends);
+            }
+            if with_impl {
+                rhs.push(class_expression_implements);
+            }
+            rhs.extend_from_slice(&[opt_asi, lb, class_members_body, rb]);
+            g.production(class_expression, rhs);
+        }
+    }
     g.production(decorators, [decorator, opt_asi]);
     g.production(decorators, [decorators, decorator, opt_asi]);
     g.production(decorator, [decorator_mark, qualified_name]);
@@ -4991,6 +5220,10 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.production(
         class_expression_extends,
         [kextends, type_atom, args, type_arguments],
+    );
+    g.production(
+        class_expression_extends,
+        [kextends, lp, type_atom, as_token, ty, rp],
     );
     g.production(implements_list, []);
     g.production(implements_list, [kimplements, type_list]);
@@ -5166,78 +5399,90 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         g.production(class_member, [member_modifiers, accessor]);
         g.production(class_member, [decorators, member_modifiers, accessor]);
     }
-    g.production(
-        get_accessor,
-        [kget, property_name, lp, rp, opttype, opt_asi, block],
-    );
-    g.production(
-        get_accessor,
-        [kget, property_name, lp, rp, opttype, stmt_end],
-    );
-    g.production(
-        set_accessor,
-        [
-            kset,
-            property_name,
-            lp,
-            setter_parameter,
-            rp,
-            opt_asi,
-            block,
-        ],
-    );
-    g.production(
-        set_accessor,
-        [
-            kset,
-            property_name,
-            lp,
-            setter_parameter,
-            comma,
-            rp,
-            opt_asi,
-            block,
-        ],
-    );
-    g.production(
-        set_accessor,
-        [kset, property_name, lp, setter_parameter, rp, stmt_end],
-    );
+    for prop in [property_name, computed_property, string] {
+        g.production(get_accessor, [kget, prop, lp, rp, opttype, opt_asi, block]);
+        g.production(get_accessor, [kget, prop, lp, rp, opttype, stmt_end]);
+        g.production(
+            set_accessor,
+            [kset, prop, lp, setter_parameter, rp, opt_asi, block],
+        );
+        g.production(
+            set_accessor,
+            [kset, prop, lp, setter_parameter, comma, rp, opt_asi, block],
+        );
+        g.production(
+            set_accessor,
+            [kset, prop, lp, setter_parameter, rp, stmt_end],
+        );
+    }
     g.production(setter_parameter, [binding_pattern, opttype, optinit]);
     for name in [
         ktry,
         kcatch,
         kfinally,
+        contextual_field_identifier,
         void_type_identifier,
         property_keyword_identifier,
     ] {
-        g.production(
-            class_member,
-            [
-                member_modifiers,
-                name,
+        let is_new_sig_name = name != void_type_identifier && name != property_keyword_identifier;
+        for prefix in [vec![member_modifiers], vec![decorators, member_modifiers]] {
+            for generic in [false, true] {
+                if generic && (!typescript || !is_new_sig_name) {
+                    continue;
+                }
+                let mut rhs = prefix.clone();
+                rhs.push(name);
+                if generic {
+                    rhs.push(generic_parameters);
+                }
+                rhs.extend_from_slice(&[lp, runtime_params, rp, optreturn, opt_asi, block]);
+                g.production(class_member, rhs);
+                if typescript && is_new_sig_name {
+                    let mut sig = prefix.clone();
+                    sig.push(name);
+                    if generic {
+                        sig.push(generic_parameters);
+                    }
+                    sig.extend_from_slice(&[lp, runtime_params, rp, optreturn, member_end]);
+                    g.production(class_member, sig);
+                }
+            }
+        }
+    }
+    if typescript {
+        for prefix in [vec![member_modifiers], vec![decorators, member_modifiers]] {
+            let mut idx_rhs = prefix.clone();
+            idx_rhs.extend_from_slice(&[ls, identifier_name, colon, ty, rs, colon, ty, stmt_end]);
+            g.production(class_member, idx_rhs);
+            let mut ro_sig = prefix.clone();
+            ro_sig.extend_from_slice(&[kreadonly, lp, runtime_params, rp, optreturn, member_end]);
+            g.production(class_member, ro_sig);
+            let mut ro_body = prefix;
+            ro_body.extend_from_slice(&[
+                kreadonly,
                 lp,
                 runtime_params,
                 rp,
                 optreturn,
                 opt_asi,
                 block,
-            ],
-        );
-        g.production(
-            class_member,
-            [
-                decorators,
-                member_modifiers,
-                name,
-                lp,
-                runtime_params,
-                rp,
-                optreturn,
-                opt_asi,
-                block,
-            ],
-        );
+            ]);
+            g.production(class_member, ro_body);
+        }
+    }
+    for prefix in [vec![member_modifiers], vec![decorators, member_modifiers]] {
+        let mut async_comp = prefix.clone();
+        async_comp.extend_from_slice(&[
+            kasync,
+            computed_property,
+            lp,
+            runtime_params,
+            rp,
+            optreturn,
+            opt_asi,
+            block,
+        ]);
+        g.production(class_member, async_comp);
     }
     g.production(
         class_member,
@@ -6571,6 +6816,11 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     let p_stmt_new_new_bare = g.production_id(statement_unary, [knew, knew, qualified_name]);
     g.production(statement_primary, [knew, knew, qualified_name, args]);
     g.production(statement_primary, [knew, qualified_name, template_string]);
+    g.production(statement_primary, [knew, dot, identifier]);
+    g.production(statement_primary, [kreadonly]);
+    g.production(statement_primary, [kis]);
+    g.production(statement_primary, [knew, class_expression, args]);
+    let p_stmt_new_class_bare = g.production_id(statement_unary, [knew, class_expression]);
     g.commit_shift(p_stmt_new_q_bare, p_type_args, lt);
     g.production(logical_or, [logical_and]);
     g.production(logical_or, [logical_or, or, logical_and]);
@@ -6632,6 +6882,8 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.production(assignment_expr, [kyield]);
     g.production(assignment_expr, [kyield, assignment_expr]);
     g.production(assignment_expr, [kyield, star, assignment_expr]);
+    g.production(assignment_expr, [kasync]);
+    g.production(assignment_expr, [kasync, question, expr, colon, expr]);
     g.production(postfix, [primary]);
     g.production(postfix, [postfix, dot, property_name]);
     g.production(postfix, [postfix, qdot, property_name]);
@@ -6731,6 +6983,8 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.production(import_options, [comma, assignment_expr, comma]);
     g.production(primary, [function_expression]);
     g.production(primary, [class_expression]);
+    g.production(primary, [kreadonly]);
+    g.production(primary, [kis]);
     g.production(primary, [ktrue]);
     g.production(primary, [kfalse]);
     g.production(primary, [knull]);
@@ -6903,6 +7157,9 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     let p_new_new_bare = g.production_id(unary, [knew, knew, qualified_name]);
     g.production(primary, [knew, knew, qualified_name, args]);
     g.production(primary, [knew, qualified_name, template_string]);
+    g.production(primary, [knew, dot, identifier]);
+    g.production(primary, [knew, class_expression, args]);
+    let p_new_class_bare = g.production_id(unary, [knew, class_expression]);
     for bare in [
         p_stmt_new_q_bare,
         p_stmt_new_new_bare,
@@ -6924,11 +7181,13 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         p_stmt_new_idx_bare,
         p_stmt_new_par_bare,
         p_stmt_new_new_bare,
+        p_stmt_new_class_bare,
         p_new_q_bare,
         p_new_qt_bare,
         p_new_idx_bare,
         p_new_par_bare,
         p_new_new_bare,
+        p_new_class_bare,
     ] {
         g.commit_shift(bare, p_args, lp);
     }
@@ -7297,6 +7556,11 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     }
     g.production(nonbare_primary, [lp, nonbare_assignment, rp]);
     g.production(nonbare_primary, [class_expression]);
+    g.production(nonbare_primary, [kreadonly]);
+    g.production(nonbare_primary, [kis]);
+    g.production(nonbare_primary, [knew, dot, identifier]);
+    g.production(nonbare_primary, [knew, class_expression, args]);
+    let p_nb_new_class_bare = g.production_id(nonbare_unary, [knew, class_expression]);
     let p_nb_new_q_args = g.production_id(nonbare_primary, [knew, qualified_name, args]);
     let p_nb_new_q_bare = g.production_id(nonbare_unary, [knew, qualified_name]);
     let p_nb_new_qt_args = g.production_id(
@@ -7327,6 +7591,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         p_nb_new_qt_bare,
         p_nb_new_idx_bare,
         p_nb_new_par_bare,
+        p_nb_new_class_bare,
     ] {
         g.commit_shift(bare, p_args, lp);
     }

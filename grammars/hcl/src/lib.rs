@@ -660,6 +660,7 @@ fn build() -> OwnedGrammar {
             kw_for,
             for_vars,
             kw_in,
+            opt_newlines,
             expr,
             opt_newlines,
             colon,
@@ -823,7 +824,7 @@ fn numeric_pattern() -> Regex {
 
 fn block_comment_pattern() -> Regex {
     let not_star = any_except(b"*");
-    let star_not_slash = Regex::sequence([Regex::byte(b'*'), any_except(b"*/")]);
+    let star_not_slash = Regex::sequence([Regex::byte(b'*').one_or_more(), any_except(b"*/")]);
     Regex::sequence([
         Regex::literal("/*"),
         Regex::choice([not_star, star_not_slash]).zero_or_more(),
