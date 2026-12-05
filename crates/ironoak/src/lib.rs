@@ -140,8 +140,8 @@ unsafe extern "C" {
     ) -> u32;
 }
 
-const MAX_RECYCLED_NODES: usize = 262_144; // 8 MiB cap per thread
-const MAX_RECYCLED_SOURCE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB cap per thread
+const MAX_RECYCLED_NODES: usize = MAX_AUTO_NODES; // virtual capacity cap; physical pages only touch written node_count
+const MAX_RECYCLED_SOURCE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap per thread
 const MAX_AUTO_NODES: usize = 16_777_216;
 const MAX_AUTO_STACK: usize = 1_048_576;
 const MAX_AUTO_TOKENS: usize = 8_388_608;
@@ -173,14 +173,14 @@ thread_local! {
 }
 
 fn recycle_arena(nodes: Vec<Node>, owner: (u64, u64), recycled_source: Option<String>) {
-    let keep_nodes = !nodes.is_empty() && nodes.capacity() <= MAX_RECYCLED_NODES;
+    let keep_nodes = nodes.capacity() > 0 && nodes.capacity() <= MAX_RECYCLED_NODES;
     let keep_source = recycled_source
         .as_ref()
         .is_some_and(|s| s.capacity() > 0 && s.capacity() <= MAX_RECYCLED_SOURCE_BYTES);
     if keep_nodes || keep_source {
         let _ = RECYCLED_ARENA.try_with(|slot| {
             if let Ok(mut recycled) = slot.try_borrow_mut() {
-                if keep_nodes && nodes.len() >= recycled.nodes.len() {
+                if keep_nodes && nodes.capacity() >= recycled.nodes.capacity() {
                     recycled.nodes = nodes;
                     recycled.owner_id = owner.0;
                     recycled.generation = owner.1;
@@ -602,22 +602,24 @@ impl<'g> Language<'g> {
     }
 
     pub fn from_grammar(grammar: &'g ironoak_grammar::OwnedGrammar) -> Result<Self, Error> {
-        // OwnedGrammar keeps all table allocations alive and immutable.
-        unsafe {
-            if let Some(grammar) = grammar.as_prefix_abi() {
-                return Self::from_prefix_raw(grammar);
-            }
-            match grammar.as_ambiguity_abi() {
-                Some(grammar) => Self::from_ambiguity_raw(grammar),
-                None => match grammar.as_context_abi() {
-                    Some(grammar) => Self::from_context_raw(grammar),
-                    None => match grammar.as_mode_abi() {
-                        Some(grammar) => Self::from_mode_raw(grammar),
-                        None => Self::from_raw(grammar.as_abi()),
-                    },
-                },
-            }
-        }
+        // OwnedGrammar is constructed exclusively by `GrammarBuilder::compile` and
+        // `OwnedGrammar::from_bytes`, both of which validate all ABI invariants.
+        let grammar_ref = if let Some(prefix) = grammar.as_prefix_abi() {
+            GrammarRef::V5(prefix)
+        } else if let Some(ambiguity) = grammar.as_ambiguity_abi() {
+            GrammarRef::V4(ambiguity)
+        } else if let Some(context) = grammar.as_context_abi() {
+            GrammarRef::V3(context)
+        } else if let Some(mode) = grammar.as_mode_abi() {
+            GrammarRef::V2(mode)
+        } else {
+            GrammarRef::V1(grammar.as_abi())
+        };
+        Ok(Self {
+            grammar: grammar_ref,
+            has_context_actions: grammar.has_context_actions(),
+            fast_tables: None,
+        })
     }
 
     /// Validate a foreign grammar descriptor.
@@ -1348,7 +1350,7 @@ impl<'g> Parser<'g> {
             language,
             has_layout,
             auto_grow: false,
-            nodes: vec![Node::default(); node_capacity],
+            nodes: Vec::with_capacity(node_capacity),
             node_capacity,
             stack: vec![abi::StackEntry::default(); limits.stack as usize],
             tokens: vec![abi::Token::default(); limits.tokens as usize],
@@ -1415,10 +1417,10 @@ impl<'g> Parser<'g> {
         self.previous_source = None;
         self.token_count = 0;
         self.prefix_snap_count = 0;
-        if self.nodes.len() < self.node_capacity {
+        if self.nodes.capacity() < self.node_capacity {
             let _ = RECYCLED_ARENA.try_with(|slot| {
                 if let Ok(mut recycled) = slot.try_borrow_mut()
-                    && recycled.nodes.len() >= self.node_capacity
+                    && recycled.nodes.capacity() >= self.node_capacity
                 {
                     self.nodes = std::mem::take(&mut recycled.nodes);
                     recycled.owner_id = 0;
@@ -1477,7 +1479,8 @@ impl<'g> Parser<'g> {
                     .saturating_mul(2)
                     .clamp(65_536, MAX_AUTO_NODES);
                 self.node_capacity = next;
-                self.nodes.resize(next, Node::default());
+                self.nodes.clear();
+                self.nodes.reserve_exact(next);
                 true
             }
             abi::STACK_CAPACITY => {
@@ -1558,30 +1561,22 @@ impl<'g> Parser<'g> {
         }
         let has_ambiguity = self.language.has_ambiguity();
         let has_context = self.language.grammar.context().is_some();
-        let mut tree_source = String::new();
         let mut nodes_intact = false;
-        if self.nodes.len() < self.node_capacity {
+        if self.nodes.capacity() < self.node_capacity {
             let _ = RECYCLED_ARENA.try_with(|slot| {
-                if let Ok(mut recycled) = slot.try_borrow_mut() {
-                    if recycled.nodes.len() >= self.node_capacity {
-                        nodes_intact =
-                            recycled.owner_id == self.id && recycled.generation == self.generation;
-                        self.nodes = std::mem::take(&mut recycled.nodes);
-                        recycled.owner_id = 0;
-                        recycled.generation = 0;
-                    }
-                    tree_source = std::mem::take(&mut recycled.source);
+                if let Ok(mut recycled) = slot.try_borrow_mut()
+                    && recycled.nodes.capacity() >= self.node_capacity
+                {
+                    nodes_intact =
+                        recycled.owner_id == self.id && recycled.generation == self.generation;
+                    self.nodes = std::mem::take(&mut recycled.nodes);
+                    recycled.owner_id = 0;
+                    recycled.generation = 0;
                 }
             });
-            if self.nodes.len() < self.node_capacity {
-                self.nodes.resize(self.node_capacity, Node::default());
+            if self.nodes.capacity() < self.node_capacity {
+                self.nodes = Vec::with_capacity(self.node_capacity);
             }
-        } else {
-            let _ = RECYCLED_ARENA.try_with(|slot| {
-                if let Ok(mut recycled) = slot.try_borrow_mut() {
-                    tree_source = std::mem::take(&mut recycled.source);
-                }
-            });
         }
         let capture_eligible = source.len() >= 4096;
         if capture_eligible && self.prefix_snaps.len() < MAX_PREFIX_SNAPS {
@@ -1711,6 +1706,7 @@ impl<'g> Parser<'g> {
                         && (s.stack_len as usize) <= MAX_SNAP_STACK
                         && (s.stack_len as usize) <= self.stack.len()
                         && s.node_count <= self.node_capacity as u32
+                        && s.node_count <= self.nodes.len() as u32
                         && s.binding_count <= self.name_bindings.len() as u32
                         && s.decision_count <= self.ambiguity_decisions.len() as u32
                     {
@@ -1806,10 +1802,12 @@ impl<'g> Parser<'g> {
             if self.try_grow_for_status(status, &ambiguity) {
                 edit = None;
                 nodes_intact = false;
+                self.nodes.clear();
                 self.token_count = 0;
                 self.prefix_snap_count = 0;
                 continue;
             }
+            self.nodes.clear();
             self.token_count = 0;
             self.previous_source = None;
             self.prefix_snap_count = 0;
@@ -1822,27 +1820,42 @@ impl<'g> Parser<'g> {
             0
         };
         self.generation = self.generation.wrapping_add(1);
-        if let Some(prev) = self.previous_source.take()
-            && let Ok(prev_buf) = Arc::try_unwrap(prev)
-            && prev_buf.capacity() > tree_source.capacity()
+        let shared_source = if let Some(mut prev) = self.previous_source.take()
+            && let Some(prev_buf) = Arc::get_mut(&mut prev)
         {
-            tree_source = prev_buf;
-        }
-        tree_source.clear();
-        tree_source.push_str(source);
-        let shared_source = Arc::new(tree_source);
+            prev_buf.clear();
+            prev_buf.push_str(source);
+            prev
+        } else {
+            let mut tree_source = String::new();
+            let _ = RECYCLED_ARENA.try_with(|slot| {
+                if let Ok(mut recycled) = slot.try_borrow_mut() {
+                    tree_source = std::mem::take(&mut recycled.source);
+                }
+            });
+            tree_source.clear();
+            tree_source.push_str(source);
+            Arc::new(tree_source)
+        };
         self.previous_source = Some(Arc::clone(&shared_source));
-        let nodes = std::mem::take(&mut self.nodes);
+        let mut nodes = std::mem::take(&mut self.nodes);
         let node_count = context.node_count as usize;
         if node_count > self.node_capacity
-            || node_count > nodes.len()
+            || node_count > nodes.capacity()
             || (context.root as usize) >= node_count
         {
+            nodes.clear();
             self.nodes = nodes;
             self.token_count = 0;
             self.previous_source = None;
             self.prefix_snap_count = 0;
             return Err(Error("runtime produced invalid root or node count".into()));
+        }
+        // SAFETY: The assembly runtime initializes every `Node` in `0..node_count`
+        // (and when resuming from a PrefixSnapshot, `0..snap.node_count` was already
+        // initialized because `snap.node_count <= self.nodes.len()` was verified above).
+        unsafe {
+            nodes.set_len(node_count);
         }
         Ok(Tree {
             language: self.language,

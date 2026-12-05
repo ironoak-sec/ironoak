@@ -21,7 +21,7 @@ pub struct FastTablesAbi {
     pub goto_comb: *const u32,
     /// `[u16; lexer_state_count * 256]`: 0xFFFF = NONE, else next DFA state.
     pub lex_trans16: *const u16,
-    /// `[u32; lexer_state_count]`: low 16 bits = accept (0xFFFF = NONE), high 16 bits = self_loop_idx (0xFFFF = none).
+    /// `[u32; lexer_state_count]`: low 14 bits = accept terminal, bit 14 = is_skip, bit 15 = non-accepting (0xFFFF = NONE), high 16 bits = self_loop_idx (0xFFFF = none).
     pub lex_accept_loop: *const u32,
     /// `[[u8; 32]; mask_count]`: 256-bit byte-membership masks for 16-byte SIMD self-loop scanning.
     pub self_loop_masks: *const [u8; 32],
@@ -240,7 +240,7 @@ fn build_lexer_tables(owned: &OwnedGrammar) -> Option<LexerTables> {
     if g.lexer_state_count == 0
         || g.terminal_count < 2
         || g.lexer_state_count >= 0x7fff
-        || g.terminal_count >= 0x7fff
+        || g.terminal_count >= 0x3fff
     {
         return None;
     }
@@ -248,7 +248,11 @@ fn build_lexer_tables(owned: &OwnedGrammar) -> Option<LexerTables> {
     let trans_len = lex_states.checked_mul(256)?;
     let trans32 = owned.lex_transitions();
     let accepts32 = owned.lex_accepts();
-    if trans32.len() != trans_len || accepts32.len() != lex_states {
+    let sym_flags = owned.symbol_flags();
+    if trans32.len() != trans_len
+        || accepts32.len() != lex_states
+        || sym_flags.len() < g.terminal_count as usize
+    {
         return None;
     }
 
@@ -270,7 +274,12 @@ fn build_lexer_tables(owned: &OwnedGrammar) -> Option<LexerTables> {
         let acc16 = if a == NONE {
             0xffffu16
         } else if (2..g.terminal_count).contains(&a) {
-            a as u16
+            let skip_bit = if (sym_flags[a as usize] & ironoak_abi::SYMBOL_SKIP) != 0 {
+                0x4000u16
+            } else {
+                0u16
+            };
+            (a as u16) | skip_bit
         } else {
             return None;
         };

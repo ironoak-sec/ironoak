@@ -822,6 +822,12 @@ impl GrammarBuilder {
         };
         let mode_starts = (!mode_starts.is_empty()).then(|| mode_starts.into_boxed_slice());
 
+        let has_context_actions = context_enabled
+            && (reductions
+                .iter()
+                .any(|action| action.operation != ironoak_abi::REDUCE_NONE)
+                || scope_actions.iter().any(|&action| action != 0));
+
         Ok(OwnedGrammar::assemble(GrammarParts {
             abi_version,
             symbol_count: order.len() as u32,
@@ -849,6 +855,7 @@ impl GrammarBuilder {
             conflicts: parser.conflicts.into_boxed_slice(),
             choices: parser.choices.into_boxed_slice(),
             prefix_alternatives,
+            has_context_actions,
         }))
     }
 }

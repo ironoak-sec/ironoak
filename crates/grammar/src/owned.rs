@@ -35,6 +35,7 @@ pub struct OwnedGrammar {
     pub(crate) _symbol_flags: Box<[u32]>,
     pub(crate) _symbol_names: Box<[SymbolName]>,
     pub(crate) _name_storage: Box<[Box<str>]>,
+    pub(crate) has_context_actions: bool,
 }
 
 // SAFETY: All raw pointers target immutable, owned heap allocations. Moving or
@@ -69,6 +70,7 @@ pub(crate) struct GrammarParts {
     pub conflicts: Box<[ConflictCell]>,
     pub choices: Box<[i32]>,
     pub prefix_alternatives: Option<Box<[PrefixAlternative]>>,
+    pub has_context_actions: bool,
 }
 
 impl OwnedGrammar {
@@ -178,6 +180,7 @@ impl OwnedGrammar {
             _symbol_flags: parts.symbol_flags,
             _symbol_names: symbol_names,
             _name_storage: parts.name_storage,
+            has_context_actions: parts.has_context_actions,
         }
     }
 
@@ -289,6 +292,10 @@ impl OwnedGrammar {
         self.ambiguity_abi
             .as_ref()
             .map_or(0, |abi| abi.conflict_count)
+    }
+
+    pub fn has_context_actions(&self) -> bool {
+        self.has_context_actions
     }
 }
 

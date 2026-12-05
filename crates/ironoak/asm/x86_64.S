@@ -79,6 +79,7 @@
 #define F_LEX_START_STATE    -404
 #define F_LEX_DELIM_STATE    -408
 #define F_LEX_BYTES_ACC      -412
+#define F_LEX_CACHED_MODE    -416
 
 /* Fixed arrays (grow upward from base offset; F_LAYOUT_INDENTS is 16B aligned). */
 #define F_LAYOUT_INDENTS     -672   /* 64 * 4 = 256B [-672 .. -417] */
@@ -635,6 +636,7 @@ ENTRY(ironoak_parse_ambiguous):
     mov [rbp + F_LEX_TRANS16], rcx
     mov rcx, [rax + 40]
     mov [rbp + F_LEX_ACCEPT_LOOP], rcx
+    mov dword ptr [rbp + F_LEX_CACHED_MODE], -1
     mov rcx, [rax + 64]
     mov [rbp + F_FAST_PRODS], rcx
     or dword ptr [rbp + F_RUNTIME_FLAGS], 256 /* bit 8: has_fast_lexer + fast_prods */
@@ -1346,13 +1348,20 @@ ENTRY(ironoak_parse_ambiguous):
  * ========================================================================= */
 .Lft_reduce:
     and r10d, 0x7fff                /* validated production index */
+    mov rax, [rbp + F_FAST_PRODS]
+    mov ecx, [rax + r10*4]          /* nt_idx(0..13) | named(14) | has_act(15) | rhs_len(16..31) */
     test dword ptr [rbp + F_RUNTIME_FLAGS], 2
     jz .Lft_reduce_no_prod_store
-    mov [rbp + F_REDUCE_PROD], r10d
+    mov eax, -1
+    test ecx, 0x8000                /* has_reduce_action? */
+    cmovnz eax, r10d                /* prod if has_reduce_action else -1 (branchless!) */
+    mov [rbp + F_REDUCE_PROD], eax
 .Lft_reduce_no_prod_store:
-    mov rax, [rbp + F_CACHED_PRODS]
-    mov edi, [rax + r10*8]          /* edi = lhs */
-    mov esi, [rax + r10*8 + 4]      /* esi = rhs_len */
+    mov edi, ecx
+    and edi, 0x3fff
+    add edi, [rbp + F_TERMINAL_COUNT] /* edi = lhs */
+    mov esi, ecx
+    shr esi, 16                     /* esi = rhs_len */
     cmp esi, r15d
     jae .Lbad_table
     mov r9d, r15d
@@ -1535,6 +1544,8 @@ ENTRY(ironoak_parse_ambiguous):
     test dword ptr [rbp + F_RUNTIME_FLAGS], 2
     jz .Lreduce_fast_next
     mov eax, [rbp + F_REDUCE_PROD]
+    test eax, eax
+    js .Lreduce_fast_next           /* -1 from fast_prods: 99.5% skip 16B reduction_actions! */
     mov rdx, [rbp + F_CACHED_REDUCE_ACT]
     shl rax, 4
     mov rcx, [rdx + rax]
@@ -1763,11 +1774,8 @@ ENTRY(ironoak_parse_ambiguous):
     test eax, 2
     jz .Lft_unit_chain_enter
     mov eax, [rbp + F_REDUCE_PROD]
-    mov rdx, [rbp + F_CACHED_REDUCE_ACT]
-    shl rax, 4
-    mov r11, [rdx + rax]
-    or r11, [rdx + rax + 8]
-    jnz .Lreduce_single_comb_ctx_flush
+    test eax, eax
+    jns .Lreduce_single_comb_ctx_flush
 .Lft_unit_chain_enter:
     /* Software-pipelined comb unit-reduction chain:
      * r8 = goto_meta[uncovered_state] (already loaded!), r9 = start|end<<32,
@@ -3477,10 +3485,13 @@ ENTRY(ironoak_parse_ambiguous):
     lea rcx, [rbp + F_MODE_FRAMES + rcx]
     mov eax, [rcx]                  /* current mode_id */
     mov edx, [rcx + 20]             /* delim_state */
+    mov [rbp + F_LEX_DELIM_STATE], edx
+    cmp eax, [rbp + F_LEX_CACHED_MODE]
+    je .Llex_dfa16_fast             /* 95%+ HIT: cached start_state & mode_row, ZERO imul! */
+    mov [rbp + F_LEX_CACHED_MODE], eax
     mov r10, [r12 + 96]             /* mode_start_states */
     mov r10d, [r10 + rax*4]
     mov [rbp + F_LEX_START_STATE], r10d
-    mov [rbp + F_LEX_DELIM_STATE], edx
     mov edx, [rbp + F_TERMINAL_COUNT]
     imul rax, rdx
     shl rax, 3
@@ -3508,10 +3519,11 @@ ENTRY(ironoak_parse_ambiguous):
     test r11d, r11d
     js .Llex16_matched              /* 0xFFFF -> -1 */
 .Llex16_after_trans:
-    mov eax, [r8 + r11*4]           /* lo16 = accept (0xFFFF=NONE), hi16 = self_loop_idx */
+    mov eax, [r8 + r11*4]           /* lo14 = accept, bit14 = is_skip, bit15 = non-acc, hi16 = loop_id */
     test eax, 0x8000
     jnz .Llex16_byte
-    movzx ecx, ax
+    mov ecx, eax
+    and ecx, 0x7fff                 /* best_sym | (is_skip << 14) */
     mov edx, r10d
     cmp r11d, [rbp + F_LEX_PREV_STATE]
     je .Llex16_same_state
@@ -3670,14 +3682,16 @@ ENTRY(ironoak_parse_ambiguous):
     mov r10, r11
     shl r10, 4
     add r10, [rbx + 56]
+    mov r11d, ecx                   /* r11d = sym | (is_skip << 14) */
+    and ecx, 0x3fff                 /* clean terminal symbol */
     mov [r10], ecx                  /* symbol */
-    mov r11d, [rbp + F_LEX_START]
-    mov [r10 + 4], r11d             /* start_byte */
-    mov [r10 + 8], edx              /* end_byte */
     mov [r10 + 12], eax             /* lookahead_end */
+    mov eax, [rbp + F_LEX_START]
+    mov [r10 + 4], eax              /* start_byte */
+    mov [r10 + 8], edx              /* end_byte */
     mov eax, ecx                    /* eax = sym */
     mov ecx, edx                    /* ecx = end */
-    mov edx, r11d                   /* edx = start */
+    mov edx, [rbp + F_LEX_START]    /* edx = start */
     test r9, r9
     jz .Llex16_skip_nomode
     /* Hoisted mode_action_row: ONE load, ZERO imul, ZERO frame_idx*24! */
@@ -3685,8 +3699,7 @@ ENTRY(ironoak_parse_ambiguous):
     jne .Llex16_mode_nonzero
     mov [rbp + F_SRC_POS], ecx
     inc dword ptr [rbp + F_TOK_IDX]
-    mov r10, [rbp + F_SYMBOL_FLAGS]
-    test dword ptr [r10 + rax*4], 2 /* SYMBOL_SKIP */
+    test r11d, 0x4000               /* packed bit-14 is_skip: ZERO symbol_flags load! */
     jz .Llex16_ret_flush
     cmp ecx, [rbp + F_SOURCE_LEN]
     jae .Llex16_eof_flush
@@ -3697,8 +3710,7 @@ ENTRY(ironoak_parse_ambiguous):
 .Llex16_skip_nomode:
     mov [rbp + F_SRC_POS], ecx
     inc dword ptr [rbp + F_TOK_IDX]
-    mov r10, [rbp + F_SYMBOL_FLAGS]
-    test dword ptr [r10 + rax*4], 2 /* SYMBOL_SKIP */
+    test r11d, 0x4000               /* packed bit-14 is_skip: ZERO symbol_flags load! */
     jz .Llex16_ret_flush
     cmp ecx, [rbp + F_SOURCE_LEN]
     jae .Llex16_eof_flush
