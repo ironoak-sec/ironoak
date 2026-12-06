@@ -42,6 +42,9 @@ Violating any of these will break CI or core design guarantees:
    - Never modify `dataset/coverage/*.tsv`, `dataset/manifest.json`, `dataset/sources.lock.json`, or vendored files under `dataset/` unless the user explicitly asks to update pinned baselines.
 5. **Warning-Free Builds & Formatting:**
    - `cargo fmt --all --check`, `rustfmt --check --edition 2024 grammars/rust/corpus/valid.rs`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo run -p ironoak-bash --example generate_corpus -- --check` must all pass with zero warnings.
+6. **Spec-Driven Grammar Completeness (Zero Whack-a-Mole):**
+   - When real-world codebases or SAST corpora expose parse errors or `(ERROR)` recovery nodes, fix them by adding the missing **standard language-specification productions** to `grammars/<lang>/src/lib.rs` (keeping LR conflicts bounded, preserving Choice 0 expression precedence, and keeping ABI v4 ambiguity search strictly DoS-bounded across AArch64 & x86_64).
+   - **Never** hardcode repository names, benchmark identifiers, or third-party framework macros into grammar lexers/parsers. Every grammar addition must include both positive parse tests and adversarial negative precedence/ambiguity tests.
 
 ---
 
