@@ -646,6 +646,7 @@ fn build() -> OwnedGrammar {
     for tok in [k_and, k_or, k_when, k_from, k_not] {
         b.production(id, [tok]);
     }
+    let p_id_with = b.production_id(id, [k_with]);
 
     // Predefined types.
     for p in [
@@ -1667,7 +1668,7 @@ fn build() -> OwnedGrammar {
     b.production(lambda_body, [stmt_block]);
     let lambda_mods = nt_u(&mut b, "lambda_mods");
     b.production(lambda_mods, [k_static]);
-    b.production(lambda_mods, [k_async]);
+    let p_lambda_mod_async = b.production_id(lambda_mods, [k_async]);
     b.production(lambda_mods, [k_static, k_async]);
     b.production(lambda_mods, [k_async, k_static]);
 
@@ -1813,6 +1814,11 @@ fn build() -> OwnedGrammar {
             let mut r1x = lpfx.clone();
             r1x.extend([extra_lp, arrow, lambda_body]);
             b.production(lambda, r1x);
+        }
+        if lpfx.is_empty() || lpfx == [lambda_mods] {
+            let mut r1w = lpfx.clone();
+            r1w.extend([k_with, arrow, lambda_body]);
+            b.production(lambda, r1w);
         }
         let mut r2 = lpfx.clone();
         r2.extend([lp, rp, arrow, lambda_body]);
@@ -2023,9 +2029,11 @@ fn build() -> OwnedGrammar {
     b.production(unary_not_pm, [expr_postfix]);
     let p_unary_default = b.production_id(unary_not_pm, [k_default]);
     let p_unary_default_bang = b.production_id(unary_not_pm, [k_default, bang]);
-    for ctx_u in [k_async, k_partial, k_scoped] {
+    let p_unary_async = b.production_id(unary_not_pm, [k_async]);
+    for ctx_u in [k_partial, k_scoped] {
         b.production(unary_not_pm, [ctx_u]);
     }
+    b.allow_conflict(p_lambda_mod_async, p_unary_async, k_with);
     b.production(unary_not_pm, [bang, unary]);
     b.production(unary_not_pm, [tilde, unary]);
     b.production(unary_not_pm, [k_await, unary]);
@@ -2041,9 +2049,13 @@ fn build() -> OwnedGrammar {
     let p_postfix_gen = b.production_id(expr_postfix, [stmt_gen_name]);
     b.production(expr_postfix, [postfix]);
     b.production(postfix, [primary]);
-    for ctx_id in [k_from, k_record, k_global] {
-        b.production(postfix, [ctx_id]);
-    }
+    let p_postfix_from = b.production_id(postfix, [k_from]);
+    let p_postfix_record = b.production_id(postfix, [k_record]);
+    let p_postfix_global = b.production_id(postfix, [k_global]);
+    b.allow_conflict(p_postfix_from, p_id_with, k_with);
+    b.allow_conflict(p_postfix_record, p_id_with, k_with);
+    b.allow_conflict(p_postfix_global, p_id_with, k_with);
+    let p_postfix_with = b.production_id(postfix, [k_with]);
     let mut ctx_dot_rules = Vec::new();
     for ctx_dot in [k_scoped, k_partial] {
         ctx_dot_rules.push(b.production_id(postfix, [ctx_dot, dot, id]));
@@ -2079,7 +2091,7 @@ fn build() -> OwnedGrammar {
             p_coll_with_items,
             p_coll_with_items_trail,
         ] {
-            b.commit_shift(paren_r, cr, ls);
+            b.allow_conflict(paren_r, cr, ls);
         }
     }
     let p_nq_dot = b.production_id(postfix, [postfix, dot, id]);
@@ -2249,8 +2261,10 @@ fn build() -> OwnedGrammar {
     b.production(init_item, [ls, coll_items, rs, assign, initializer]);
 
     // Arguments.
-    b.production(args, [lp, rp]);
-    b.production(args, [lp, arg_items, rp]);
+    let p_args_empty = b.production_id(args, [lp, rp]);
+    let p_args_items = b.production_id(args, [lp, arg_items, rp]);
+    b.allow_conflict(p_postfix_with, p_args_empty, lp);
+    b.allow_conflict(p_postfix_with, p_args_items, lp);
     b.production(arg_items, [arg]);
     b.production(arg_items, [arg_items, comma, arg]);
     b.production(arg, [expr]);
@@ -2460,8 +2474,10 @@ fn build() -> OwnedGrammar {
 
     b.allow_conflict(p_stmt_type_name, primary_ident_rule, question);
     b.allow_conflict(p_stmt_type_name, primary_ident_rule, star);
+    b.allow_conflict(p_stmt_type_name, primary_ident_rule, k_with);
     b.allow_conflict(p_stmt_type_name_gen, p_postfix_gen, question);
     b.allow_conflict(p_stmt_type_name_gen, p_postfix_gen, star);
+    b.allow_conflict(p_stmt_type_name_gen, p_postfix_gen, k_with);
     for r in [
         primary_ident_rule,
         p_cast_postfix_name,
@@ -2482,6 +2498,7 @@ fn build() -> OwnedGrammar {
 
     b.allow_conflict(p_primary_tuple, p_local_tuple_q, question);
     b.allow_conflict(p_primary_tuple, p_local_tuple_q_rank, question);
+    b.allow_conflict(p_primary_tuple, p_id_with, k_with);
 
     b.start(file);
     b.compile().expect("C# grammar tables compile")

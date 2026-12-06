@@ -150,9 +150,17 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     let k_requires = keyword("requires");
     let k_extension = keyword("__extension__");
     let k_atomic = keyword("_Atomic");
-    let k_thread = keyword("__thread");
     let k_generic = keyword("_Generic");
     let k_offsetof = keyword("offsetof");
+    let k_thread = g.terminal(
+        "keyword_thread_local",
+        Regex::choice([
+            Regex::literal("thread_local"),
+            Regex::literal("__thread"),
+            Regex::literal("_Thread_local"),
+        ]),
+        false,
+    );
     let k_restrict = g.terminal(
         "keyword_restrict",
         Regex::choice([
@@ -2343,6 +2351,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(binding_identifiers, [id]);
     g.production(binding_identifiers, [binding_identifiers, comma, id]);
     let pointer_declarator_rule = g.production_id(declarator, [pointers, id]);
+    let pointer_decl_modifier = g.nonterminal("pointer_declaration_modifier", false);
+    // Ordered after `pointer_declarator_rule` so parameter suffix macros `int *a ATTR`
+    // remain Choice 0 while `void *volatile ptr = ...;` backtracks cleanly to Choice 1.
+    let pointer_decl_modifier_rule = g.production_id(pointer_decl_modifier, [id]);
+    g.production(declarator, [pointers, pointer_decl_modifier, id]);
     let rvalue_declarator_rule = g.production_id(declarator, [andand, id]);
     g.production(declarator, [declarator, lbracket, conditional, rbracket]);
     g.production(declarator, [declarator, lbracket, star, rbracket]);
@@ -3494,10 +3507,33 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(cast_pointers, [cast_pointers, amp]);
     g.production(cast_pointers, [cast_pointers, pointer_qualifier]);
     g.production(c_style_cast, [lp, k_const, id, cast_pointers, rp, unary]);
+    let elaborated_cast_rule = g.production_id(c_style_cast, [lp, elaborated_type, rp, unary]);
+    g.production(
+        c_style_cast,
+        [lp, elaborated_type, cast_pointers, rp, unary],
+    );
+    let const_elaborated_cast_rule =
+        g.production_id(c_style_cast, [lp, k_const, elaborated_type, rp, unary]);
+    g.production(
+        c_style_cast,
+        [lp, k_const, elaborated_type, cast_pointers, rp, unary],
+    );
+    let const_qualified_cast_rule =
+        g.production_id(c_style_cast, [lp, k_const, qualified_type, rp, unary]);
+    g.production(
+        c_style_cast,
+        [lp, k_const, qualified_type, cast_pointers, rp, unary],
+    );
     let unresolved_const_cast_rule =
         g.production_id(c_style_cast, [lp, unresolved_type, rp, unary]);
     g.production(c_style_cast, [lp, id, cast_pointers, rp, unary]);
     g.production(c_style_cast, [lp, unresolved_cast_type, rp, unary]);
+    let qualified_cast_type = g.nonterminal("qualified_cast_type", false);
+    g.production(c_style_cast, [lp, qualified_cast_type, rp, unary]);
+    g.production(
+        c_style_cast,
+        [lp, qualified_cast_type, cast_pointers, rp, unary],
+    );
     let elaborated_compound_lit_rule =
         g.production_id(construction, [lp, elaborated_type, rp, initializer]);
     g.production(
@@ -3710,6 +3746,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     ];
     let global_field_rule = g.production_id(field, [scope, id]);
     let global_type_rule = g.production_id(qualified_type, [scope, id]);
+    g.production(field, [scope, k_operator, operator_name]);
+    g.production(field, [type_id, scope, k_operator, operator_name]);
     let qualified_template_rule =
         g.production_id(template_id, [field, lt, template_type_arguments, gt]);
     let empty_qualified_template_rule = g.production_id(template_id, [field, lt, gt]);
@@ -3743,12 +3781,14 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     }
     let decltype_field_rule = g.production_id(field, [decltype_specifier, scope, id]);
     g.allow_conflict(decltype_type_spec_rule, decltype_field_rule, scope);
+    let field_type_scope_rule = g.production_id(field, [postfix, scope, type_id]);
     for r in [
         field_scope_rule,
-        g.production_id(field, [postfix, scope, type_id]),
+        field_type_scope_rule,
         g.production_id(field, [postfix, scope, pp_id]),
         g.production_id(field, [postfix, scope, k_const]),
         g.production_id(field, [postfix, scope, k_template, id]),
+        g.production_id(field, [postfix, scope, k_operator, operator_name]),
     ] {
         g.allow_conflict(constraint_atom_rule, r, scope);
     }
@@ -3765,6 +3805,18 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     // choice 0 on `rp` and headerless `(Type)expr` casts only backtrack when needed.
     let unresolved_cast_type_rule = g.production_id(unresolved_cast_type, [id]);
     g.allow_conflict(primary_identifier_rule, unresolved_cast_type_rule, rp);
+    // Ordered after `field_scope_rule` / `global_field_rule` so parenthesized qualified
+    // expressions `(a::b) + 1` remain choice 0 and `(ns::Type)expr` / `(ns::Type *)expr`
+    // casts only backtrack when expression parsing fails.
+    let qual_cast_id_rule = g.production_id(qualified_cast_type, [postfix, scope, id]);
+    let qual_cast_type_rule = g.production_id(qualified_cast_type, [postfix, scope, type_id]);
+    let global_cast_id_rule = g.production_id(qualified_cast_type, [scope, id]);
+    for lookahead in [rp, star, amp] {
+        g.allow_conflict(field_scope_rule, qual_cast_id_rule, lookahead);
+        g.allow_conflict(field_type_scope_rule, qual_cast_type_rule, lookahead);
+        g.allow_conflict(global_field_rule, global_cast_id_rule, lookahead);
+        g.allow_conflict(global_type_rule, global_cast_id_rule, lookahead);
+    }
     for base_rule in unresolved_base_argument_rules {
         for lookahead in [comma, gt] {
             g.allow_conflict(base_rule, primary_identifier_rule, lookahead);
@@ -3989,6 +4041,13 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.allow_conflict(primary_identifier_rule, cast_ptr_amp, amp);
     g.allow_conflict(primary_identifier_rule, range_rvalue_rule, andand);
     g.allow_conflict(elaborated_type_spec_rule, elaborated_compound_lit_rule, rp);
+    g.allow_conflict(elaborated_type_spec_rule, elaborated_cast_rule, rp);
+    g.allow_conflict(elaborated_type_spec_rule, const_elaborated_cast_rule, rp);
+    g.allow_conflict(elaborated_type_spec_rule, cast_ptr_star, star);
+    g.allow_conflict(elaborated_type_spec_rule, cast_ptr_amp, amp);
+    g.allow_conflict(qualified_type_spec_rule, const_qualified_cast_rule, rp);
+    g.allow_conflict(qualified_type_spec_rule, cast_ptr_star, star);
+    g.allow_conflict(qualified_type_spec_rule, cast_ptr_amp, amp);
     g.allow_conflict(declarator_identifier_rule, attr_init_decl_rule, lbracket);
     for rule in class_tag_rules {
         g.allow_conflict(rule, bound_qualified_type_rule, scope);
@@ -4111,6 +4170,13 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     }
     g.allow_conflict(pointer_declarator_rule, empty_parameters_rule, lp);
     g.allow_conflict(pointer_declarator_rule, declaration_modifier_rule, lp);
+    for lookahead in identifier_tokens {
+        g.allow_conflict(
+            pointer_declarator_rule,
+            pointer_decl_modifier_rule,
+            lookahead,
+        );
+    }
     g.allow_conflict(declarator_identifier_rule, parameters_rule, lp);
     g.allow_conflict(declarator_identifier_rule, declaration_modifier_rule, lp);
     g.allow_conflict(declarator_function_rule, body_rule, lb);

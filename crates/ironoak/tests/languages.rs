@@ -5386,3 +5386,272 @@ fn wave5_typescript_and_javascript_spec_constructs() {
         assert_tree(&tree);
     }
 }
+
+#[test]
+fn wave6_cpp_spec_constructs_and_precedence() {
+    let mut cpp = Parser::new(Language::cpp());
+    for valid in [
+        // C++11 [dcl.stc] storage-class specifier combinations with thread_local.
+        "static thread_local int counter = 0;\n",
+        "thread_local static int counter = 0;\n",
+        "extern thread_local int counter;\n",
+        "thread_local int counter = 1;\n",
+        // C++ [dcl.ptr] / [dcl.type.cv] volatile qualifiers on pointers and types.
+        "void f() { void *volatile ptr = 0; volatile int x = 1; const volatile int *const volatile p = 0; }\n",
+        // C++ [expr.prim.id.qual] global-scope & qualified operator-function-ids.
+        "void f() { void *p = ::operator new((size_t)-1); ::operator delete(p); }\n",
+        "void f() { void *p = ::operator new[](16); ::operator delete[](p); }\n",
+        // C++ [expr.cast] C-style casts with elaborated and qualified type-ids.
+        "void f() { void *p = (struct sockaddr *)&addr; int n = (std::size_t)len; }\n",
+        "void f() { auto x = (const struct sockaddr *)p; auto y = (const std::string &)s; }\n",
+        "void f() { auto x = (std::string::size_type)n; auto y = (std::string *)p; auto z = (::size_t)n; }\n",
+        // Function-type template argument inside typedef alongside static thread_local.
+        "namespace n { struct Req {}; struct Res {}; struct S { typedef std::function<void(const Req &, Res &)> Handler; }; static thread_local int x = 0; }\n",
+        // Adjacent string literal concatenation across lines.
+        "void f() { if (strcmp(m, \"part one \" \"part two\\n\") != 0) abort(); }\n",
+    ] {
+        let tree = cpp.parse(valid).unwrap();
+        assert!(
+            !tree.root().has_error(),
+            "rejected valid C++: {valid:?}\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.statistics().errors, 0);
+        assert_tree(&tree);
+    }
+
+    // Choice-0 precedence checks: parenthesized qualified expressions before binary operators
+    // MUST parse as binary expressions, NEVER as C-style casts of unary +/-/*/&.
+    for (source, expected_node) in [
+        ("int f() { return (std::a) + 1; }\n", "additive_expression"),
+        ("int f() { return (std::a) - b; }\n", "additive_expression"),
+        (
+            "int f() { return (std::a) * b; }\n",
+            "multiplicative_expression",
+        ),
+        (
+            "int f() { return (std::a) & b; }\n",
+            "bitwise_and_expression",
+        ),
+    ] {
+        let tree = cpp.parse(source).unwrap();
+        assert!(!tree.root().has_error(), "{source}\n{}", tree.sexp());
+        let sexp = tree.sexp();
+        assert!(sexp.contains(expected_node), "{source}\n{sexp}");
+        assert!(
+            !sexp.contains("c_style_cast_expression"),
+            "parenthesized qualified expression misparsed as cast: {source}\n{sexp}"
+        );
+    }
+
+    let qual_cast = cpp.parse("int f() { return (std::size_t)n; }\n").unwrap();
+    assert!(!qual_cast.root().has_error());
+    assert!(qual_cast.sexp().contains("c_style_cast_expression"));
+
+    // Adversarial negative cases: member-access `(a.b) x` is NOT a valid cast, malformed casts/operators must fail.
+    for invalid in [
+        "int f() { return (a.b) x; }\n",
+        "int f() { return (struct) x; }\n",
+        "int f() { void *p = ::operator (1); }\n",
+        "static thread_local = 1;\n",
+        "int f() { int *const = 0; }\n",
+    ] {
+        let tree = cpp.parse(invalid).unwrap();
+        assert!(
+            tree.root().has_error(),
+            "accepted invalid C++: {invalid:?}\n{}",
+            tree.sexp()
+        );
+        assert_tree(&tree);
+    }
+}
+
+#[test]
+fn wave6_php_spec_constructs_and_precedence() {
+    let mut php = Parser::new(Language::php());
+    for valid in [
+        // Namespace-qualified boolean/null constants (case-insensitive).
+        "<?php if (\\false) { return \\true; } return \\null;\n",
+        "<?php if (\\FALSE || namespace\\true) { $x = \\NULL; }\n",
+        "<?php class C { private $ok = \\false; const MAP = ['a' => \\true]; public function f($v = \\false): void {} }\n",
+        // PHP 7/8 soft & semi-reserved keywords as standalone function names.
+        "<?php function readonly($a, $b = true) { return $a; }\n",
+        "<?php function object(string $data, string $type = 'unknown'): string { return $data; }\n",
+        "<?php function &enum(int $x): int { return $x; }\n",
+        // PHP 5.5+ foreach list() destructuring (keyed, unkeyed, nested, empty slots, by-ref).
+        "<?php foreach ($items as $k => list($a, $b)) { echo $a; }\n",
+        "<?php foreach ($items as list($a, list($b, $c))) { echo $b; }\n",
+        "<?php foreach ($items as list(, $second)) { echo $second; }\n",
+        "<?php foreach ($items as $k => list(&$x, 'y' => $y)) { $x = $y; }\n",
+        // Stacked unary prefix operators with logical NOT.
+        "<?php $a = (bool) ! $this->flag; $b = (int) !self::eq($x, $y);\n",
+        "<?php if (@!isset($var->{$prop})) { return !(bool) $x; }\n",
+        "<?php $z = (bool) ! (int) ! $x; $w = -!$y; $t = ~!$y;\n",
+        "<?php $c = (bool) !$x instanceof Foo;\n",
+        // PHP 8.4 abstract properties with property hooks.
+        "<?php abstract class C { abstract public array $items { get; } abstract protected string $name { get; set; } }\n",
+    ] {
+        let tree = php.parse(valid).unwrap();
+        assert!(
+            !tree.root().has_error(),
+            "rejected valid PHP: {valid:?}\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.statistics().errors, 0);
+        assert_tree(&tree);
+    }
+
+    // Precedence check: `(bool) !$x instanceof Foo` must retain `instanceof` under unary `!`.
+    let prec = php
+        .parse("<?php $c = (bool) !$x instanceof Foo;\n")
+        .unwrap();
+    assert!(!prec.root().has_error());
+    assert!(prec.sexp().contains("instanceof_expression"));
+    assert!(prec.sexp().contains("logical_not_expression"));
+
+    // Adversarial negative cases: reserved keywords as function names, malformed foreach/hooks/casts.
+    for invalid in [
+        "<?php function if($a) {}\n",
+        "<?php function class($a) {}\n",
+        "<?php function return($a) {}\n",
+        "<?php foreach ($a as $k => list($x) {}\n",
+        "<?php $a = (bool) !;\n",
+        "<?php abstract class C { abstract public array $items; }\n",
+    ] {
+        let tree = php.parse(invalid).unwrap();
+        assert!(
+            tree.root().has_error(),
+            "accepted invalid PHP: {invalid:?}\n{}",
+            tree.sexp()
+        );
+        assert_tree(&tree);
+    }
+}
+
+#[test]
+fn wave6_csharp_spec_constructs_and_precedence() {
+    let mut cs = Parser::new(Language::csharp());
+    for valid in [
+        // C# 9 contextual keyword `with` as lambda parameter, variable, and member identifier.
+        "class C { void F() { var b = new Browser(with => with.Module<M>()); } }\n",
+        "class C { void F() { var b = new Browser((with) => { with.HttpRequest(); }); } }\n",
+        "class C { void F() { var b = new Browser(async with => await with.Run()); } }\n",
+        "class C { void F() { var b = ctx ?? (with => { }); } }\n",
+        "class C { void F() { var with = 1; var y = with + 2; } }\n",
+        // Record `with`-expressions MUST remain intact alongside contextual `with` identifiers.
+        "class C { void F() { var b = a with { Prop = 1 }; var c = (a) with { Prop = 2 }; } }\n",
+        // C# 15 collection-expression `with(...)` MUST remain intact.
+        "class C { void F() { var a = (List<int>)[1, 2]; var b = (List<int>)[..xs]; var c = [with(10), 1, 2]; } }\n",
+        // Parenthesized cast followed by indexer and member invocation (must NOT commit to cast-of-collection).
+        "class C { void F() { ((IReadOnlyDictionary<string, object>)env)[typeof(object).FullName].ShouldBeSameAs(expected); } }\n",
+        "class C { void F() { (arr)[0].ToString(); } }\n",
+        // Ternary `<` and LINQ `where x is T select x as T`.
+        "class C { void F() { int max = length < 0 ? reader.FieldCount : startBound + length; } }\n",
+        "class C { void F() { var q = from x in items where x is IDisposable select x as IDisposable; } }\n",
+    ] {
+        let tree = cs.parse(valid).unwrap();
+        assert!(
+            !tree.root().has_error(),
+            "rejected valid C#: {valid:?}\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.statistics().errors, 0);
+        assert_tree(&tree);
+    }
+
+    // Disambiguation checks: `a with { Prop = 1 }` is `switch_with_expression`;
+    // `((Dict<string, object>)env)[k].Foo()` is indexed `postfix_expression`, NOT `collection_expression`.
+    let with_expr = cs
+        .parse("class C { void F() { var b = a with { Prop = 1 }; } }\n")
+        .unwrap();
+    assert!(!with_expr.root().has_error());
+    assert!(with_expr.sexp().contains("switch_with_expression"));
+
+    let cast_idx = cs
+        .parse("class C { void F() { ((Dict<string, object>)env)[k].Foo(); } }\n")
+        .unwrap();
+    assert!(!cast_idx.root().has_error());
+    assert!(cast_idx.sexp().contains("postfix_expression"));
+    assert!(
+        !cast_idx.sexp().contains("collection_expression"),
+        "cast-indexer misparsed as collection_expression: {}",
+        cast_idx.sexp()
+    );
+
+    // Adversarial negative cases: C# 10 attributes require parenthesized lambda params (`[Attr] with => 1` is CS8916),
+    // malformed `with` expressions and unclosed casts must fail.
+    for invalid in [
+        "class C { void F() { var f = [Attr] with => 1; } }\n",
+        "class C { void F() { var b = a with { Prop = ; }; } }\n",
+        "class C { void F() { ((Dict<string, object>)env)[.Foo(); } }\n",
+    ] {
+        let tree = cs.parse(invalid).unwrap();
+        assert!(
+            tree.root().has_error(),
+            "accepted invalid C#: {invalid:?}\n{}",
+            tree.sexp()
+        );
+        assert_tree(&tree);
+    }
+}
+
+#[test]
+fn wave6_c_spec_constructs_and_precedence() {
+    let mut c = Parser::new(Language::c());
+    for valid in [
+        // C99 §6.10.3 leading empty macro arguments on macro invocations.
+        "ph_gen(, edata_avail, edata_t, avail_link, edata_comp)\n",
+        "rb_gen(,, a, b)\n",
+        "void f(void) { MACRO(, a) MACRO(,, a, b) }\n",
+        // Macro arguments containing brace initializers, statements, and declarations.
+        "void f(void) { item_t x INIT({0}); item_t y INIT({ .a = 1, .b = {2} }); }\n",
+        "void f(void) { VERBOSE(const char *txt); VERBOSE(char buffer[64]); }\n",
+        "void f(void) { IGNORE_DEPRECATION(free_chain(p);) return; }\n",
+        // C99 §6.7.2/§6.7.3 post-void cv-qualifiers in parameters.
+        "static int cmp(void const **a, void volatile *b) { return a == (void const **)b; }\n",
+        // C-style casts with unresolved qualifier macros.
+        "void f(void) { p = (z_const Bytef *)buf; }\n",
+        // Preprocessor conditionals inside parameter lists, bitwise-OR chains, and storage declarations.
+        "int f(int a,\n#ifdef USE_EXTRA\nint b,\n#endif\nint c) { return a + c; }\n",
+        "void f(void) { flags = F_A\n#ifdef USE_B\n | F_B\n#endif\n ; }\n",
+        "static\n#ifndef TEST\nint x = 1;\n#endif\n",
+    ] {
+        let tree = c.parse(valid).unwrap();
+        assert!(
+            !tree.root().has_error(),
+            "rejected valid C: {valid:?}\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.statistics().errors, 0);
+        assert_tree(&tree);
+    }
+
+    // Disambiguation checks: `f()` stays empty argument list; `{0}` vs `{ stmt(); }` stay distinct.
+    let zero_arg = c.parse("void f(void) { g(); }\n").unwrap();
+    assert!(!zero_arg.root().has_error());
+    assert!(zero_arg.sexp().contains("argument_list"));
+
+    let init_arg = c.parse("void f(void) { M({0, 1}); }\n").unwrap();
+    assert!(!init_arg.root().has_error());
+    let stmt_arg = c.parse("void f(void) { M({ x = 1; }); }\n").unwrap();
+    assert!(!stmt_arg.root().has_error());
+    assert!(stmt_arg.sexp().contains("compound_statement"));
+
+    // Adversarial negative cases: invalid C syntax and empty args in ordinary calls/includes must fail.
+    for invalid in [
+        "void f(void) { int x = 1 + ; }\n",
+        "void f(void) { foo(1 2); }\n",
+        "void f(void) { call(,); }\n",
+        "#include MACRO(arg1,, arg2)\n",
+        "void f(void) { M({ 0; 1 }); }\n",
+        "static int cmp(void const) { return 0; }\n",
+    ] {
+        let tree = c.parse(invalid).unwrap();
+        assert!(
+            tree.root().has_error(),
+            "accepted invalid C: {invalid:?}\n{}",
+            tree.sexp()
+        );
+        assert_tree(&tree);
+    }
+}

@@ -529,9 +529,7 @@ fn auto_grow_scales_ambiguity_decisions_and_recovers_after_attempt_cap() {
         ambiguous_with_error.push_str(&format!("  custom_ret_t a{i} = (custom_ret_t){i};\n"));
     }
     ambiguous_with_error.push_str("  return 0;\n}\n");
-    ambiguous_with_error.push_str(
-        "int broken(int x,\n#ifdef FEATURE\n  int y,\n#endif\n  int z) { return x + z; }\n",
-    );
+    ambiguous_with_error.push_str("int broken(int x, int y { return x + ; }\n");
     ambiguous_with_error.push_str("int after_err(void) { return 42; }\n");
 
     let recovered = auto_parser.parse(&ambiguous_with_error).unwrap();

@@ -1135,12 +1135,36 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
     );
     g.production(import, [use_kw, import_kind, import_target, semi]);
     g.production(item, [stmt]);
-    g.production(function, [function_kw, identifier, lp, params, rp, block]);
+    let function_name = g.nonterminal("function_name", false);
+    let soft_keywords = [
+        readonly_kw,
+        object_kw,
+        enum_kw,
+        from_kw,
+        int_kw,
+        float_kw,
+        string_kw,
+        bool_kw,
+        void_kw,
+        integer_kw,
+        boolean_kw,
+        double_kw,
+        real_kw,
+        binary_kw,
+    ];
+    g.production(function_name, [identifier]);
+    for token in soft_keywords {
+        g.production(function_name, [token]);
+    }
+    g.production(
+        function,
+        [function_kw, function_name, lp, params, rp, block],
+    );
     g.production(
         function,
         [
             function_kw,
-            identifier,
+            function_name,
             lp,
             params,
             rp,
@@ -1150,7 +1174,7 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
         ],
     );
     for return_type in [vec![], vec![colon, return_ty]] {
-        let mut signature = vec![function_kw, amp, identifier, lp, params, rp];
+        let mut signature = vec![function_kw, amp, function_name, lp, params, rp];
         signature.extend(return_type);
         signature.push(block);
         g.production(function, signature);
@@ -1449,6 +1473,11 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
     g.production(property, [modifiers, ty, prop_decls, semi]);
     g.production(property, [modifiers, prop_decl, property_hooks]);
     g.production(property, [modifiers, ty, prop_decl, property_hooks]);
+    g.production(property, [abstract_modifiers, prop_decl, property_hooks]);
+    g.production(
+        property,
+        [abstract_modifiers, ty, prop_decl, property_hooks],
+    );
     g.production(params, []);
     g.production(params, [plist]);
     g.production(plist, [param]);
@@ -1862,6 +1891,7 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
     g.production(heredoc_interpolation, [heredoc_dollar_brace, expr, rb]);
     let foreach_opt_binding = g.nonterminal("foreach_optional_binding", false);
     g.production(foreach_pattern, [ls, foreach_patterns, rs]);
+    g.production(foreach_pattern, [list_kw, lp, foreach_patterns, rp]);
     g.production(foreach_patterns, [foreach_opt_binding]);
     g.production(
         foreach_patterns,
@@ -1979,6 +2009,10 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
     g.production(open_instanceof, [open_unary]);
     g.production(open_not, [open_instanceof]);
     g.production(open_not, [bang, open_not]);
+    g.production(open_not, [lp, cast_type, rp, bang, open_not]);
+    for op in [plus, minus, at, tilde] {
+        g.production(open_not, [op, bang, open_not]);
+    }
     let open_shift = g.nonterminal("assignment_shift_expression", false);
     let shift = g.nonterminal("shift_expression", false);
     let pipe_expr = g.nonterminal("pipe_expression", false);
@@ -2180,6 +2214,10 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
     g.production(instanceof_member, [instanceof_member, ls, expr, rs]);
     g.production(logical_not, [instanceof]);
     g.production(logical_not, [bang, logical_not]);
+    g.production(logical_not, [lp, cast_type, rp, bang, logical_not]);
+    for op in [plus, minus, at, tilde] {
+        g.production(logical_not, [op, bang, logical_not]);
+    }
     for op in [lt, gt, le, ge] {
         g.production(compare, [compare, op, shift]);
     }
@@ -2323,6 +2361,10 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
     g.production(primary, [true_kw]);
     g.production(primary, [false_kw]);
     g.production(primary, [null_kw]);
+    for kw_const in [true_kw, false_kw, null_kw] {
+        g.production(primary, [namespace_separator, kw_const]);
+        g.production(primary, [namespace_kw, namespace_separator, kw_const]);
+    }
     g.production(primary, [new_kw, name]);
     g.production(primary, [qualified_object_creation]);
     g.production(

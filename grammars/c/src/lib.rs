@@ -1352,6 +1352,10 @@ fn build() -> OwnedGrammar {
     );
     g.production(declaration_base, [declaration_type_spec]);
     g.production(declaration_base, [storage, declaration_type_spec]);
+    g.production(
+        declaration_base,
+        [storage, preproc_lines, declaration_type_spec],
+    );
     g.production(declaration_base, [declaration_type_spec, storage]);
     g.production(declaration_base, [storage, declaration_type_spec, storage]);
     g.production(
@@ -1442,7 +1446,9 @@ fn build() -> OwnedGrammar {
     g.production(definition_params, [params]);
     g.production(definition_params, [params, unresolved_attributes]);
     g.production(param_items, [param]);
+    g.production(param_items, [preproc_lines, param]);
     g.production(param_items, [param_items, comma, param]);
+    g.production(param_items, [param_items, comma, preproc_lines, param]);
     g.production(param_items, [param_items, conditional_line]);
     g.production(variadic_param_items, [param_items, comma, ellipsis]);
     g.production(variadic_param_items, [ellipsis]);
@@ -1504,6 +1510,14 @@ fn build() -> OwnedGrammar {
             type_qualifiers,
             abstract_parameter_declarator,
         ],
+    );
+    g.production(
+        param,
+        [kvoid, type_qualifier, star, named_parameter_declarator],
+    );
+    g.production(
+        param,
+        [kvoid, type_qualifier, star, abstract_parameter_declarator],
     );
     g.production(
         named_parameter_declarator,
@@ -1589,6 +1603,10 @@ fn build() -> OwnedGrammar {
     let ordinary_expression = g.production_id(primary, [ordinary_id]);
     // Unresolved syntax does not add a typedef binding.
     g.production(type_name, [unresolved_type, ptr_stars]);
+    g.production(
+        type_name,
+        [unresolved_modifiers, unresolved_type, ptr_stars],
+    );
     g.production(
         type_name,
         [unresolved_type, ptr_stars, abstract_function_pointer],
@@ -1753,7 +1771,9 @@ fn build() -> OwnedGrammar {
         [ls, assign_expr, ellipsis, assign_expr, rs],
     );
 
+    g.production(compound_stmt, [lb, rb]);
     g.production(compound_stmt, [lb, block_items, rb]);
+    g.production(compound_stmt, [lb, terminal_labels, rb]);
     g.production(compound_stmt, [lb, block_items, terminal_labels, rb]);
     g.production(compound_stmt, [conditional_compound]);
     g.production(compound_stmt, [conditional_if_compound]);
@@ -1764,6 +1784,16 @@ fn build() -> OwnedGrammar {
         [
             lb,
             block_items,
+            preproc_else_tok,
+            directive_newline,
+            for_header,
+            compound_stmt,
+        ],
+    );
+    let conditional_compound_empty_rule = g.production_id(
+        conditional_compound,
+        [
+            lb,
             preproc_else_tok,
             directive_newline,
             for_header,
@@ -1784,6 +1814,19 @@ fn build() -> OwnedGrammar {
             compound_stmt,
         ],
     );
+    let conditional_if_compound_empty_rule = g.production_id(
+        conditional_if_compound,
+        [
+            lb,
+            preproc_else_tok,
+            directive_newline,
+            kif,
+            lp,
+            expr,
+            rp,
+            compound_stmt,
+        ],
+    );
     let conditional_plain_compound_rule = g.production_id(
         conditional_plain_compound,
         [
@@ -1793,6 +1836,10 @@ fn build() -> OwnedGrammar {
             directive_newline,
             compound_stmt,
         ],
+    );
+    let conditional_plain_compound_empty_rule = g.production_id(
+        conditional_plain_compound,
+        [lb, preproc_else_tok, directive_newline, compound_stmt],
     );
     let conditional_do_block_rule = g.production_id(
         conditional_do_block,
@@ -1807,6 +1854,50 @@ fn build() -> OwnedGrammar {
             rp,
             lb,
             block_items,
+            rb,
+        ],
+    );
+    let conditional_do_block_empty_rule = g.production_id(
+        conditional_do_block,
+        [
+            lb,
+            preproc_else_tok,
+            directive_newline,
+            kwhile,
+            lp,
+            expr,
+            rp,
+            lb,
+            block_items,
+            rb,
+        ],
+    );
+    let conditional_do_block_empty_tail_rule = g.production_id(
+        conditional_do_block,
+        [
+            lb,
+            block_items,
+            preproc_else_tok,
+            directive_newline,
+            kwhile,
+            lp,
+            expr,
+            rp,
+            lb,
+            rb,
+        ],
+    );
+    let conditional_do_block_both_empty_rule = g.production_id(
+        conditional_do_block,
+        [
+            lb,
+            preproc_else_tok,
+            directive_newline,
+            kwhile,
+            lp,
+            expr,
+            rp,
+            lb,
             rb,
         ],
     );
@@ -1829,26 +1920,37 @@ fn build() -> OwnedGrammar {
         if lookahead == preproc_else_tok {
             for rule in [
                 conditional_compound_rule,
+                conditional_compound_empty_rule,
                 conditional_if_compound_rule,
+                conditional_if_compound_empty_rule,
                 conditional_plain_compound_rule,
+                conditional_plain_compound_empty_rule,
                 conditional_do_block_rule,
+                conditional_do_block_empty_rule,
+                conditional_do_block_empty_tail_rule,
+                conditional_do_block_both_empty_rule,
                 conditional_do_statement_rule,
             ] {
                 g.allow_conflict(directive_rule, rule, directive_newline);
             }
         }
     }
-    g.production(block_items, []);
-    g.production(block_items, [block_items, stmt]);
-    g.production(block_items, [block_items, decl]);
-    g.production(block_items, [block_items, struct_def]);
-    g.production(block_items, [block_items, enum_def]);
-    g.production(block_items, [block_items, typedef_decl]);
-    g.production(block_items, [block_items, unresolved_typedef]);
-    g.production(block_items, [block_items, preproc_line]);
+    for bi in [
+        stmt,
+        decl,
+        struct_def,
+        enum_def,
+        typedef_decl,
+        unresolved_typedef,
+        preproc_line,
+    ] {
+        g.production(block_items, [bi]);
+        g.production(block_items, [block_items, bi]);
+    }
     g.production(macro_statement, [macro_statement_call]);
     let bare_macro_statement_rule = g.production_id(macro_statement, [macro_statement_head]);
-    g.production(macro_statement_call, [macro_statement_head, args]);
+    let macro_args = g.nonterminal("macro_argument_list", false);
+    g.production(macro_statement_call, [macro_statement_head, macro_args]);
 
     for rule in [
         g.production_id(stmt, [matched_stmt]),
@@ -2023,7 +2125,7 @@ fn build() -> OwnedGrammar {
     g.production(expr_stmt, [semi]);
 
     g.production(expr, [comma_expr]);
-    g.production(comma_expr, [assign_expr]);
+    let comma_expr_base_rule = g.production_id(comma_expr, [assign_expr]);
     g.production(comma_expr, [comma_expr, comma, assign_expr]);
     g.production(assign_expr, [cond_expr]);
     g.production(assign_expr, [unary, assign_op, assign_expr]);
@@ -2047,15 +2149,18 @@ fn build() -> OwnedGrammar {
     g.production(cond_expr, [logical_or, question, expr, colon, cond_expr]);
     let logical_or_base_rule = g.production_id(logical_or, [logical_and]);
     let logical_or_chain_rule = g.production_id(logical_or, [logical_or, or, logical_and]);
-    g.production(logical_and, [bit_or]);
-    g.production(logical_and, [logical_and, and, bit_or]);
+    let logical_and_base_rule = g.production_id(logical_and, [bit_or]);
+    let logical_and_chain_rule = g.production_id(logical_and, [logical_and, and, bit_or]);
     g.production(logical_and, [logical_and, conditional_line]);
     for &(shift_rule, lookahead) in &conditional_shift_rules {
         g.commit_shift(logical_or_base_rule, shift_rule, lookahead);
         g.commit_shift(logical_or_chain_rule, shift_rule, lookahead);
+        g.commit_shift(logical_and_base_rule, shift_rule, lookahead);
+        g.commit_shift(logical_and_chain_rule, shift_rule, lookahead);
     }
     g.production(bit_or, [bit_xor]);
     g.production(bit_or, [bit_or, pipe, bit_xor]);
+    g.production(bit_or, [bit_or, conditional_line]);
     g.production(bit_xor, [bit_and]);
     g.production(bit_xor, [bit_xor, caret, bit_and]);
     g.production(bit_and, [equality]);
@@ -2116,25 +2221,71 @@ fn build() -> OwnedGrammar {
     g.production(update_expr, [postfix, inc]);
     g.production(update_expr, [postfix, dec]);
 
+    // C99 §6.10.3 argument lists (including empty macro arguments `f(, a)`, `f(a, , b)`, `f(a, )`,
+    // `f(,)` while keeping 0-arg `f()` uniquely `[lp, rp]`), plus brace initializers, statements,
+    // and declaration arguments passed to function-like macros.
+    let arg_item = g.nonterminal("argument_item", false);
+    let leading_commas = g.nonterminal("macro_leading_empty_arguments", false);
+    let macro_init_arg = g.nonterminal("macro_initializer_argument", false);
+    let macro_init_items = g.nonterminal("macro_initializer_items", false);
+    let macro_init_item = g.nonterminal("macro_initializer_item", false);
+    let macro_init_value = g.nonterminal("macro_initializer_value", false);
+    g.production(macro_init_arg, [lb, macro_init_items, rb]);
+    g.production(macro_init_arg, [lb, macro_init_items, comma, rb]);
+    g.production(macro_init_items, [macro_init_item]);
+    g.production(macro_init_items, [macro_init_items, comma, macro_init_item]);
+    g.production(macro_init_item, [macro_init_value]);
+    g.production(macro_init_item, [designators, assign, macro_init_value]);
+    let macro_init_expr_rule = g.production_id(macro_init_value, [assign_expr]);
+    g.production(macro_init_value, [macro_init_arg]);
+    g.allow_conflict(macro_init_expr_rule, comma_expr_base_rule, comma);
     let argument_start_rules = [
         g.production_id(args, [lp, rp]),
         g.production_id(args, [lp, arg_items, rp]),
     ];
-    for rule in argument_start_rules {
+    g.production(macro_args, [args]);
+    // C99 §6.10.3 leading empty macro arguments (`ph_gen(, a, b)`, `ph_gen(,, a, b)`)
+    // sharing `arg_items` so state count stays bounded while ordinary `call(,);` and
+    // `#include MACRO(a,, b)` remain strictly rejected.
+    g.production(leading_commas, [comma]);
+    g.production(leading_commas, [leading_commas, comma]);
+    let macro_empty_args_start_rule =
+        g.production_id(macro_args, [lp, leading_commas, arg_items, rp]);
+    for rule in argument_start_rules
+        .into_iter()
+        .chain([macro_empty_args_start_rule])
+    {
         g.allow_conflict(bare_macro_statement_rule, rule, lp);
     }
-    g.production(arg_items, [assign_expr]);
-    g.production(arg_items, [arg_items, comma, assign_expr]);
+    g.production(arg_items, [arg_item]);
+    g.production(arg_items, [arg_items, comma, arg_item]);
     g.production(arg_items, [arg_items, conditional_line]);
     for operator in [eq, neq, lt, gt, lte, gte] {
         g.production(operator_argument, [operator]);
     }
-    g.production(arg_items, [operator_argument]);
-    g.production(arg_items, [arg_items, comma, operator_argument]);
-    for argument in [compound_stmt, type_argument] {
-        g.production(arg_items, [argument]);
-        g.production(arg_items, [arg_items, comma, argument]);
-    }
+    g.production(arg_item, [assign_expr]);
+    g.production(arg_item, [assign_expr, semi]);
+    g.production(arg_item, [operator_argument]);
+    g.production(arg_item, [compound_stmt]);
+    g.production(arg_item, [macro_init_arg]);
+    g.production(arg_item, [type_argument]);
+    let opt_arg_init = g.nonterminal("optional_argument_initializer", false);
+    g.production(opt_arg_init, []);
+    g.production(opt_arg_init, [assign, assign_expr]);
+    g.production(
+        arg_item,
+        [type_spec, declarator_name, parameter_array, opt_arg_init],
+    );
+    g.production(
+        arg_item,
+        [
+            type_spec,
+            pointer_chain,
+            declarator_name,
+            parameter_array,
+            opt_arg_init,
+        ],
+    );
     g.production(type_argument, [type_spec, pointer_chain]);
     g.production(type_argument, [unresolved_type, pointer_chain]);
     for known in [base_type, kvoid, type_id] {
@@ -2231,6 +2382,9 @@ fn build() -> OwnedGrammar {
             g.allow_conflict(rule, macro_statement_head_rule, lookahead);
         }
         for &(_, lookahead) in &conditional_shift_rules {
+            g.allow_conflict(rule, macro_statement_head_rule, lookahead);
+        }
+        for lookahead in [preproc_define_tok, preproc_undef_tok] {
             g.allow_conflict(rule, macro_statement_head_rule, lookahead);
         }
     }
@@ -2432,6 +2586,8 @@ fn build() -> OwnedGrammar {
 
     g.scope_on_shift(compound_stmt, lb, 0, 1);
     g.scope_on_shift(compound_stmt, rb, 1, 0);
+    g.scope_on_shift(macro_init_arg, lb, 0, 1);
+    g.scope_on_shift(macro_init_arg, rb, 1, 0);
     g.scope_on_shift(conditional_compound, lb, 0, 1);
     // The alternate block and its for header each open a scope.
     g.pop_scope_on_reduce(conditional_compound, 2);
