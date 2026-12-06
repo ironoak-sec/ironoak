@@ -4125,8 +4125,13 @@ ENTRY(ironoak_parse_ambiguous):
 .Llayout_spaces:
     cmp r9d, edx
     jae .Llayout_compare
-    cmp byte ptr [rsi + r9], 32
+    movzx r11d, byte ptr [rsi + r9]
+    cmp r11d, 32
+    je .Llayout_space_inc
+    cmp r11d, 9
     jne .Llayout_bad_indent
+    or r10d, 7
+.Llayout_space_inc:
     inc r9d
     inc r10d
     jmp .Llayout_spaces

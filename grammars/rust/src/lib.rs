@@ -580,6 +580,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(ident, [default_kw]);
     g.production(ident, [union_kw]);
     g.production(ident, [raw_kw]);
+    // Rust 2024 `gen` is a valid identifier in member/fn/field/qualified-path positions
+    // while keeping bare `gen { ... }` unambiguous as `gen_block_expression`.
+    let member_ident = g.nonterminal("member_ident", false);
+    g.production(member_ident, [ident]);
+    g.production(member_ident, [gen_kw]);
 
     let module_items = g.nonterminal("module_items", false);
     g.production(document, [module_items]);
@@ -831,7 +836,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         fn_sig_tail,
         [
             fn_kw,
-            ident,
+            member_ident,
             opt_generics,
             lp,
             params,
@@ -845,7 +850,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         fn_sig_tail,
         [
             fn_kw,
-            ident,
+            member_ident,
             opt_generics,
             lp,
             params,
@@ -860,7 +865,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         fn_method_tail,
         [
             fn_kw,
-            ident,
+            member_ident,
             opt_generics,
             lp,
             params,
@@ -1204,12 +1209,12 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         [for_kw, lt, lifetime_list, gt, type_path],
     );
     g.production(path, [ident]);
-    g.production(path, [path_sep, ident]);
+    g.production(path, [path_sep, member_ident]);
     g.production(crate_identifier, [crate_kw]);
     g.production(path, [crate_identifier]);
     g.production(path, [super_kw]);
     g.production(path, [self_kw]);
-    g.production(path, [path, path_sep, ident]);
+    g.production(path, [path, path_sep, member_ident]);
     g.production(path, [path, path_sep, crate_identifier]);
     g.production(path, [path, path_sep, super_kw]);
     g.production(path, [path, path_sep, self_kw]);
@@ -1514,14 +1519,14 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         struct_pattern_field_list,
         [struct_pattern_field_list, comma, struct_pattern_field],
     );
-    g.production(struct_pattern_field, [ident]);
-    g.production(struct_pattern_field, [mut_kw, ident]);
-    g.production(struct_pattern_field, [ref_kw, ident]);
-    g.production(struct_pattern_field, [ref_kw, mut_kw, ident]);
-    g.production(struct_pattern_field, [ident, colon, match_pattern]);
+    g.production(struct_pattern_field, [member_ident]);
+    g.production(struct_pattern_field, [mut_kw, member_ident]);
+    g.production(struct_pattern_field, [ref_kw, member_ident]);
+    g.production(struct_pattern_field, [ref_kw, mut_kw, member_ident]);
+    g.production(struct_pattern_field, [member_ident, colon, match_pattern]);
     g.production(
         struct_pattern_field,
-        [ident, colon, nested_pattern_alternatives],
+        [member_ident, colon, nested_pattern_alternatives],
     );
     g.production(
         struct_pattern_field,
@@ -1754,8 +1759,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         }
         g.production(suffix, [atom]);
         g.production(suffix, [suffix, args]);
-        g.production(suffix, [suffix, dot, ident, path_sep, type_arguments, args]);
-        g.production(suffix, [suffix, dot, ident]);
+        g.production(
+            suffix,
+            [suffix, dot, member_ident, path_sep, type_arguments, args],
+        );
+        g.production(suffix, [suffix, dot, member_ident]);
         g.production(suffix, [suffix, dot, integer]);
         g.production(suffix, [suffix, dot, float]);
         g.production(suffix, [suffix, dot, await_kw]);
@@ -1763,9 +1771,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(suffix, [suffix, ls, expr, rs]);
         let p_int_dot_call = g.production_id(
             suffix,
-            [integer, dot, ident, path_sep, type_arguments, args],
+            [integer, dot, member_ident, path_sep, type_arguments, args],
         );
-        let p_int_dot_ident = g.production_id(suffix, [integer, dot, ident]);
+        let p_int_dot_ident = g.production_id(suffix, [integer, dot, member_ident]);
         let p_int_dot_int = g.production_id(suffix, [integer, dot, integer]);
         let p_int_dot_float = g.production_id(suffix, [integer, dot, float]);
         let p_int_dot_await = g.production_id(suffix, [integer, dot, await_kw]);
@@ -2122,9 +2130,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             for base in [bare_match_postfix, block_postfix_base, s_postfix] {
                 g.production(
                     s_postfix,
-                    [base, dot, ident, path_sep, type_arguments, args],
+                    [base, dot, member_ident, path_sep, type_arguments, args],
                 );
-                g.production(s_postfix, [base, dot, ident]);
+                g.production(s_postfix, [base, dot, member_ident]);
                 g.production(s_postfix, [base, dot, integer]);
                 g.production(s_postfix, [base, dot, float]);
                 g.production(s_postfix, [base, dot, await_kw]);
@@ -2134,9 +2142,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             g.production(s_postfix, [s_postfix, ls, expr, rs]);
             let p_int_dot_call = g.production_id(
                 s_postfix,
-                [integer, dot, ident, path_sep, type_arguments, args],
+                [integer, dot, member_ident, path_sep, type_arguments, args],
             );
-            let p_int_dot_ident = g.production_id(s_postfix, [integer, dot, ident]);
+            let p_int_dot_ident = g.production_id(s_postfix, [integer, dot, member_ident]);
             let p_int_dot_int = g.production_id(s_postfix, [integer, dot, integer]);
             let p_int_dot_float = g.production_id(s_postfix, [integer, dot, float]);
             let p_int_dot_await = g.production_id(s_postfix, [integer, dot, await_kw]);
@@ -2189,18 +2197,18 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             for base in [s_non_int_primary, s_dotable_postfix] {
                 g.production(
                     s_dotable_postfix,
-                    [base, dot, ident, path_sep, type_arguments, args],
+                    [base, dot, member_ident, path_sep, type_arguments, args],
                 );
-                g.production(s_dotable_postfix, [base, dot, ident]);
+                g.production(s_dotable_postfix, [base, dot, member_ident]);
                 g.production(s_dotable_postfix, [base, dot, integer]);
                 g.production(s_dotable_postfix, [base, dot, float]);
                 g.production(s_dotable_postfix, [base, dot, await_kw]);
             }
             g.production(
                 s_dotable_postfix,
-                [integer, dot, ident, path_sep, type_arguments, args],
+                [integer, dot, member_ident, path_sep, type_arguments, args],
             );
-            g.production(s_dotable_postfix, [integer, dot, ident]);
+            g.production(s_dotable_postfix, [integer, dot, member_ident]);
             g.production(s_dotable_postfix, [integer, dot, integer]);
             g.production(s_dotable_postfix, [integer, dot, float]);
             g.production(s_dotable_postfix, [integer, dot, await_kw]);
@@ -2269,19 +2277,22 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         struct_expr_field_list,
         [struct_expr_field_list, comma, struct_expr_field],
     );
-    g.production(struct_expr_field, [ident]);
-    g.production(struct_expr_field, [ident, colon, expr]);
-    g.production(struct_expr_field, [ident, colon, block]);
+    g.production(struct_expr_field, [member_ident]);
+    g.production(struct_expr_field, [member_ident, colon, expr]);
+    g.production(struct_expr_field, [member_ident, colon, block]);
     g.production(struct_expr_field, [integer, colon, expr]);
     g.production(struct_expr_field, [integer, colon, block]);
-    g.production(struct_expr_field, [struct_expr_field_attributes, ident]);
     g.production(
         struct_expr_field,
-        [struct_expr_field_attributes, ident, colon, expr],
+        [struct_expr_field_attributes, member_ident],
     );
     g.production(
         struct_expr_field,
-        [struct_expr_field_attributes, ident, colon, block],
+        [struct_expr_field_attributes, member_ident, colon, expr],
+    );
+    g.production(
+        struct_expr_field,
+        [struct_expr_field_attributes, member_ident, colon, block],
     );
     g.production(
         struct_expr_field,
@@ -2585,8 +2596,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(fields, [field]);
     g.production(fields, [fields, comma, field]);
     g.production(fields, [fields, comma]);
-    g.production(field, [visibility, ident, colon, ty]);
-    g.production(field, [statement_attributes, visibility, ident, colon, ty]);
+    g.production(field, [visibility, member_ident, colon, ty]);
+    g.production(
+        field,
+        [statement_attributes, visibility, member_ident, colon, ty],
+    );
     g.production(
         enum_item,
         [
@@ -2776,7 +2790,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(qualified_expression, [lt, ty, gt, path_sep, path]);
     g.production(use_item, [visibility, use_kw, use_tree, semi]);
     g.production(use_tree, [path]);
-    g.production(use_tree, [path, as_kw, ident]);
+    g.production(use_tree, [gen_kw]);
+    g.production(use_tree, [path, as_kw, member_ident]);
+    g.production(use_tree, [gen_kw, as_kw, member_ident]);
     g.production(use_tree, [path, path_sep, star]);
     g.production(use_tree, [path_sep, star]);
     g.production(use_tree, [star]);

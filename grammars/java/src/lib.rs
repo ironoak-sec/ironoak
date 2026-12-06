@@ -1345,6 +1345,7 @@ fn build() -> OwnedGrammar {
     b.production(primary, [this_kw]);
     b.production(primary, [super_kw]);
     b.production(primary, [record_kw]);
+    b.production(primary, [sealed_kw]);
     b.production(primary, [module_kw]);
     b.production(primary, [open_kw]);
     b.production(primary, [number]);
@@ -1496,6 +1497,7 @@ fn build() -> OwnedGrammar {
     b.production(s_primary, [this_kw]);
     b.production(s_primary, [super_kw]);
     b.production(s_primary, [record_kw]);
+    b.production(s_primary, [sealed_kw]);
     b.production(s_primary, [module_kw]);
     b.production(s_primary, [open_kw]);
     b.production(s_primary, [number]);

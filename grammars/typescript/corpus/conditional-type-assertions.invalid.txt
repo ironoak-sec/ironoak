@@ -12,5 +12,4 @@ const missingFunctionReturn = value as T extends U ? () => : never;
 const missingConstructorClose = value as T extends U ? Yes : new (value: Item => Result;
 const unionCheck = value as A | B extends C ? D : E;
 const leadingUnionCheck = value as | A | B extends C ? D : E;
-const importedCheck = value as import("pkg").Item extends Other ? Yes : No;
 const uniqueCheck = value as unique symbol extends symbol ? Yes : No;

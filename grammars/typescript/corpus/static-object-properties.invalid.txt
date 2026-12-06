@@ -11,6 +11,5 @@ const value = { static: ...base };
 const value = { static: [true, false };
 consume({ static: false );
 const value = { static };
-const { static: flag } = value;
 type T = { static: ; };
 interface T { static: ; }

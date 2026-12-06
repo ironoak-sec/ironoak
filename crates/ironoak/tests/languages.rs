@@ -3498,8 +3498,9 @@ fn python_invalid_layout_and_syntax() {
     for source in [
         "if True:\npass\n",
         "if True:\n    pass\n  pass\n",
+        "if True:\n\tpass\n    pass\n",
         "    value = 1\n",
-        "if True:\n\tpass\n",
+        "\tvalue = 1\n",
         "def broken(:\n    pass\n",
         "value =\n",
         "value = [1,\n",
@@ -5113,4 +5114,275 @@ fn python_expanded_constructs_keep_named_nodes() {
             "@\ndef f():\n    pass\n",
         ],
     );
+}
+
+#[test]
+fn wave5_python_tabs_match_walrus_and_del_await() {
+    let mut parser = Parser::new(Language::python());
+    for valid in [
+        "if True:\n\tpass\n",
+        "def init(app):\n\n\t@app.route('/test', methods=['GET'])\n\tdef handler():\n\t\treturn 1\n\n\t@app.route('/post', methods=['POST'])\n\tdef post_handler():\n\t\tfor i in range(4):\n\t\t\tprint(i)\n",
+        "if True:\n\tx = 1\n        y = 2\n",
+        "def check(req):\n    match sfs := req.headers.get('sec-fetch-site'):\n        case 'same-origin' | 'none':\n            return None\n        case _:\n            return sfs\n",
+        "def multi(a, b):\n    match x := a, b:\n        case (1, 2):\n            return x\n",
+        "async def cleanup(self, key):\n    del (await self._aget_session())[key]\n    del (await self._aget_obj()).attr\n",
+    ] {
+        let tree = parser.parse(valid).unwrap();
+        assert!(
+            !tree.root().has_error(),
+            "rejected valid Python: {valid:?}\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.statistics().errors, 0);
+        assert_tree(&tree);
+    }
+
+    for invalid in [
+        "if True:\n\tpass\n    pass\n",
+        "\tx = 1\n",
+        "async def bad(self):\n    del (await self._aget_session())\n",
+        "match := 1:\n    case 1:\n        pass\n",
+        "match x := :\n    case 1:\n        pass\n",
+    ] {
+        let tree = parser.parse(invalid).unwrap();
+        assert!(
+            tree.root().has_error(),
+            "accepted invalid Python: {invalid:?}\n{}",
+            tree.sexp()
+        );
+        assert_tree(&tree);
+    }
+}
+
+#[test]
+fn wave5_java_contextual_sealed_identifier() {
+    let mut parser = Parser::new(Language::java());
+    for valid in [
+        concat!(
+            "class Crypto {\n",
+            "  byte[] sealed;\n",
+            "  void run(byte[] plain, byte[] sealed) {\n",
+            "    byte[] out = new byte[plain.length];\n",
+            "    sealed = out;\n",
+            "    sealed[0] = plain[0];\n",
+            "    int n = sealed.length;\n",
+            "    consume(plain, sealed, n);\n",
+            "  }\n",
+            "}\n",
+        ),
+        concat!(
+            "public sealed class Shape permits Circle, Square {}\n",
+            "public non-sealed class Circle extends Shape {}\n",
+            "public final class Square extends Shape {}\n",
+            "sealed interface Expr permits Lit {}\n",
+            "final class Lit implements Expr {}\n",
+        ),
+    ] {
+        let tree = parser.parse(valid).unwrap();
+        assert!(
+            !tree.root().has_error(),
+            "rejected valid Java: {valid:?}\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.statistics().errors, 0);
+        assert_tree(&tree);
+    }
+
+    for invalid in [
+        "public sealed class {}\n",
+        "class C { void f() { byte[] sealed = ; } }\n",
+        "public sealed class Shape permits {}\n",
+    ] {
+        let tree = parser.parse(invalid).unwrap();
+        assert!(
+            tree.root().has_error(),
+            "accepted invalid Java: {invalid:?}\n{}",
+            tree.sexp()
+        );
+        assert_tree(&tree);
+    }
+}
+
+#[test]
+fn wave5_rust_contextual_gen_identifier() {
+    let mut parser = Parser::new(Language::rust());
+    for valid in [
+        concat!(
+            "use rand::rngs::OsRng;\n",
+            "use foo::gen;\n",
+            "struct S { gen: u32 }\n",
+            "trait Rng { fn gen(&self) -> u64; }\n",
+            "fn gen() -> u64 { 1 }\n",
+            "fn run(s: S) -> u64 {\n",
+            "    let gen = 1;\n",
+            "    let mut gen = gen + s.gen;\n",
+            "    let a: u64 = OsRng.gen();\n",
+            "    let b = OsRng.gen::<u64>();\n",
+            "    let c = foo::gen();\n",
+            "    let S { gen: g } = S { gen: 2 };\n",
+            "    a + b + c + (g as u64) + (gen as u64)\n",
+            "}\n",
+        ),
+        "fn blocks() { let _a = gen { yield 1; }; let _b = gen move { yield 2; }; }\n",
+    ] {
+        let tree = parser.parse(valid).unwrap();
+        assert!(
+            !tree.root().has_error(),
+            "rejected valid Rust: {valid:?}\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.statistics().errors, 0);
+        assert_tree(&tree);
+    }
+
+    // Verify `gen { ... }` still parses as `gen_block_expression` (not struct literal).
+    let gen_block_tree = parser
+        .parse("fn f() { let _g = gen { yield 1; }; }\n")
+        .unwrap();
+    assert!(!gen_block_tree.root().has_error());
+    assert!(
+        gen_block_tree.sexp().contains("gen_block_expression"),
+        "expected gen_block_expression in {}",
+        gen_block_tree.sexp()
+    );
+
+    for invalid in [
+        "fn gen( {}\n",
+        "fn f() { let x = OsRng.gen::<(); }\n",
+        "fn f() { let g = gen move; }\n",
+    ] {
+        let tree = parser.parse(invalid).unwrap();
+        assert!(
+            tree.root().has_error(),
+            "accepted invalid Rust: {invalid:?}\n{}",
+            tree.sexp()
+        );
+        assert_tree(&tree);
+    }
+}
+
+#[test]
+fn wave5_typescript_and_javascript_spec_constructs() {
+    let mut ts = Parser::new(Language::typescript());
+    for valid in [
+        "type X = typeof import('./foo');\n",
+        "type Y = typeof import('pkg').Bar;\n",
+        "const m = require('./cli') as typeof import('./cli');\n",
+        "const d = require('./export').default as typeof import('./export').default;\n",
+        "const b = x as import('./mod').Bar;\n",
+        "export { default } from './types';\n",
+        "export { default as Foo } from './foo';\n",
+        "export { type default as Bar } from './bar';\n",
+        "import { default as Baz } from './baz';\n",
+        concat!(
+            "interface KeywordMembers {\n",
+            "  static(root: string, options?: any): any;\n",
+            "  static?: string;\n",
+            "  as(v: string): number;\n",
+            "  from(x: any): any;\n",
+            "  import<T>(spec: string): Promise<T>;\n",
+            "  default(): void;\n",
+            "  type(t: string): any;\n",
+            "  get(k: string): any;\n",
+            "  set(k: string, v: any): void;\n",
+            "  async(): Promise<void>;\n",
+            "  readonly(): boolean;\n",
+            "  override(): void;\n",
+            "  declare(): void;\n",
+            "  abstract(): void;\n",
+            "  namespace(): void;\n",
+            "  module(): void;\n",
+            "}\n",
+        ),
+        "type ObjLit = { static(a: string): any; default?: number; import: string };\n",
+        "declare var process: any;\n",
+        "export * from './data.json' with { type: 'json' };\n",
+        "export { x } from './data.json' with { type: 'json' };\n",
+        "import data from './data.json' with { type: 'json' };\n",
+        "const out = items.filter(([, { srcRoute }]) => srcRoute == null);\n",
+        "const f = (a = 1, b = 2) => a + b;\n",
+        "const x = cond ? (a = 1, b = 2) : c;\n",
+    ] {
+        let tree = ts.parse(valid).unwrap();
+        assert!(
+            !tree.root().has_error(),
+            "rejected valid TypeScript: {valid:?}\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.statistics().errors, 0);
+        assert_tree(&tree);
+    }
+
+    let mut js = Parser::new(Language::javascript());
+    for valid in [
+        "if (cond) var e = 1;\n",
+        "if (cond) a(); else var e = 2;\n",
+        "while (cond) var e = 3;\n",
+        "for (var i = 0; i < 1; i++) var e = 4;\n",
+        "const x = cond ? (a = 1, b = 2) : c;\n",
+        "const y = (a, b);\n",
+        "const arr = [(a = 1, b = 2)];\n",
+        "var toESM = (mod, isNode, target) => (target = mod != null ? create(mod) : {}, copyProps(target, mod));\n",
+        "const f = (a = 1, b = 2) => a + b;\n",
+        "const g = (a, b,) => a + b;\n",
+        "import*as Popper from\"@popperjs/core\";\n",
+        "export{default as Alert}from\"./alert.js\";\n",
+        "const { static: r, instance: t } = e;\n",
+        "const o = new function() { this.constructor = o; };\n",
+        "module.exports = function from(u) { return u; };\n",
+    ] {
+        let tree = js.parse(valid).unwrap();
+        assert!(
+            !tree.root().has_error(),
+            "rejected valid JavaScript: {valid:?}\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.statistics().errors, 0);
+        assert_tree(&tree);
+    }
+
+    // Precedence & disambiguation checks: ternary with paren sequence vs arrow function.
+    let ternary = js.parse("const x = cond ? (a = 1, b = 2) : c;\n").unwrap();
+    assert!(!ternary.root().has_error());
+    assert!(ternary.sexp().contains("conditional_expression"));
+    assert!(
+        !ternary.sexp().contains("arrow_function"),
+        "ternary branch misparsed as arrow_function: {}",
+        ternary.sexp()
+    );
+    let arrow = js.parse("const f = (a = 1, b = 2) => a + b;\n").unwrap();
+    assert!(!arrow.root().has_error());
+    assert!(arrow.sexp().contains("arrow_function"));
+
+    // Adversarial negative cases: invalid constructs MUST still be rejected.
+    for invalid_js in [
+        "if (cond) let x = 1;\n",
+        "if (cond) const x = 1;\n",
+        "const x = (a, b,);\n",
+        "const x = cond ? (a = 1,) : c;\n",
+        "if (cond) var = 1;\n",
+        "export * from './a' with ;\n",
+    ] {
+        let tree = js.parse(invalid_js).unwrap();
+        assert!(
+            tree.root().has_error(),
+            "accepted invalid JavaScript: {invalid_js:?}\n{}",
+            tree.sexp()
+        );
+        assert_tree(&tree);
+    }
+
+    for invalid_ts in [
+        "const x = req as typeof import();\n",
+        "interface E { static(: any; }\n",
+        "export * from './a' with ;\n",
+    ] {
+        let tree = ts.parse(invalid_ts).unwrap();
+        assert!(
+            tree.root().has_error(),
+            "accepted invalid TypeScript: {invalid_ts:?}\n{}",
+            tree.sexp()
+        );
+        assert_tree(&tree);
+    }
 }

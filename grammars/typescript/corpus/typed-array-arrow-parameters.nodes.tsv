@@ -94,8 +94,8 @@ typed_arrow_parameter	[item]: T[]
 optional_return_type	: T
 arrow_function	(first, [later]: Item[]) => later
 parenthesized_identifier_expression	first
-untyped_arrow_tail	[later]: Item[]
-untyped_arrow_parameter	[later]: Item[]
+arrow_only_tail	[later]: Item[]
+arrow_only_parameter	[later]: Item[]
 typed_arrow_parameter	[later]: Item[]
 candidate_array	[later]
 arrow_function	async (first: Item, [second]: Item[], tail) => second
@@ -107,7 +107,7 @@ typed_arrow_parameter	[second]: Item[]
 untyped_arrow_parameter	tail
 arrow_function	(first = source, [third]: Item[],) => third
 identifier_assignment	first = source
-untyped_arrow_tail	[third]: Item[],
+arrow_only_tail	[third]: Item[],
 typed_arrow_parameter	[third]: Item[]
 arrow_function	([,picked,,]: Item[]) => picked
 candidate_array	[,picked,,]

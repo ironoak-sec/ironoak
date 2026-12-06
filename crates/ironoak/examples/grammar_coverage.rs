@@ -1,6 +1,6 @@
 //! Scan complete source files without executing them. Report syntax and input failures separately.
 
-use ironoak::{Language, Limits, Parser};
+use ironoak::{Language, Parser};
 use std::{
     collections::hash_map::DefaultHasher,
     env,
@@ -142,14 +142,7 @@ fn run() -> Result<bool, Box<dyn Error>> {
     };
     let labels = ["valid", "invalid", "unspecified"];
     let mut counts: [Counts; 3] = std::array::from_fn(|_| Counts::default());
-    let mut parser = Parser::with_limits(
-        language,
-        Limits {
-            nodes: 1_048_576,
-            stack: 262_144,
-            tokens: 524_288,
-        },
-    );
+    let mut parser = Parser::new(language);
     let mut failed = false;
     let mut fingerprint = DefaultHasher::new();
     language.to_bytes().hash(&mut fingerprint);

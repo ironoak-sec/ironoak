@@ -10,4 +10,3 @@ const bad = value &&= [other ||=];
 const bad = `${value ||=}`;
 const bad = value &&= /unterminated;
 const bad = value ||= other as;
-const bad = value ||= (first, second);

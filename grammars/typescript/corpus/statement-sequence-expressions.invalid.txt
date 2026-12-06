@@ -10,5 +10,3 @@
 (ready ? one : , two);
 ({ value: }, result);
 (1, fn)(;
-(a, b);
-({a}, {b});

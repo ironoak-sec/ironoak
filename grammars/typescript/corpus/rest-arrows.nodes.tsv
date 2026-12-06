@@ -18,7 +18,7 @@ arrow_function	(first, value: number, last) => value
 arrow_function	(value, tail,) => value
 untyped_rest_arrow_parameter	...args
 untyped_rest_arrow_parameter	...from
-untyped_arrow_parameter	value = 0
+shared_paren_item	value = 0
 typed_arrow_parameter	value: number
 typed_arrow_parameter	...args: unknown[]
 identifier_assignment	value = 0

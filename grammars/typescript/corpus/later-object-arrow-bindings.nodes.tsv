@@ -52,15 +52,12 @@ async	async
 ;	;
 arrow_function	(value, { item }) => item
 parenthesized_identifier_expression	value
-untyped_arrow_tail	{ item }
-untyped_arrow_parameter	{ item }
-object_binding_pattern	{ item }
-binding_properties	item
-binding_property	item
+arrow_only_tail	{ item }
+arrow_only_parameter	{ item }
+candidate_object	{ item }
 identifier_name	item
 identifier	item
 identifier_token	item
-optional_initializer	
 arrow_body	item
 statement_assignment	item
 statement_primary	item
@@ -68,54 +65,43 @@ statement_primary	item
 )	)
 arrow_function	(value = source, { item } = {}) => item
 identifier_assignment	value = source
-untyped_arrow_tail	{ item } = {}
-untyped_arrow_parameter	{ item } = {}
+arrow_only_tail	{ item } = {}
+arrow_only_parameter	{ item } = {}
 arrow_function	(first, second, { item }, last) => item
-untyped_arrow_tail	second, { item }, last
-untyped_arrow_parameter	second
-untyped_arrow_tail	{ item }, last
+shared_paren_item	second
+arrow_only_tail	{ item }, last
 untyped_arrow_tail	last
 untyped_arrow_parameter	last
 arrow_function	(value, { item },) => item
-untyped_arrow_tail	{ item },
+arrow_only_tail	{ item },
 arrow_function	(value, { first }, { second } = {}) => second
-untyped_arrow_tail	{ first }, { second } = {}
-untyped_arrow_parameter	{ first }
-object_binding_pattern	{ first }
+arrow_only_tail	{ first }, { second } = {}
+arrow_only_parameter	{ first }
+candidate_object	{ first }
 untyped_arrow_parameter	{ second } = {}
 object_binding_pattern	{ second }
 arrow_function	(value, { item: renamed }) => renamed
-binding_property	item: renamed
-binding_pattern	renamed
-object_binding_pattern	{ item: renamed }
+arrow_destructuring_object	{ item: renamed }
 arrow_function	(value, { item = fallback }) => item
-binding_property	item = fallback
 expression	fallback
 arrow_function	(value, { item: renamed = fallback } = source) => renamed
-untyped_arrow_parameter	{ item: renamed = fallback } = source
-object_binding_pattern	{ item: renamed = fallback }
-binding_property	item: renamed = fallback
+arrow_only_parameter	{ item: renamed = fallback } = source
+arrow_destructuring_object	{ item: renamed = fallback }
 optional_initializer	= source
 arrow_function	(value, { item: { inner } }) => inner
-object_binding_pattern	{ item: { inner } }
-binding_property	item: { inner }
-binding_pattern	{ inner }
-object_binding_pattern	{ inner }
-binding_properties	inner
-binding_property	inner
+arrow_destructuring_object	{ item: { inner } }
 arrow_function	(value, { item, ...rest }) => rest
-object_binding_pattern	{ item, ...rest }
-rest_binding	...rest
+arrow_destructuring_object	{ item, ...rest }
 identifier_name	rest
 .	.
 arrow_function	(value, {}, {} = {}) => value
-untyped_arrow_parameter	{}
+arrow_only_parameter	{}
 untyped_arrow_parameter	{} = {}
 object_binding_pattern	{}
 arrow_function	(value, { item, }) => item
-object_binding_pattern	{ item, }
+candidate_object	{ item, }
 arrow_function	(value, { item }, next: Item, ...rest) => item
-untyped_arrow_tail	{ item }, next: Item, ...rest
+arrow_only_tail	{ item }, next: Item, ...rest
 untyped_arrow_parameter	next: Item
 typed_arrow_parameter	next: Item
 untyped_rest_arrow_parameter	...rest

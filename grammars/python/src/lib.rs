@@ -868,6 +868,7 @@ fn build() -> OwnedGrammar {
     b.production(soft_stmt_expr, [soft_stmt_conj]);
     b.production(soft_stmt_expr, [soft_stmt_expr, kor, conj]);
     b.production(match_subject, [soft_stmt_expr, star_expr_tail]);
+    b.production(match_subject, [name, walrus, named_expr, star_expr_tail]);
     b.production(
         match_stmt,
         [kmatch, match_subject, colon, newline, ind, match_cases, ded],
@@ -1152,6 +1153,7 @@ fn build() -> OwnedGrammar {
 
     let target_base = b.nonterminal("target_base", false);
     b.production(target_base, [name]);
+    b.production(target_base, [lpar, kawait, unary, rpar]);
     b.production(target_base, [target_base, dot, name]);
     b.production(target_base, [target_base, lbr, subscript_items, rbr]);
     b.production(target_base, [target_base, lpar, args, rpar]);

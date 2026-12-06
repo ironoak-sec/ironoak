@@ -94,8 +94,10 @@ exactly one `NEWLINE`, `INDENT`, and `DEDENT` symbol. A terminal can have at mos
 one layout role. `INDENT` and `DEDENT` use nonmatching lexer patterns.
 `OPEN` and `CLOSE` can mark multiple bracket symbols.
 
-The assembly runtime accepts spaces for indentation. Tabs in indentation produce
-error tokens. Blank lines and comment-only lines do not change indentation.
+The assembly runtime accepts spaces and tabs for indentation, expanding tabs to
+8-column stops (`(col | 7) + 1`, matching Python Lexical Analysis §2.1.8). Other
+bytes in indentation produce error tokens. Blank lines and comment-only lines do
+not change indentation.
 Physical newlines inside brackets are omitted. The runtime supplies a final
 newline when needed, followed by zero-width dedents at EOF.
 Indentation has at most 63 nonzero levels. Deeper input returns stack exhaustion.

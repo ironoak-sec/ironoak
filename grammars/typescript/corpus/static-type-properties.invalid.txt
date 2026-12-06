@@ -10,10 +10,5 @@ type T = { static: { value: ; }; };
 interface T { static: Box<Item; }
 type T = { static: [Item, ; };
 type T = { static: typeof ; };
-type T = { static: boolean };
-interface T { static?: boolean; }
 interface T { readonly static: boolean; }
-interface T { static(): boolean; }
-type T = { static<T>(value: T): T; };
 const static = true;
-const { static: flag } = value;

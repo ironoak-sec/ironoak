@@ -628,7 +628,7 @@ fn strip_turbofish(s: &str) -> String {
 
 fn find_ident_child<'t, 'g>(node: NodeRef<'t, 'g>) -> Option<NodeRef<'t, 'g>> {
     for child in node.children() {
-        if child.kind() == "ident_name" {
+        if matches!(child.kind(), "ident_name" | "member_ident") {
             return find_first(child, |n| n.kind() == "identifier").or(Some(child));
         }
         if child.kind() == "identifier" {

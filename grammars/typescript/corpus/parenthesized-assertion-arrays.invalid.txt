@@ -12,4 +12,3 @@ const invalidNewPropertyMissingValue = { new: };
 const invalidNewPropertyMissingColon = { new true };
 const unsupportedGroupedKeyofTypeAssertion = values as (keyof First)[];
 const unsupportedGroupedQueryAssertion = values as (typeof RouteParamtypes)[];
-const { new: unsupportedNewBinding } = options;

@@ -608,4 +608,57 @@ fn abi5_cpp_deterministic_fallback_and_full_restart_dos_bound() {
         elapsed < std::time::Duration::from_secs(1),
         "50 KB full-restart DoS PoC took {elapsed:?}, exceeding 1s anti-DoS bound"
     );
+
+    // 3. Parser::with_limits must also enforce full-restart bounds (returning a bounded
+    // capacity error rapidly rather than hanging on up to limits.tokens full restarts).
+    let mut fixed_cpp = Parser::with_limits(
+        cpp,
+        ironoak::Limits {
+            nodes: 1_048_576,
+            stack: 262_144,
+            tokens: 524_288,
+        },
+    );
+    let fixed_start = std::time::Instant::now();
+    assert!(fixed_cpp.parse(&dos_poc).is_err());
+    let fixed_elapsed = fixed_start.elapsed();
+    assert!(
+        fixed_elapsed < std::time::Duration::from_secs(1),
+        "Parser::with_limits full-restart DoS PoC took {fixed_elapsed:?}, exceeding 1s bound"
+    );
+}
+
+#[test]
+fn minified_js_bundle_and_large_error_tree_stay_linear() {
+    let js = Language::javascript();
+    let mut parser = Parser::new(js);
+
+    // Minified single-line esbuild-style bundle with nested arrows & paren comma sequences.
+    let minified = concat!(
+        "var S=Object.create;var p=Object.defineProperty;",
+        "var a=(r,o)=>()=>(o||r((o={exports:{}}).exports,o),o.exports);",
+        "var n=(r,o,e)=>(e=r!=null?S(Object.getPrototypeOf(r)):{},",
+        "y(o||!r||!r.__esModule?p(e,\"default\",{value:r,enumerable:!0}):e,r));",
+        "export{n as route};"
+    );
+    let clean = parser.parse(minified).unwrap();
+    assert_eq!(clean.statistics().errors, 0, "{}", clean.sexp());
+    common::assert_tree(&clean);
+
+    // Large malformed single-line JS producing thousands of flat error children must parse
+    // and pass O(N) assert_tree validation in well under 1s (guards against O(K^2) regression).
+    let mut broken_bundle = String::with_capacity(60_000);
+    broken_bundle.push_str("var a = (x = 1, y = 2);\n");
+    for _ in 0..5_000 {
+        broken_bundle.push_str("@@@ ");
+    }
+    let start = std::time::Instant::now();
+    let tree = parser.parse(&broken_bundle).unwrap();
+    assert!(tree.statistics().errors > 0);
+    common::assert_tree(&tree);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "large malformed JS bundle + assert_tree took {elapsed:?}, exceeding 1s linear bound"
+    );
 }

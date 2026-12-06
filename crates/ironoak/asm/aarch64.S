@@ -3327,7 +3327,11 @@ ENTRY(ironoak_parse_ambiguous):
     b.hs .Llayout_compare
     ldrb w9, [x4, x10]
     cmp w9, #32
+    b.eq .Llayout_space_inc
+    cmp w9, #9
     b.ne .Llayout_bad_indent
+    orr w11, w11, #7
+.Llayout_space_inc:
     add w10, w10, #1
     add w11, w11, #1
     b .Llayout_spaces

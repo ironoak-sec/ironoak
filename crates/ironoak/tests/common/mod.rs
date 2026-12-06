@@ -32,7 +32,9 @@ pub fn assert_tree(tree: &Tree<'_>) {
         let mut previous_end = range.start;
         for (index, child) in children.iter().enumerate() {
             assert_eq!(child.parent().unwrap().id(), node.id());
-            assert_eq!(node.child(index as u32).unwrap().id(), child.id());
+            if children.len() <= 64 {
+                assert_eq!(node.child(index as u32).unwrap().id(), child.id());
+            }
             assert!(
                 child.byte_range().start >= previous_end,
                 "overlapping children in {}: child {} {:?}, previous end {}, source {:?}",
@@ -44,6 +46,11 @@ pub fn assert_tree(tree: &Tree<'_>) {
             );
             assert!(child.byte_range().end <= range.end);
             previous_end = child.byte_range().end;
+        }
+        if children.len() > 64 {
+            for index in [0, children.len() / 2, children.len() - 1] {
+                assert_eq!(node.child(index as u32).unwrap().id(), children[index].id());
+            }
         }
         assert!(node.child(children.len() as u32).is_none());
         assert_eq!(

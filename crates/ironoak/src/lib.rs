@@ -1601,7 +1601,7 @@ impl<'g> Parser<'g> {
         } else {
             0
         };
-        let max_full_restarts = if self.auto_grow && has_ambiguity {
+        let max_full_restarts = if has_ambiguity {
             (MAX_AUTO_FULL_RESTART_BYTES / source.len().max(1)).clamp(
                 MIN_AUTO_FULL_RESTARTS as usize,
                 MAX_AUTO_FULL_RESTARTS as usize,
