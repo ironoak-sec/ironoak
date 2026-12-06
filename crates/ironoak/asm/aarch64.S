@@ -26,17 +26,26 @@ ENTRY(ironoak_parse_context):
     b .Lparse_entry
 .globl ENTRY(ironoak_parse_with_resume)
 ENTRY(ironoak_parse_with_resume):
+    cmp w3, #4
+    b.hi .Linvalid_mode_kind
     cmp w3, #3
     b.hs .Lambiguity_entry
     mov w16, w3
     b .Lparse_entry
+.Linvalid_mode_kind:
+    cbz x0, .Lnull_argument
+    mov w9, #2
+    str w9, [x0, #80]
+    mov w0, #2
+    ret
 .globl ENTRY(ironoak_parse_ambiguous)
 ENTRY(ironoak_parse_ambiguous):
+    mov w3, #3
     mov x4, #0
 .Lambiguity_entry:
     cbz x0, .Lnull_argument
     cbz x2, .Lambiguity_null_ambig
-    sub sp, sp, #64
+    sub sp, sp, #80
     stp x29, x30, [sp]
     stp x19, x20, [sp, #16]
     mov x29, sp
@@ -44,6 +53,12 @@ ENTRY(ironoak_parse_ambiguous):
     str x1, [sp, #40]
     str x2, [sp, #48]
     str x4, [sp, #56]
+    str wzr, [sp, #64]           /* full_restarts = 0 */
+    mov w9, #0
+    cbz x4, .Lambiguity_store_max_restarts
+    ldr w9, [x4, #52]            /* resume.reserved0 high 32 bits = max_full_restarts */
+.Lambiguity_store_max_restarts:
+    str w9, [sp, #68]
     ldr w9, [x2, #8]
     cbz w9, .Lambiguity_state_valid
     ldr x10, [x2]
@@ -53,12 +68,17 @@ ENTRY(ironoak_parse_ambiguous):
     cbz w9, .Lambiguity_outer_capacity
     cbz x4, .Lambiguity_reset_fresh
     ldr w9, [x4, #32]
-    cbnz w9, .Lambiguity_attempt_resumed
+    cbz w9, .Lambiguity_reset_fresh
+    cmp w3, #4
+    b.eq .Lambiguity_bad_argument
+    b .Lambiguity_attempt_resumed
 .Lambiguity_reset_fresh:
     str wzr, [x2, #12]
     str wzr, [x2, #16]
     str wzr, [x2, #24]
-    str wzr, [x2, #28]
+    cmp w3, #4
+    cset w9, eq
+    str w9, [x2, #28]
 .Lambiguity_attempt:
     ldr x19, [sp, #32]
     ldr x20, [sp, #48]
@@ -87,6 +107,7 @@ ENTRY(ironoak_parse_ambiguous):
     b.hs .Lambiguity_outer_capacity
     add w9, w9, #1
     str w9, [x20, #24]
+    str wzr, [x20, #28]          /* reserved = 0 for resumed ambiguity search */
 .Lambiguity_dispatch:
     ldr x0, [sp, #32]
     ldr x1, [sp, #40]
@@ -102,6 +123,14 @@ ENTRY(ironoak_parse_ambiguous):
     bl .Lparse_entry
     cmp w0, #11
     b.ne .Lambiguity_return
+    ldr w9, [sp, #68]            /* max_full_restarts */
+    cbz w9, .Lambiguity_do_backtrack
+    ldr w10, [sp, #64]           /* full_restarts */
+    add w10, w10, #1
+    str w10, [sp, #64]
+    cmp w10, w9
+    b.hi .Lambiguity_outer_capacity
+.Lambiguity_do_backtrack:
     ldr x20, [sp, #48]
     ldr w9, [x20, #16]
     str w9, [x20, #12]
@@ -139,7 +168,7 @@ ENTRY(ironoak_parse_ambiguous):
 .Lambiguity_return:
     ldp x19, x20, [sp, #16]
     ldp x29, x30, [sp]
-    add sp, sp, #64
+    add sp, sp, #80
     ret
 .Lambiguity_bad_argument:
     mov w0, #2

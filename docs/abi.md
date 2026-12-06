@@ -302,7 +302,9 @@ from the same grammar and source prefix.
 ABI4 uses `ironoak_parse_ambiguous` with a 176-byte `AmbiguityGrammar` (prefixing
 `ContextGrammar` with `common.abi_version = 4`) and a caller-owned 32-byte
 `AmbiguityState` (`decisions`, `decision_capacity`, `decision_count`,
-`active_depth`, `attempt_capacity`, `attempts`, `reserved`).
+`active_depth`, `attempt_capacity`, `attempts`, `reserved`). `reserved` is `0`
+during bounded ambiguity search and `1` during deterministic primary-choice
+error-recovery fallback.
 
 | Offset | Field | Type Or Count |
 | --- | --- | --- |
@@ -322,6 +324,22 @@ caller-owned 64-byte `ResumeControl` pointing to an array of 640-byte
 `PrefixSnapshot` checkpoints (capturing parser stack depth, node/token counts,
 indentation layout state, and mode frame 0) so reparses restore the nearest safe
 checkpoint before the edit and only re-lex/re-parse the modified suffix.
+
+`ironoak_parse_with_resume` accepts `mode_kind` in `0..=4`:
+
+| `mode_kind` | Mode |
+| --- | --- |
+| `0` | ABI1 base grammar |
+| `1` | ABI2 lexer modes |
+| `2` | ABI3 context names |
+| `3` | ABI4/ABI5 bounded ambiguity search (`AmbiguityState.reserved = 0`, supports `resume_active = 1`) |
+| `4` | ABI4/ABI5 deterministic primary-choice error-recovery fallback (`AmbiguityState.reserved = 1`; rejects `resume != NULL && resume.resume_active != 0` with `INVALID_ARGUMENT (2)`) |
+
+Values `mode_kind > 4` are rejected with `INVALID_ARGUMENT (2)` (setting
+`context->status = 2` when `context != NULL`). In `ResumeControl.reserved0`,
+bit 0 disables context-action dispatch for context-free ABI3+ grammars and
+bits 32..63 optionally bound the maximum number of full-file ambiguity restarts
+(`0` = unbounded beyond `attempt_capacity`).
 
 ## Python Structural Indexer
 

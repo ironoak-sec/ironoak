@@ -5979,12 +5979,13 @@ fn original_enforced_api_casts_and_literals_keep_complete_source() {
         "123456",
     );
     assert_complete_edit(
-        "using Count = int; int f() { Count c{1}; (void)c; (Count)*ptr; (char*)ptr; (Count*)ptr; (Unknown) * value; return 0; }",
+        "using Count = int; int f() { Count c{1}; (void)c; (Count)*ptr; (char*)ptr; (Count*)ptr; (Unknown)value; (Unknown) * value; return 0; }",
         &[
             ("c_style_cast_expression", "(void)c"),
             ("c_style_cast_expression", "(Count)*ptr"),
             ("c_style_cast_expression", "(char*)ptr"),
             ("c_style_cast_expression", "(Count*)ptr"),
+            ("c_style_cast_expression", "(Unknown)value"),
             ("expression_statement", "(Unknown) * value;"),
         ],
         "return 0",
@@ -6001,7 +6002,7 @@ fn original_enforced_api_casts_and_literals_keep_complete_source() {
         "return 1",
     );
     assert_rejected(&[
-        "int f() { (Unknown)value; }",
+        "int f() { (const Unknown); }",
         "int f() { (int); }",
         "int f() { consume(L\"bad); }",
         "int f() { consume(L \"text\"); }",
@@ -6938,5 +6939,146 @@ fn physical_directive_lines_keep_tokens_images_and_reparses() {
         "#else unexpected\n",
         "#endif int value;\n",
         "#unsupported value\n",
+    ]);
+}
+
+#[test]
+fn iso_cpp_abstract_fn_ptr_conditions_templates_casts_and_linkage() {
+    let source = concat!(
+        "struct db_handle;\n",
+        "extern \"C\" int run_exec(db_handle *, const char *, int (*)(void *, int, char **, char **), void *, char **);\n",
+        "extern \"C\" void *register_cb(void *(*)(int, const char *) noexcept);\n",
+        "extern \"C\" xmlDocPtr read_memory(const char *, int, const char *, const char *, int);\n",
+        "extern \"C\" inline int helper_fn(int value) { return value + 1; }\n",
+        "extern \"C\" API_EXPORT int exported_fn(int value) { return value; }\n",
+        "extern \"C\" xmlDocPtr *global_doc = nullptr;\n",
+        "extern \"C\" typedef int c_status_t;\n",
+        "struct Sink {\n",
+        "    std::function<bool(const char *, size_t)> write;\n",
+        "    std::function<int(int, int, void *)> invoke;\n",
+        "    std::function<void *(const char *, size_t)> alloc;\n",
+        "    std::function<void()> done;\n",
+        "};\n",
+        "void exercise(int a, int b, int c) {\n",
+        "    if (const char *env = std::getenv(\"FOO\")) {\n",
+        "        long n = std::strtol(env, nullptr, 10);\n",
+        "        buf.resize((size_t)n);\n",
+        "        buf.resize((const size_t)std::cin.gcount());\n",
+        "    }\n",
+        "    if (FILE *fp = std::fopen(\"/tmp/data\", \"r\")) {\n",
+        "        std::fclose(fp);\n",
+        "    }\n",
+        "    if (MyHandle h = acquire()) {\n",
+        "        release(h);\n",
+        "    }\n",
+        "    if (a * b == c) {\n",
+        "        int sum = (a) + b;\n",
+        "        int diff = (a) - b;\n",
+        "        int prod = (a) * b;\n",
+        "        int masked = (a) & b;\n",
+        "        (cb)(sum + diff + prod + masked);\n",
+        "    }\n",
+        "    if (a * b) {\n",
+        "        return;\n",
+        "    }\n",
+        "}\n",
+    );
+    assert_complete_edit(
+        source,
+        &[
+            (
+                "abstract_function_pointer_declarator",
+                "(*)(void *, int, char **, char **)",
+            ),
+            (
+                "abstract_function_pointer_declarator",
+                "(*)(int, const char *) noexcept",
+            ),
+            (
+                "linkage_specification",
+                "extern \"C\" xmlDocPtr read_memory(const char *, int, const char *, const char *, int);",
+            ),
+            (
+                "linkage_specification",
+                "extern \"C\" inline int helper_fn(int value) { return value + 1; }",
+            ),
+            (
+                "linkage_specification",
+                "extern \"C\" API_EXPORT int exported_fn(int value) { return value; }",
+            ),
+            (
+                "linkage_specification",
+                "extern \"C\" xmlDocPtr *global_doc = nullptr;",
+            ),
+            ("template_type_argument", "bool(const char *, size_t)"),
+            ("template_type_argument", "int(int, int, void *)"),
+            ("template_type_argument", "void *(const char *, size_t)"),
+            (
+                "condition_declaration",
+                "const char *env = std::getenv(\"FOO\")",
+            ),
+            (
+                "condition_declaration",
+                "FILE *fp = std::fopen(\"/tmp/data\", \"r\")",
+            ),
+            ("condition_declaration", "MyHandle h = acquire()"),
+            ("c_style_cast_expression", "(size_t)n"),
+            ("c_style_cast_expression", "(const size_t)std::cin.gcount()"),
+            ("equality_expression", "a * b == c"),
+            ("additive_expression", "(a) + b"),
+            ("additive_expression", "(a) - b"),
+            ("multiplicative_expression", "(a) * b"),
+            ("bitwise_and_expression", "(a) & b"),
+            ("call_expression", "(cb)(sum + diff + prod + masked)"),
+        ],
+        "return value + 1;",
+        "return value + 2;",
+    );
+
+    // Ensure expression conditions and parenthesized binary expressions do not
+    // misparse as condition declarations or C-style casts.
+    let mut parser = Parser::new(Language::cpp());
+    for (expr_src, forbidden_kind) in [
+        (
+            "void f(int a, int b, int c) { if (a * b == c) {} }",
+            "condition_declaration",
+        ),
+        (
+            "void f(int a, int b) { if (a * b) {} }",
+            "condition_declaration",
+        ),
+        (
+            "void f(int a, int b) { int r = (a) + b; }",
+            "c_style_cast_expression",
+        ),
+        (
+            "void f(int a, int b) { int r = (a) - b; }",
+            "c_style_cast_expression",
+        ),
+        (
+            "void f(int a, int b) { int r = (a) * b; }",
+            "c_style_cast_expression",
+        ),
+        (
+            "void f(int a, int b) { int r = (a) & b; }",
+            "c_style_cast_expression",
+        ),
+        ("void f() { (fn)(1); }", "c_style_cast_expression"),
+    ] {
+        let tree = parser.parse(expr_src).unwrap();
+        assert_eq!(tree.statistics().errors, 0, "{expr_src}: {}", tree.sexp());
+        assert!(
+            !tree.sexp().contains(forbidden_kind),
+            "{expr_src} unexpectedly parsed as {forbidden_kind}: {}",
+            tree.sexp()
+        );
+    }
+
+    assert_rejected(&[
+        "extern \"C\" int f(int (*)(void *,));",
+        "void f() { if (const char *x = ) {} }",
+        "void f() { if (FILE *fp = ) {} }",
+        "struct S { std::function<bool(const char *,)> cb; };",
+        "void f() { int x = (const size_t); }",
     ]);
 }

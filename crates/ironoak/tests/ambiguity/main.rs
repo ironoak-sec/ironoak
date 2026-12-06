@@ -501,3 +501,111 @@ fn ambiguity_outer_capacity_updates_context_status() {
         assert_eq!(context.status, abi::AMBIGUITY_CAPACITY);
     }
 }
+
+#[test]
+fn auto_grow_scales_ambiguity_decisions_and_recovers_after_attempt_cap() {
+    let c = Language::c();
+
+    // 1. Large valid C file exceeding initial default ambiguity decision slots (>16,384)
+    // must auto-grow decision storage and parse cleanly with zero errors.
+    let mut large_valid = String::with_capacity(450_000);
+    large_valid.push_str("int main(void) {\n");
+    for i in 0..18_000 {
+        large_valid.push_str(&format!("  my_type_t v{i} = (my_type_t){i};\n"));
+    }
+    large_valid.push_str("  return 0;\n}\n");
+    let mut auto_parser = Parser::new(c);
+    let clean_tree = auto_parser.parse(&large_valid).unwrap();
+    assert_eq!(clean_tree.statistics().errors, 0);
+    common::assert_tree(&clean_tree);
+
+    // 2. C file with >30 ambiguity decisions followed by a genuine syntax error would
+    // require >2^30 exhaustive DFS attempts. Parser::new must hit the strict bounded
+    // anti-DoS attempt cap and fall back cleanly to deterministic primary-choice error
+    // recovery (returning Ok with error_count > 0 and surrounding AST intact).
+    let mut ambiguous_with_error = String::new();
+    ambiguous_with_error.push_str("int before_err(void) {\n");
+    for i in 0..36 {
+        ambiguous_with_error.push_str(&format!("  custom_ret_t a{i} = (custom_ret_t){i};\n"));
+    }
+    ambiguous_with_error.push_str("  return 0;\n}\n");
+    ambiguous_with_error.push_str(
+        "int broken(int x,\n#ifdef FEATURE\n  int y,\n#endif\n  int z) { return x + z; }\n",
+    );
+    ambiguous_with_error.push_str("int after_err(void) { return 42; }\n");
+
+    let recovered = auto_parser.parse(&ambiguous_with_error).unwrap();
+    assert!(recovered.statistics().errors > 0);
+    assert_eq!(recovered.root().kind(), "source_file");
+    assert_eq!(recovered.root().byte_range(), 0..ambiguous_with_error.len());
+    common::assert_tree(&recovered);
+
+    // 3. Explicit Parser::with_ambiguity_bounds keeps strict runtime capacity failure
+    // and never silently enters auto-grow fallback.
+    let mut bounded = Parser::with_ambiguity_bounds(c, ironoak::Limits::default(), 16_384, 64);
+    assert!(bounded.parse(&ambiguous_with_error).is_err());
+
+    // 4. Auto-grow also expands attempt capacity up to MAX_AUTO_ATTEMPTS when a valid
+    // input genuinely needs retries beyond small explicit attempt bounds.
+    let valid_backtracking = concat!(
+        "int f(void) {\n",
+        "  custom_t a = 1; custom_t b = 2; custom_t c = 3; custom_t d = 4;\n",
+        "  custom_t e = 5; custom_t g = 6; custom_t h = 7; custom_t i = 8;\n",
+        "  return a + b + c + d + e + g + h + i;\n",
+        "}\n",
+    );
+    let mut tiny_attempts = Parser::with_ambiguity_bounds(c, ironoak::Limits::default(), 16_384, 1);
+    assert!(tiny_attempts.parse(valid_backtracking).is_err());
+    let valid_tree = auto_parser.parse(valid_backtracking).unwrap();
+    assert_eq!(valid_tree.statistics().errors, 0);
+    common::assert_tree(&valid_tree);
+}
+
+#[test]
+fn abi5_cpp_deterministic_fallback_and_full_restart_dos_bound() {
+    let cpp = Language::cpp();
+
+    // 1. ABI5 (C++) with >30 ambiguity decisions followed by a genuine syntax error
+    // must recover cleanly via deterministic fallback under Parser::new, while
+    // explicit Parser::with_ambiguity_bounds continues to fail strictly.
+    let mut cpp_ambiguous_err = String::from("void f(int a, int b) {\n");
+    for i in 0..36 {
+        cpp_ambiguous_err.push_str(&format!("  int v{i} = (a) + b;\n"));
+    }
+    cpp_ambiguous_err.push_str("  int broken = ;\n}\n");
+
+    let mut auto_cpp = Parser::new(cpp);
+    let recovered = auto_cpp.parse(&cpp_ambiguous_err).unwrap();
+    assert!(recovered.statistics().errors > 0);
+    assert_eq!(recovered.root().byte_range(), 0..cpp_ambiguous_err.len());
+    common::assert_tree(&recovered);
+
+    let mut bounded_cpp =
+        Parser::with_ambiguity_bounds(cpp, ironoak::Limits::default(), 16_384, 64);
+    assert!(bounded_cpp.parse(&cpp_ambiguous_err).is_err());
+
+    // 2. Red-Team 50 KB full-restart DoS PoC: 20 early `(a) + 1;` ambiguity
+    // checkpoints + 5,000 filler statements (overflowing the 4,096-entry undo ring)
+    // + 1 syntax error at EOF. Must stay strictly bounded and finish rapidly (< 1s).
+    let mut dos_poc = String::with_capacity(60_000);
+    dos_poc.push_str("void dos(int a) {\n");
+    for i in 0..20 {
+        dos_poc.push_str(&format!("  int p{i} = (a) + 1;\n"));
+    }
+    for _ in 0..5_000 {
+        dos_poc.push_str("  a = 1;\n");
+    }
+    dos_poc.push_str("  int broken = ;\n}\n");
+    assert!(dos_poc.len() >= 40_000);
+
+    let start = std::time::Instant::now();
+    let dos_tree = auto_cpp.parse(&dos_poc).unwrap();
+    let elapsed = start.elapsed();
+    assert!(dos_tree.statistics().errors > 0);
+    assert_eq!(dos_tree.root().byte_range(), 0..dos_poc.len());
+    common::assert_tree(&dos_tree);
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "50 KB full-restart DoS PoC took {elapsed:?}, exceeding 1s anti-DoS bound"
+    );
+}

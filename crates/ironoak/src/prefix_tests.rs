@@ -464,3 +464,167 @@ fn prefix_cache_keeps_raw_lookahead_and_suffix_spans() {
         assert_eq!(fresh.statistics().reused_tokens, 0);
     }
 }
+
+#[test]
+fn parse_with_resume_validates_mode_kind_and_resume_active_contracts() {
+    let fixture = Fixture::new(false, true);
+    let descriptor = fixture.descriptor();
+    let mut nodes = [abi::Node::default(); 128];
+    let mut stack = [abi::StackEntry::default(); 128];
+    let mut tokens = [abi::Token::default(); 128];
+    let mut bindings = [abi::NameBinding::default(); 8];
+    let mut scopes = [0u32; 8];
+    let mut decisions = [abi::AmbiguityDecision::default(); 16];
+    let source = b"x>>";
+
+    let mut make_context = || abi::Context {
+        grammar: &descriptor.ambiguity.context.modes.common,
+        source: source.as_ptr(),
+        source_len: source.len() as u64,
+        nodes: nodes.as_mut_ptr(),
+        node_capacity: nodes.len() as u32,
+        node_count: 0,
+        stack: stack.as_mut_ptr(),
+        stack_capacity: stack.len() as u32,
+        stack_len: 0,
+        tokens: tokens.as_mut_ptr(),
+        token_capacity: tokens.len() as u32,
+        token_count: 0,
+        root: abi::NONE,
+        error_count: 0,
+        status: abi::OK,
+        lexed_bytes: 0,
+        reused_tokens: 0,
+        last_error_byte: abi::NONE,
+    };
+    let mut make_names = || abi::NameState {
+        bindings: bindings.as_mut_ptr(),
+        binding_capacity: bindings.len() as u32,
+        binding_count: 0,
+        scopes: scopes.as_mut_ptr(),
+        scope_capacity: scopes.len() as u32,
+        scope_count: 0,
+    };
+    let mut make_ambiguity = |reserved: u32| abi::AmbiguityState {
+        decisions: decisions.as_mut_ptr(),
+        decision_capacity: decisions.len() as u32,
+        decision_count: 0,
+        active_depth: 0,
+        attempt_capacity: 16,
+        attempts: 0,
+        reserved,
+    };
+    let make_resume = |resume_active: u32| ResumeControl {
+        snaps: std::ptr::null_mut(),
+        snap_cap: 0,
+        snap_count: 0,
+        capture_stride: 0,
+        next_capture_tok: 0,
+        last_snap_tok: 0,
+        max_lookahead: 0,
+        resume_active,
+        resume_snap_idx: 0,
+        resume_reused_tokens: 0,
+        resume_is_layout: 0,
+        reserved0: 0,
+        reserved1: 0,
+    };
+
+    // 1. mode_kind > 4 must return INVALID_ARGUMENT (2) and set ctx.status = 2.
+    let mut context = make_context();
+    let mut names = make_names();
+    let mut ambig = make_ambiguity(0);
+    let mut resume = make_resume(0);
+    let status =
+        unsafe { ironoak_parse_with_resume(&mut context, &mut names, &mut ambig, 5, &mut resume) };
+    assert_eq!(status, abi::INVALID_ARGUMENT);
+    assert_eq!(context.status, abi::INVALID_ARGUMENT);
+
+    // 2. mode_kind > 4 with null context must still return INVALID_ARGUMENT (2).
+    let status_null = unsafe {
+        ironoak_parse_with_resume(std::ptr::null_mut(), &mut names, &mut ambig, 5, &mut resume)
+    };
+    assert_eq!(status_null, abi::INVALID_ARGUMENT);
+
+    // 3. mode_kind == 4 with resume_active == 1 must be rejected with INVALID_ARGUMENT (2).
+    let mut context = make_context();
+    let mut names = make_names();
+    let mut ambig = make_ambiguity(0);
+    let mut resume_active = make_resume(1);
+    let status = unsafe {
+        ironoak_parse_with_resume(&mut context, &mut names, &mut ambig, 4, &mut resume_active)
+    };
+    assert_eq!(status, abi::INVALID_ARGUMENT);
+    assert_eq!(context.status, abi::INVALID_ARGUMENT);
+
+    // 4. mode_kind == 4 with resume_active == 0 sets reserved = 1 and parses cleanly.
+    let mut context = make_context();
+    let mut names = make_names();
+    let mut ambig = make_ambiguity(0);
+    let mut resume_fresh = make_resume(0);
+    let status = unsafe {
+        ironoak_parse_with_resume(&mut context, &mut names, &mut ambig, 4, &mut resume_fresh)
+    };
+    assert_eq!(status, abi::OK);
+    assert_eq!(ambig.reserved, 1);
+
+    // 5. mode_kind == 3 with resume_active == 1 must explicitly clear stale reserved = 1 to 0.
+    let mut snaps = [PrefixSnapshot::default(); 1];
+    snaps[0].stack_len = 1;
+    let mut context = make_context();
+    let mut names = make_names();
+    let mut ambig = make_ambiguity(1);
+    let mut resume_stale = ResumeControl {
+        snaps: snaps.as_mut_ptr(),
+        snap_cap: 1,
+        snap_count: 1,
+        resume_active: 1,
+        ..make_resume(1)
+    };
+    let status = unsafe {
+        ironoak_parse_with_resume(&mut context, &mut names, &mut ambig, 3, &mut resume_stale)
+    };
+    assert_eq!(status, abi::OK);
+    assert_eq!(ambig.reserved, 0);
+}
+
+#[test]
+fn decision_exhaustion_on_final_attempt_grows_decisions_instead_of_falling_back() {
+    let c = Language::c();
+    let mut parser = Parser::new(c);
+    let initial_len = parser.ambiguity_decisions.len();
+    assert_eq!(initial_len, Limits::default().stack as usize);
+
+    // Even when attempts == attempt_capacity on the final attempt, if decision slots
+    // ran out (active_depth >= decision_capacity), try_grow_for_status must grow
+    // ambiguity_decisions instead of misclassifying it as attempt exhaustion.
+    let exhausted_decisions_on_final_attempt = abi::AmbiguityState {
+        decisions: parser.ambiguity_decisions.as_mut_ptr(),
+        decision_capacity: initial_len as u32,
+        decision_count: initial_len as u32,
+        active_depth: initial_len as u32,
+        attempt_capacity: 64,
+        attempts: 64,
+        reserved: 0,
+    };
+    assert!(parser.try_grow_for_status(
+        abi::AMBIGUITY_CAPACITY,
+        &exhausted_decisions_on_final_attempt
+    ));
+    assert_eq!(parser.ambiguity_decisions.len(), initial_len * 2);
+
+    // Conversely, when active_depth < decision_capacity, attempt/restart exhaustion
+    // must NOT grow ambiguity_decisions or double attempt_capacity.
+    let prev_attempts = parser.ambiguity_attempt_capacity;
+    let exhausted_attempts = abi::AmbiguityState {
+        decisions: parser.ambiguity_decisions.as_mut_ptr(),
+        decision_capacity: parser.ambiguity_decisions.len() as u32,
+        decision_count: 16,
+        active_depth: 16,
+        attempt_capacity: prev_attempts,
+        attempts: prev_attempts,
+        reserved: 0,
+    };
+    assert!(!parser.try_grow_for_status(abi::AMBIGUITY_CAPACITY, &exhausted_attempts));
+    assert_eq!(parser.ambiguity_attempt_capacity, prev_attempts);
+}

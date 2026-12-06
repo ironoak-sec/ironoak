@@ -172,9 +172,17 @@ ENTRY(ironoak_parse_with_resume):
     ret
 .Lsysv_parse_with_resume:
 #endif
+    cmp ecx, 4
+    ja .Linvalid_mode_kind
     cmp ecx, 3
     jae .Lambiguity_entry
     jmp .Lparse_entry
+.Linvalid_mode_kind:
+    test rdi, rdi
+    jz .Lnull_argument
+    mov dword ptr [rdi + 80], 2
+    mov eax, 2
+    ret
 
 .p2align 4
 .globl ENTRY(ironoak_parse_ambiguous)
@@ -193,6 +201,7 @@ ENTRY(ironoak_parse_ambiguous):
     ret
 .Lsysv_parse_ambiguous:
 #endif
+    mov ecx, 3
     xor r8d, r8d
 
 /* SysV args: rdi=ctx, rsi=names, rdx=ambig, r8=resume */
@@ -206,11 +215,19 @@ ENTRY(ironoak_parse_ambiguous):
     push rbx
     push r12
     sub rsp, 48                     /* 3 pushes (24B) + 48B = 72B -> 16B aligned */
-    /* Local slots: [rbp-24]=ctx, [rbp-32]=names, [rbp-40]=ambig, [rbp-48]=resume */
+    /* Local slots: [rbp-24]=ctx, [rbp-32]=names, [rbp-40]=ambig, [rbp-48]=resume,
+       [rbp-52]=full_restarts (u32), [rbp-56]=max_full_restarts (u32) */
     mov [rbp - 24], rdi
     mov [rbp - 32], rsi
     mov [rbp - 40], rdx
     mov [rbp - 48], r8
+    mov dword ptr [rbp - 52], 0
+    xor eax, eax
+    test r8, r8
+    jz .Lambiguity_store_max_restarts
+    mov eax, [r8 + 52]              /* resume.reserved0 high 32 bits = max_full_restarts */
+.Lambiguity_store_max_restarts:
+    mov [rbp - 56], eax
 
     mov eax, [rdx + 8]              /* decision_capacity */
     test eax, eax
@@ -223,12 +240,18 @@ ENTRY(ironoak_parse_ambiguous):
     test r8, r8
     jz .Lambiguity_reset_fresh
     cmp dword ptr [r8 + 32], 0      /* resume.resume_active */
-    jnz .Lambiguity_attempt_resumed
+    jz .Lambiguity_reset_fresh
+    cmp ecx, 4
+    je .Lambiguity_bad_argument
+    jmp .Lambiguity_attempt_resumed
 .Lambiguity_reset_fresh:
     mov dword ptr [rdx + 12], 0     /* decision_count */
     mov dword ptr [rdx + 16], 0     /* active_depth */
     mov dword ptr [rdx + 24], 0     /* attempts */
-    mov dword ptr [rdx + 28], 0     /* reserved */
+    xor eax, eax
+    cmp ecx, 4
+    sete al
+    mov [rdx + 28], eax             /* reserved = (mode_kind == 4) */
 .Lambiguity_attempt:
     mov rbx, [rbp - 24]             /* ctx */
     mov r12, [rbp - 40]             /* ambig */
@@ -254,6 +277,7 @@ ENTRY(ironoak_parse_ambiguous):
     jae .Lambiguity_outer_capacity
     inc eax
     mov [r12 + 24], eax
+    mov dword ptr [r12 + 28], 0     /* reserved = 0 for resumed ambiguity search */
 .Lambiguity_dispatch:
     mov rdi, [rbp - 24]
     mov rsi, [rbp - 32]
@@ -270,6 +294,15 @@ ENTRY(ironoak_parse_ambiguous):
     call .Lparse_entry
     cmp eax, 11
     jne .Lambiguity_return
+    mov eax, [rbp - 56]             /* max_full_restarts */
+    test eax, eax
+    jz .Lambiguity_do_backtrack
+    mov ecx, [rbp - 52]             /* full_restarts */
+    inc ecx
+    mov [rbp - 52], ecx
+    cmp ecx, eax
+    ja .Lambiguity_outer_capacity
+.Lambiguity_do_backtrack:
     mov r12, [rbp - 40]             /* ambig */
     mov ecx, [r12 + 16]             /* active_depth */
     mov [r12 + 12], ecx             /* decision_count = active_depth */

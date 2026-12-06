@@ -604,6 +604,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     let structured_binding = g.nonterminal("structured_binding_declarator", true);
     let binding_identifiers = g.nonterminal("structured_binding_identifier_list", false);
     let parenthesized_declarator = g.nonterminal("parenthesized_declarator", true);
+    let abstract_function_pointer = g.nonterminal("abstract_function_pointer_declarator", true);
+    let unresolved_cast_type = g.nonterminal("unresolved_cast_type", false);
     let qualified_data_declarator = g.nonterminal("qualified_data_declarator", true);
     let pointers = g.nonterminal("pointer_qualifier_list", false);
     let pointer_qualifier = g.nonterminal("pointer_qualifier", false);
@@ -1138,9 +1140,15 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(item, [linkage]);
     g.production(linkage, [k_extern, string, function]);
     g.production(linkage, [k_extern, string, declaration]);
+    g.production(linkage, [k_extern, string, unresolved_pointer_declaration]);
+    g.production(linkage, [k_extern, string, type_definition]);
     g.production(
         linkage,
         [k_extern, string, function_attribute_macro, declaration],
+    );
+    g.production(
+        linkage,
+        [k_extern, string, function_attribute_macro, function],
     );
     g.production(linkage, [k_extern, string, lb, items, rb]);
     for directive in [
@@ -1844,7 +1852,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         scope,
     );
     let qualified_type_spec_rule = g.production_id(type_spec, [qualified_type]);
-    g.production(type_spec, [unresolved_type]);
+    let unresolved_type_spec_rule = g.production_id(type_spec, [unresolved_type]);
     g.production(type_spec, [k_auto]);
     let constrained_auto_rules = [type_id, qualified_type, template_type]
         .map(|constraint| g.production_id(type_spec, [constraint, k_auto]));
@@ -2374,7 +2382,17 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(parameter, [type_spec, declarator]);
     g.production(parameter, [type_spec, declarator, declaration_modifier]);
     g.production(parameter, [attribute, parameter]);
+    g.production(abstract_function_pointer, [lp, pointers, rp, parameters]);
+    g.production(
+        abstract_function_pointer,
+        [lp, pointers, rp, parameters, function_qualifiers],
+    );
     for parameter_type in [type_spec, unresolved_parameter_type] {
+        g.production(parameter, [parameter_type, abstract_function_pointer]);
+        g.production(
+            parameter,
+            [parameter_type, pointers, abstract_function_pointer],
+        );
         g.production(parameter, [parameter_type, variadic_declarator]);
         g.production(parameter, [parameter_type, ellipsis]);
     }
@@ -3105,6 +3123,13 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         [type_spec, declarator, eq, initializer_clause],
     );
     g.production(condition_declaration, [type_spec, declarator, initializer]);
+    g.production(
+        condition_declaration,
+        [id, pointers, id, eq, initializer_clause],
+    );
+    g.production(condition_declaration, [id, id, eq, initializer_clause]);
+    g.production(condition_declaration, [id, pointers, id, initializer]);
+    g.production(condition_declaration, [id, id, initializer]);
     g.production(if_prefix, [k_if]);
     g.production(if_prefix, [k_if, k_constexpr]);
     g.production(if_prefix, [k_if, conditional_modifier]);
@@ -3469,7 +3494,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(cast_pointers, [cast_pointers, amp]);
     g.production(cast_pointers, [cast_pointers, pointer_qualifier]);
     g.production(c_style_cast, [lp, k_const, id, cast_pointers, rp, unary]);
+    let unresolved_const_cast_rule =
+        g.production_id(c_style_cast, [lp, unresolved_type, rp, unary]);
     g.production(c_style_cast, [lp, id, cast_pointers, rp, unary]);
+    g.production(c_style_cast, [lp, unresolved_cast_type, rp, unary]);
     let elaborated_compound_lit_rule =
         g.production_id(construction, [lp, elaborated_type, rp, initializer]);
     g.production(
@@ -3623,12 +3651,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     );
     g.production(template_type_argument, [type_spec, pointers]);
     g.production(template_type_argument, [type_spec, andand]);
-    g.production(template_type_argument, [type_spec, lp, rp]);
-    g.production(template_type_argument, [type_spec, lp, type_spec, rp]);
-    g.production(
-        template_type_argument,
-        [type_spec, lp, type_spec, pointers, rp],
-    );
+    g.production(template_type_argument, [type_spec, parameters]);
+    g.production(template_type_argument, [type_spec, pointers, parameters]);
     g.production(
         template_type_argument,
         [type_spec, lp, pointers, rp, parameters],
@@ -3737,6 +3761,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(update, [postfix, inc]);
     g.production(update, [postfix, dec]);
     let primary_identifier_rule = g.production_id(primary, [id]);
+    // Ordered after `primary_identifier_rule` so parenthesized expressions remain
+    // choice 0 on `rp` and headerless `(Type)expr` casts only backtrack when needed.
+    let unresolved_cast_type_rule = g.production_id(unresolved_cast_type, [id]);
+    g.allow_conflict(primary_identifier_rule, unresolved_cast_type_rule, rp);
     for base_rule in unresolved_base_argument_rules {
         for lookahead in [comma, gt] {
             g.allow_conflict(base_rule, primary_identifier_rule, lookahead);
@@ -3976,6 +4004,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     }
     g.allow_conflict(known_type_rule, c_style_cast_rules[1], rp);
     g.allow_conflict(primitive_type_rule, c_style_cast_rules[0], rp);
+    g.allow_conflict(unresolved_type_spec_rule, unresolved_const_cast_rule, rp);
     g.allow_conflict(known_type_rule, compound_lit_rules[1], rp);
     g.allow_conflict(primitive_type_rule, compound_lit_rules[0], rp);
     g.allow_conflict(primitive_type_rule, pointer_star_rule, star);

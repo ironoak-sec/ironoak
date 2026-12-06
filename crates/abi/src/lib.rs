@@ -280,6 +280,8 @@ pub struct AmbiguityDecision {
 }
 
 /// Caller-owned bounds and search state for native ambiguity replay.
+/// `reserved` encodes the runtime mode flag: `0` for bounded ambiguity search
+/// and `1` for deterministic primary-choice error-recovery fallback.
 #[repr(C)]
 pub struct AmbiguityState {
     pub decisions: *mut AmbiguityDecision,

@@ -146,6 +146,10 @@ const MAX_AUTO_NODES: usize = 16_777_216;
 const MAX_AUTO_STACK: usize = 1_048_576;
 const MAX_AUTO_TOKENS: usize = 8_388_608;
 const MAX_AUTO_DECISIONS: usize = 1_048_576;
+const MAX_AUTO_ATTEMPTS: u32 = 131_072;
+const MAX_AUTO_FULL_RESTART_BYTES: usize = 8 * 1024 * 1024;
+const MIN_AUTO_FULL_RESTARTS: u32 = 4;
+const MAX_AUTO_FULL_RESTARTS: u32 = 128;
 const MAX_QUERY_DEPTH: usize = 128;
 const MAX_QUERY_NODES: usize = 1024;
 const MAX_PRECOMPILED_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -1455,12 +1459,14 @@ impl<'g> Parser<'g> {
             }
         }
         if has_ambiguity {
-            if self.ambiguity_decisions.len() < target.stack as usize {
+            let target_decisions = (target.stack as usize).min(MAX_AUTO_DECISIONS);
+            if self.ambiguity_decisions.len() < target_decisions {
                 self.ambiguity_decisions
-                    .resize(target.stack as usize, abi::AmbiguityDecision::default());
+                    .resize(target_decisions, abi::AmbiguityDecision::default());
             }
-            if self.ambiguity_attempt_capacity < target.tokens {
-                self.ambiguity_attempt_capacity = target.tokens;
+            let target_attempts = target.tokens.min(MAX_AUTO_ATTEMPTS);
+            if self.ambiguity_attempt_capacity < target_attempts {
+                self.ambiguity_attempt_capacity = target_attempts;
             }
         }
     }
@@ -1532,21 +1538,23 @@ impl<'g> Parser<'g> {
                 true
             }
             abi::AMBIGUITY_CAPACITY => {
-                // Only grow the decision table when decision slots ran out; do not
-                // expand exponential backtracking attempt budgets unboundedly.
-                if ambiguity.attempts >= ambiguity.attempt_capacity
-                    || self.ambiguity_decisions.len() >= MAX_AUTO_DECISIONS
-                {
-                    return false;
+                // Check decision-slot exhaustion BEFORE attempt/restart caps so
+                // running out of decision slots on the final attempt grows the
+                // decision table instead of triggering fallback on a valid file.
+                if ambiguity.active_depth >= ambiguity.decision_capacity {
+                    if self.ambiguity_decisions.len() >= MAX_AUTO_DECISIONS {
+                        return false;
+                    }
+                    let next = self
+                        .ambiguity_decisions
+                        .len()
+                        .saturating_mul(2)
+                        .clamp(16_384, MAX_AUTO_DECISIONS);
+                    self.ambiguity_decisions
+                        .resize(next, abi::AmbiguityDecision::default());
+                    return true;
                 }
-                let next = self
-                    .ambiguity_decisions
-                    .len()
-                    .saturating_mul(2)
-                    .clamp(16_384, MAX_AUTO_DECISIONS);
-                self.ambiguity_decisions
-                    .resize(next, abi::AmbiguityDecision::default());
-                true
+                false
             }
             _ => false,
         }
@@ -1593,7 +1601,19 @@ impl<'g> Parser<'g> {
         } else {
             0
         };
+        let max_full_restarts = if self.auto_grow && has_ambiguity {
+            (MAX_AUTO_FULL_RESTART_BYTES / source.len().max(1)).clamp(
+                MIN_AUTO_FULL_RESTARTS as usize,
+                MAX_AUTO_FULL_RESTARTS as usize,
+            ) as u32
+        } else {
+            0
+        };
+        let resume_reserved0 = u64::from(has_context && !self.language.has_context_actions)
+            | (u64::from(max_full_restarts) << 32);
+        let mut ambiguity_fallback = false;
         let (context, resume) = loop {
+            let active_mode_kind = if ambiguity_fallback { 4 } else { mode_kind };
             let mut context = abi::Context {
                 grammar: self.language.grammar.as_raw_ptr(),
                 source: source.as_ptr(),
@@ -1669,7 +1689,7 @@ impl<'g> Parser<'g> {
                 resume_snap_idx: 0,
                 resume_reused_tokens: 0,
                 resume_is_layout: u32::from(self.has_layout),
-                reserved0: u64::from(has_context && !self.language.has_context_actions),
+                reserved0: resume_reserved0,
                 reserved1: self
                     .language
                     .fast_tables
@@ -1755,7 +1775,7 @@ impl<'g> Parser<'g> {
                     } else {
                         std::ptr::null_mut()
                     },
-                    mode_kind,
+                    active_mode_kind,
                     &mut resume as *mut ResumeControl,
                 )
             };
@@ -1791,7 +1811,7 @@ impl<'g> Parser<'g> {
                         } else {
                             std::ptr::null_mut()
                         },
-                        mode_kind,
+                        active_mode_kind,
                         &mut resume as *mut ResumeControl,
                     )
                 };
@@ -1800,6 +1820,20 @@ impl<'g> Parser<'g> {
                 break (context, resume);
             }
             if self.try_grow_for_status(status, &ambiguity) {
+                edit = None;
+                nodes_intact = false;
+                self.nodes.clear();
+                self.token_count = 0;
+                self.prefix_snap_count = 0;
+                continue;
+            }
+            if self.auto_grow
+                && has_ambiguity
+                && !ambiguity_fallback
+                && status == abi::AMBIGUITY_CAPACITY
+                && ambiguity.active_depth < ambiguity.decision_capacity
+            {
+                ambiguity_fallback = true;
                 edit = None;
                 nodes_intact = false;
                 self.nodes.clear();
