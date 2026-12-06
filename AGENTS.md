@@ -43,6 +43,8 @@ Violating any of these will break CI or core design guarantees:
 5. **Warning-Free Builds & Formatting:**
    - `cargo fmt --all --check`, `rustfmt --check --edition 2024 grammars/rust/corpus/valid.rs`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo run -p ironoak-bash --example generate_corpus -- --check` must all pass with zero warnings.
 6. **Spec-Driven Grammar Completeness (Zero Whack-a-Mole):**
+   - **What "whack-a-mole" means in Ironoak:** Patching a single failing file or repo by adding special-case lexer keywords, repo-specific macro names, ad-hoc error-swallowing rules, or one-off production duplicates instead of implementing the real language-specification grammar rule.
+   - **The Litmus Test:** Before adding a grammar rule, ask: *"Is this a genuine construct in the official language specification / compiler grammar, and will it parse arbitrary unseen code using this construct without breaking Choice-0 precedence or LR(1)/ABI-v4 bounds?"* If **no**, do not add it.
    - When real-world codebases or SAST corpora expose parse errors or `(ERROR)` recovery nodes, fix them by adding the missing **standard language-specification productions** to `grammars/<lang>/src/lib.rs` (keeping LR conflicts bounded, preserving Choice 0 expression precedence, and keeping ABI v4 ambiguity search strictly DoS-bounded across AArch64 & x86_64).
    - **Never** hardcode repository names, benchmark identifiers, or third-party framework macros into grammar lexers/parsers. Every grammar addition must include both positive parse tests and adversarial negative precedence/ambiguity tests.
 
