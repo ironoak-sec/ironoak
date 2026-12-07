@@ -3,6 +3,7 @@ members = [
     "crates/abi",
     "crates/grammar",
     "crates/ironoak",
+    "crates/hir",
     "crates/ir",
     "grammars/json",
     "grammars/json/extension",
@@ -58,6 +59,7 @@ categories = ["parsing", "compilers", "development-tools"]
 ironoak-abi = { version = "0.1.0", path = "crates/abi" }
 ironoak-grammar = { version = "0.1.0", path = "crates/grammar" }
 ironoak = { version = "0.1.0", path = "crates/ironoak" }
+ironoak-hir = { version = "0.1.0", path = "crates/hir" }
 ironoak-json = { version = "0.1.0", path = "grammars/json" }
 ironoak-bash = { version = "0.1.0", path = "grammars/bash" }
 ironoak-python = { version = "0.1.0", path = "grammars/python" }

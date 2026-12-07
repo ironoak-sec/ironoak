@@ -1,0 +1,12 @@
+[package]
+name = "ironoak-hir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Universal cross-language High-Level Intermediate Representation (HIR) lowered from Ironoak CSTs"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+ironoak.workspace = true

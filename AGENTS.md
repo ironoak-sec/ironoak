@@ -91,6 +91,7 @@ Violating any of these will break CI or core design guarantees:
 | `crates/ironoak/asm/` | Hand-written AArch64 & x86_64 assembly runtimes (`aarch64.S`, `x86_64.S`, `python_index*.S`) |
 | `crates/ironoak/src/` | Safe Rust host, arena/lifecycle management, `Tree`/`Query`/`TreeCursor`, extension loader, CLI |
 | `crates/ironoak/tests/` | Runtime, incremental resume, layout, ambiguity, recovery, CLI, and 23-language coverage/parity suites |
+| `crates/hir` | `#![forbid(unsafe_code)]` universal cross-language HIR (`ironoak-hir`): pure-syntax CST → 18-type `HirFile` via `roles.rs` + `universal.rs` (+ `flat.rs` for balanced-token languages) and exact per-language unescaping |
 | `crates/ir` | Zero-dependency polyglot Semantic IR, per-function CFG + intra-procedural taint engine, 23-language CST→IR extractors, declarative `.ioq` Query & Rule DSL, `ironoak-ir` CLI, and self-hosted `arch_graph` exporter |
 | `grammars/<lang>/` | 21 grammar crates (`asm`, `bash`, `c`, `cpp`, `csharp`, `dockerfile`, `go`, `hcl`, `html`, `java`, `json`, `kotlin`, `php`, `python`, `ruby`, `rust`, `sql`, `swift`, `toml`, `typescript`, `yaml`) + per-grammar `README.md` and corpora |
 | `grammars/<lang>/extension/` | 18 `cdylib` loadable extension crates (`ironoak-*-extension`) |
