@@ -1755,4 +1755,58 @@ fn python_tuple_go_case_list_rust_turbofish_and_ts_async_template() {
         "TS template literal must lower to 3-part HirExpr::Template, got: {:?}",
         tf.body
     );
+    assert_eq!(tf.params.len(), 1);
+    assert_eq!(tf.params[0].name, "code");
+    assert_eq!(tf.params[0].ty.as_deref(), Some("string"));
+
+    // 5. Java nested inner class, switch arm statements, and `new String[]{...}` array init
+    let java = parse_and_lower(
+        "java",
+        r#"class Outer {
+            void run(String p) {
+                String bar = new Inner().doSomething(p);
+                String[] arr = new String[]{"a", bar};
+                switch ('A') {
+                    case 'A':
+                        bar = "safe";
+                        break;
+                    default:
+                        bar = arr[1];
+                        break;
+                }
+            }
+            private class Inner {
+                String doSomething(String x) { return "const"; }
+            }
+        }"#,
+    );
+    assert!(
+        java.classes
+            .iter()
+            .any(|c| c.name == "Inner" && c.methods.iter().any(|m| m.name == "doSomething")),
+        "Java nested inner class must be emitted in HirFile.classes: {:?}",
+        java.classes.iter().map(|c| &c.name).collect::<Vec<_>>()
+    );
+    let outer = java
+        .classes
+        .iter()
+        .find(|c| c.name == "Outer")
+        .expect("Outer");
+    let run = outer.methods.iter().find(|m| m.name == "run").expect("run");
+    assert!(
+        has_stmt(&run.body, &|s| matches!(
+            s,
+            HirStmt::Switch { arms, .. } if arms.iter().any(|a| a.body.len() >= 2)
+        )),
+        "Java switch arm statements must populate arm.body: {:?}",
+        run.body
+    );
+    assert!(
+        has_expr(&run.body, &|e| matches!(
+            e,
+            HirExpr::List { elements, .. } if elements.len() == 2
+        )),
+        "Java `new String[]{{...}}` must lower to 2-element HirExpr::List: {:?}",
+        run.body
+    );
 }

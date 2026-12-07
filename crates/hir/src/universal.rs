@@ -29,7 +29,7 @@ const STMT_KW: &str = "if for foreach while do try switch match return throw rai
 const FN_SIG_FLAT: &str = "function_tail fn_sig_tail fn_method_tail scoped_function_definition function_header function_declarator parenthesized_function_declarator parenthesized_definition_header parenthesized_function_header old_style_function_header";
 const FN_SKIP_KW: &str = "def fn func function void async static public private protected final override virtual inline const extern pub get set";
 const PARAM_LIST_FLAT: &str = "parameters parameter_list parameter_items runtime_parameter_list parameter_declaration_list positional_parameter_suffix variadic_parameter_suffix keyword_only_parameter_suffix post_slash_parameter_suffix trailing_parameter_list trailing_runtime_parameter_list opt_params opt_primary_params closure_parameters lambda_parameters typed_arrow_parameters";
-const PARAM_FLAT: &str = "parameter_core parameter_ref_variable parameter_variable named_parameter_declarator declarator pattern binding_pattern parameter_ending optional_initializer optional_type";
+const PARAM_FLAT: &str = "parameter parameter_core parameter_ref_variable parameter_variable named_parameter_declarator declarator pattern binding_pattern parameter_ending optional_initializer optional_type";
 const PARAM_TY_K: &str =
     "non_bracket_type non_tuple_type non_tuple_base_type unqualified_parameter_type type_atom";
 const ID_K: &str = "name ident stmt_ident ident_name declarator_name variable_name identifier_name contextual_identifier identifier identifier_token member_name path";
@@ -61,7 +61,7 @@ const CTOR_K: &str =
 const ANN_K: &str = "decorator annotation attribute outer_attribute inner_attribute";
 const IF_PFX_K: &str = "condition_simple_statement optional_condition_simple_statement if_prefix";
 const NEW_INIT_K: &str =
-    "struct_expression_fields literal_value array_initializer initializer_list";
+    "struct_expression_fields literal_value array_initializer new_array_init initializer_list";
 
 /// Lightweight lowering context shared by `universal` and `flat` frontends.
 #[derive(Copy, Clone)]
@@ -208,7 +208,12 @@ pub fn fallback_lower(language: &'static str, tree: &Tree<'_>, source: &str) -> 
 
 enum Scope<'a> {
     Top(&'a mut HirFile),
-    Class(&'a str, &'a mut Vec<HirField>, &'a mut Vec<HirFn>),
+    Class(
+        &'a str,
+        &'a mut Vec<HirField>,
+        &'a mut Vec<HirFn>,
+        &'a mut Vec<HirClass>,
+    ),
     Block(&'a mut Vec<HirStmt>),
 }
 
@@ -241,7 +246,7 @@ fn walk_scope(cx: Ctx<'_>, root: N<'_, '_>, sc: &mut Scope<'_>) {
             mods.clear();
             continue;
         }
-        if let Scope::Class(cls, flds, meths) = sc
+        if let Scope::Class(cls, flds, meths, _) = sc
             && cls_mem(c, n, cls, flds, meths, &mut anns, &mut mods)
         {
             continue;
@@ -267,22 +272,37 @@ fn walk_scope(cx: Ctx<'_>, root: N<'_, '_>, sc: &mut Scope<'_>) {
             }
             SyntaxRole::FnDecl => match sc {
                 Scope::Top(f) => f.functions.push(fn_decl(c, n, None, a, m)),
-                Scope::Class(cl, _, ms) => ms.push(fn_decl(c, n, Some(cl), a, m)),
+                Scope::Class(cl, _, ms, _) => ms.push(fn_decl(c, n, Some(cl), a, m)),
                 Scope::Block(b) => b.push(HirStmt::LocalFn(fn_decl(c, n, None, a, m))),
             },
             SyntaxRole::ClassDecl => match sc {
                 Scope::Top(f) if k == "impl_item" => rust_impl(c, n, f),
-                Scope::Top(f) => f.classes.push(class_decl(c, n, a)),
+                Scope::Top(f) => {
+                    let mut nested = Vec::new();
+                    let cls = class_decl(c, n, a, &mut nested);
+                    f.classes.push(cls);
+                    f.classes.extend(nested);
+                }
                 Scope::Block(b) => {
-                    for m in class_decl(c, n, a).methods {
+                    let mut nested = Vec::new();
+                    let cls = class_decl(c, n, a, &mut nested);
+                    for m in cls.methods {
                         b.push(HirStmt::LocalFn(m));
                     }
+                    for nc in nested {
+                        for m in nc.methods {
+                            b.push(HirStmt::LocalFn(m));
+                        }
+                    }
                 }
-                Scope::Class(..) => {}
+                Scope::Class(_, _, _, nested) => {
+                    let cls = class_decl(c, n, a, nested);
+                    nested.push(cls);
+                }
             },
             SyntaxRole::VarDecl => match sc {
                 Scope::Top(f) => f.top_stmts.extend(var_decl(c, n, &m, Some(&mut f.consts))),
-                Scope::Class(_, flds, _) => add_fields(var_decl(c, n, &m, None), flds),
+                Scope::Class(_, flds, _, _) => add_fields(var_decl(c, n, &m, None), flds),
                 Scope::Block(b) => b.extend(var_decl(c, n, &m, None)),
             },
             _ => {
@@ -407,7 +427,13 @@ fn rust_impl(cx: Ctx<'_>, n: N<'_, '_>, f: &mut HirFile) {
         }
     }
     let (mut flds, mut meths) = (Vec::new(), Vec::new());
-    walk_scope(cx.dn(), n, &mut Scope::Class(&cls, &mut flds, &mut meths));
+    let mut nested = Vec::new();
+    walk_scope(
+        cx.dn(),
+        n,
+        &mut Scope::Class(&cls, &mut flds, &mut meths, &mut nested),
+    );
+    f.classes.extend(nested);
     for mut m in meths {
         m.is_method = true;
         f.functions.push(m);
@@ -752,7 +778,12 @@ fn param(cx: Ctx<'_>, n: N<'_, '_>) -> Option<HirParam> {
     })
 }
 
-fn class_decl(cx: Ctx<'_>, n: N<'_, '_>, mut anns: Vec<String>) -> HirClass {
+fn class_decl(
+    cx: Ctx<'_>,
+    n: N<'_, '_>,
+    mut anns: Vec<String>,
+    nested_out: &mut Vec<HirClass>,
+) -> HirClass {
     let (sp, c, root) = (
         cx.span(n),
         cx.dn(),
@@ -813,7 +844,11 @@ fn class_decl(cx: Ctx<'_>, n: N<'_, '_>, mut anns: Vec<String>) -> HirClass {
         }
     }
     if let Some(b) = body {
-        walk_scope(c, b, &mut Scope::Class(&name, &mut flds, &mut meths));
+        walk_scope(
+            c,
+            b,
+            &mut Scope::Class(&name, &mut flds, &mut meths, nested_out),
+        );
     }
     class_new(name, bases, anns, flds, meths, sp)
 }
@@ -1230,6 +1265,19 @@ fn switch_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
             match (ck, ct) {
                 (_, "case" | "default" | ";;" | ";" | ",") => {}
                 (_, ":" | "=>" | ")") if !sep => sep = true,
+                ("switch_labels", _) => {
+                    for lbl in collect_matching(x, |y| y.kind() == "switch_label") {
+                        let pt = cx
+                            .trim(lbl)
+                            .trim_start_matches("case")
+                            .trim_end_matches(':')
+                            .trim();
+                        if !pt.is_empty() && !matches!(pt, "default" | "_" | "*") {
+                            pats.push(lit_or_id(cx.lang, pt, cx.span(lbl)));
+                        }
+                    }
+                    sep = true;
+                }
                 ("switch_label" | "match_arm_head" | "case_pattern", _) => {
                     let pt = ct.trim_start_matches("case").trim_end_matches(':').trim();
                     if !pt.is_empty() && !matches!(pt, "default" | "_" | "*") {
@@ -1249,7 +1297,21 @@ fn switch_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
                         pats.push(expr(c, x));
                     }
                 }
-                _ => body.extend(stmt(c, x)),
+                _ => {
+                    if matches!(
+                        ck,
+                        "statements"
+                            | "statement_list"
+                            | "block_items"
+                            | "statements_open"
+                            | "statements_body"
+                            | "switch_block_statements"
+                    ) {
+                        body.extend(block(c, x));
+                    } else {
+                        body.extend(stmt(c, x));
+                    }
+                }
             }
         }
         if is_def {
