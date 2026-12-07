@@ -159,6 +159,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironoak-hir"
+version = "0.1.0"
+dependencies = [
+ "ironoak",
+]
+
+[[package]]
 name = "ironoak-html"
 version = "0.1.0"
 dependencies = [
