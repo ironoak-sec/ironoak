@@ -1694,3 +1694,65 @@ end
             if matches!(callee.as_ref(), HirExpr::Field { field, .. } if field == "output")
     )));
 }
+
+#[test]
+fn python_tuple_go_case_list_rust_turbofish_and_ts_async_template() {
+    // 1. Python tuple literal in membership expression `("status", "version")` -> HirExpr::List
+    let py = parse_and_lower(
+        "python",
+        "def run(action):\n    if action not in (\"status\", \"version\"):\n        return\n",
+    );
+    let run = py.functions.iter().find(|f| f.name == "run").expect("run");
+    assert!(
+        has_expr(&run.body, &|e| matches!(
+            e,
+            HirExpr::List { elements, .. } if elements.len() == 2
+        )),
+        "Python tuple literal must lower to 2-element HirExpr::List"
+    );
+
+    // 2. Go multi-expression `case "fast", "full":` -> SwitchArm with 2 patterns
+    let go = parse_and_lower(
+        "go",
+        "package p\nfunc f(m string) {\n    switch m {\n    case \"fast\", \"full\":\n        return\n    }\n}\n",
+    );
+    let gf = go.functions.iter().find(|f| f.name == "f").expect("f");
+    assert!(
+        has_stmt(&gf.body, &|s| matches!(
+            s,
+            HirStmt::Switch { arms, .. } if arms.iter().any(|a| a.patterns.len() == 2)
+        )),
+        "Go multi-value case clause must populate 2 switch arm patterns"
+    );
+
+    // 3. Rust method turbofish `raw.parse::<u64>()` preserves `parse::<u64>`
+    let rs = parse_and_lower("rust", "fn f(raw: &str) { let id = raw.parse::<u64>(); }\n");
+    let rf = rs.functions.iter().find(|f| f.name == "f").expect("f");
+    assert!(
+        has_expr(&rf.body, &|e| matches!(
+            e,
+            HirExpr::Call { callee, .. }
+                if matches!(callee.as_ref(), HirExpr::Field { field, .. } if field == "parse::<u64>")
+        )),
+        "Rust turbofish method call must preserve `parse::<u64>`"
+    );
+
+    // 4. TS `export async function` + `await` + template string
+    let ts = parse_and_lower(
+        "typescript",
+        "export async function executeRaw(code: string) {\n  const sql = `SELECT * FROM t WHERE c = '${code}'`;\n  return await pool.query(sql);\n}\n",
+    );
+    let tf = ts
+        .functions
+        .iter()
+        .find(|f| f.name == "executeRaw")
+        .expect("executeRaw");
+    assert!(
+        has_expr(&tf.body, &|e| matches!(
+            e,
+            HirExpr::Template { parts, .. } if parts.len() == 3
+        )),
+        "TS template literal must lower to 3-part HirExpr::Template, got: {:?}",
+        tf.body
+    );
+}

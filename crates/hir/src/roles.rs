@@ -166,7 +166,7 @@ const ROLE_TABLES: &[(SyntaxRole, &str)] = &[
     ),
     (
         List,
-        "array_literal collection_expression tuple_expression initializer_list array_initializer set_items generator_expression",
+        "array_literal collection_expression tuple_expression tuple_items initializer_list array_initializer set_items generator_expression",
     ),
     (
         Map,

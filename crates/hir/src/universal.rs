@@ -1238,7 +1238,14 @@ fn switch_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
                     sep |= ct.ends_with(':');
                 }
                 _ if !sep => {
-                    if !matches!(ct, "_" | "*") {
+                    if matches!(ck, "expression_list" | "condition_expression_list") {
+                        for p in cx.flat(vec![x], "expression_list condition_expression_list") {
+                            let pt = cx.trim(p);
+                            if !matches!(pt, "," | "_" | "*") {
+                                pats.push(expr(c, p));
+                            }
+                        }
+                    } else if !matches!(ct, "_" | "*") {
                         pats.push(expr(c, x));
                     }
                 }
@@ -1953,6 +1960,20 @@ fn postfix(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
             (_, "." | "->" | "::" | "\\", _) => {
                 if let Some(&r) = ks.get(i + 1) {
                     if r.kind() == "type_arguments" {
+                        let ta = cx.trim(r);
+                        if !ta.is_empty() {
+                            match &mut acc {
+                                HirExpr::Field { field, .. } => {
+                                    field.push_str("::");
+                                    field.push_str(ta);
+                                }
+                                HirExpr::Ident { name, .. } => {
+                                    name.push_str("::");
+                                    name.push_str(ta);
+                                }
+                                _ => {}
+                            }
+                        }
                         i += 2;
                     } else if cx.trim(r) == "(" && i + 3 < ks.len() && cx.trim(ks[i + 3]) == ")" {
                         acc = cast_e(acc, cx.trim(ks[i + 2]).into(), sp);
