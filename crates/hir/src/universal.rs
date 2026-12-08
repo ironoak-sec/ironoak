@@ -1009,11 +1009,21 @@ fn decl_item(cx: Ctx<'_>, n: N<'_, '_>, base_ty: Option<&str>, is_c: bool) -> Ve
                 ty = Some(ct.into());
                 col = false;
             }
-            ("ordinary_declarator" | "declarator", _, _) => {
+            (
+                "ordinary_declarator"
+                | "declarator"
+                | "ordinary_function_pointer_declarator"
+                | "function_pointer_declarator",
+                _,
+                _,
+            ) => {
                 let (mut nm, mut ptrs, mut arr, mut st) =
                     (String::new(), 0usize, String::new(), vec![x]);
                 while let Some(y) = st.pop() {
                     let (xk, xt) = (y.kind(), cx.trim(y));
+                    if matches!(xk, "prototype_parameters" | "parameter_list") {
+                        continue;
+                    }
                     if matches!(xk, "pointer_indirection" | "pointer_qualifier_list") {
                         ptrs += xt.bytes().filter(|&b| b == b'*').count();
                     } else if matches!(

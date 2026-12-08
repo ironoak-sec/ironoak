@@ -1878,4 +1878,34 @@ void f(const char *s) {
         "C assignment immediately after #endif must lower to HirStmt::Assign on `data`: {:?}",
         f_fn.body
     );
+
+    // C function-pointer variable declaration `void (*fp)(int *) = do_free;` must lower
+    // `ordinary_function_pointer_declarator` to `HirStmt::VarDecl` targeting `fp` with `init = do_free`.
+    let c_fnptr = parse_and_lower(
+        "c",
+        r#"
+void do_free(int *q) { free(q); }
+void test_fnptr() {
+    void (*fp)(int *) = do_free;
+    fp(0);
+}
+"#,
+    );
+    let tf = c_fnptr
+        .functions
+        .iter()
+        .find(|f| f.name == "test_fnptr")
+        .expect("test_fnptr");
+    assert!(
+        has_stmt(&tf.body, &|s| matches!(
+            s,
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(n),
+                init: Some(HirExpr::Ident { name: init_name, .. }),
+                ..
+            } if n == "fp" && init_name == "do_free"
+        )),
+        "C ordinary_function_pointer_declarator must lower to VarDecl `fp = do_free`: {:?}",
+        tf.body
+    );
 }
