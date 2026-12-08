@@ -1822,4 +1822,29 @@ fn python_tuple_go_case_list_rust_turbofish_and_ts_async_template() {
         "Java `new String[]{{...}}` must lower to 2-element HirExpr::List: {:?}",
         run.body
     );
+
+    // PHP language-spec backtick execution operator (`cmd`) lowers to `shell_exec(...)`
+    let php_bt = parse_and_lower(
+        "php",
+        "<?php\n$out = `cat /tmp/tainted.txt`;\n$dyn = `ls $out`;\n?>",
+    );
+    assert!(
+        has_expr(&php_bt.top_stmts, &|e| matches!(
+            e,
+            HirExpr::Call { callee, args, .. }
+                if matches!(callee.as_ref(), HirExpr::Ident { name, .. } if name == "shell_exec")
+                && args.len() == 1
+        )),
+        "PHP backtick operator must lower to shell_exec(...): {:?}",
+        php_bt.top_stmts
+    );
+    assert!(
+        has_expr(&php_bt.top_stmts, &|e| matches!(
+            e,
+            HirExpr::Template { parts, .. }
+                if parts.iter().any(|p| matches!(p, HirTemplatePart::Expr(HirExpr::Ident { name, .. }) if name == "out"))
+        )),
+        "PHP backtick operator with $var must preserve template interpolation: {:?}",
+        php_bt.top_stmts
+    );
 }

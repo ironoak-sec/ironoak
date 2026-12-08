@@ -1582,6 +1582,46 @@ fn expr(cx: Ctx<'_>, raw: N<'_, '_>) -> HirExpr {
     }
 }
 
+fn parse_dollar_interp(lang: &str, inner: &str, sp: Span) -> HirExpr {
+    if !inner.contains('$') {
+        return lit_e(HirLiteral::Str(inner.into()), sp);
+    }
+    let bytes = inner.as_bytes();
+    let (mut parts, mut has_e, mut i, mut lit_start) = (Vec::new(), false, 0usize, 0usize);
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let mut j = i + 1;
+            let braced = j < bytes.len() && bytes[j] == b'{';
+            if braced {
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > name_start && (!braced || (j < bytes.len() && bytes[j] == b'}')) {
+                if i > lit_start {
+                    push_lit(&mut parts, inner[lit_start..i].into());
+                }
+                let raw_name = &inner[name_start..j];
+                parts.push(HirTemplatePart::Expr(id_e(
+                    norm_id(lang, &format!("${raw_name}")),
+                    sp,
+                )));
+                has_e = true;
+                i = if braced { j + 1 } else { j };
+                lit_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if lit_start < inner.len() {
+        push_lit(&mut parts, inner[lit_start..].into());
+    }
+    finish_tpl(parts, has_e, sp)
+}
+
 fn inc_dec(target: HirExpr, op: &str, sp: Span) -> HirExpr {
     let a = if op == "++" {
         AssignOp::AddAssign
@@ -1606,6 +1646,14 @@ fn compound_expr(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
             .unwrap_or_else(|| lit_e(HirLiteral::Str(String::new()), sp));
         return assign_e(HirTarget::Ident(var.trim().into()), op, val, sp);
     }
+    if n.kind() == "shell_command_expression" {
+        let inner = text
+            .strip_prefix('`')
+            .and_then(|s| s.strip_suffix('`'))
+            .unwrap_or(text);
+        let arg = parse_dollar_interp(cx.lang, inner, sp);
+        return call_e(id_e("shell_exec", sp), vec![pos_arg(arg)], false, false, sp);
+    }
     if ks.is_empty() {
         return lit_or_id(cx.lang, text, sp);
     }
@@ -1618,6 +1666,8 @@ fn compound_expr(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
     {
         let nm = if n.kind() == "sizeof_expression" || k0 == "sizeof" {
             "sizeof"
+        } else if ks.iter().any(|x| cx.trim(*x) == "[") {
+            "delete[]"
         } else {
             "delete"
         };
