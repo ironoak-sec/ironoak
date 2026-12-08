@@ -1847,4 +1847,35 @@ fn python_tuple_go_case_list_rust_turbofish_and_ts_async_template() {
         "PHP backtick operator with $var must preserve template interpolation: {:?}",
         php_bt.top_stmts
     );
+
+    // C preprocessor conditional trivia (#ifdef/#endif) inside blocks must not swallow
+    // the immediately following statement/LHS identifier into HirExpr::Raw.
+    let c_preproc = parse_and_lower(
+        "c",
+        r#"
+void f(const char *s) {
+    int data = -1;
+    do {
+#ifdef _WIN32
+        if (foo() != 0) { break; }
+        int w = 1;
+#endif
+        data = atoi(s);
+    } while (0);
+}
+"#,
+    );
+    let f_fn = c_preproc
+        .functions
+        .iter()
+        .find(|f| f.name == "f")
+        .expect("f function");
+    assert!(
+        has_stmt(&f_fn.body, &|s| matches!(
+            s,
+            HirStmt::Assign { target: HirTarget::Ident(n), .. } if n == "data"
+        )),
+        "C assignment immediately after #endif must lower to HirStmt::Assign on `data`: {:?}",
+        f_fn.body
+    );
 }

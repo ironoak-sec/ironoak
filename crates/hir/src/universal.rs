@@ -19,7 +19,7 @@ type N<'t, 'g> = NodeRef<'t, 'g>;
 
 const PHP_SG: &str = "$_GET $_POST $_REQUEST $_COOKIE $_SERVER $_FILES $_ENV $_SESSION $GLOBALS";
 const MODS: &str = "async export public private protected static const final readonly abstract override virtual sealed extern unsafe pub inline default partial volatile synchronized";
-const TRIVIA: &str = "NEWLINE INDENT DEDENT newline_semicolon optional_asi statement_end member_end preprocessor_newline php_tag_whitespace php_open_tag php_close_tag optional_close_tag empty_statement";
+const TRIVIA: &str = "NEWLINE INDENT DEDENT newline_semicolon optional_asi statement_end member_end preprocessor_newline preprocessor_lines conditional_directive preproc_conditional php_tag_whitespace php_open_tag php_close_tag optional_close_tag empty_statement";
 const BASH_TRIVIA: &str = "linebreak spacing optional_spacing horizontal_space newline separator";
 const SKIP_SCOPE_K: &str =
     "package_clause package_declaration module_declaration preproc_pragma access_specifier";
