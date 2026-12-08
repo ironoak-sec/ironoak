@@ -899,6 +899,19 @@ int copy_data(struct Node *p, const char *src) {
         &copy_fn.body,
         &|e| matches!(e, HirExpr::Call { callee, .. } if matches!(callee.as_ref(), HirExpr::Ident { name, .. } if name == "sizeof"))
     ));
+    assert!(
+        has_stmt(&copy_fn.body, &|s| matches!(
+            s,
+            HirStmt::Loop {
+                init: Some(_),
+                cond: Some(_),
+                update: Some(_),
+                ..
+            }
+        )),
+        "C for_statement must preserve init, cond, and update: {:#?}",
+        copy_fn.body
+    );
 
     let cpp_src = r#"
 #include <vector>

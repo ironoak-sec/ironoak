@@ -1365,11 +1365,11 @@ fn loop_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
             .into_iter()
             .find(|x| cx.trim(*x) != ";")
             .map(|x| expr(c, x));
-    } else if matches!(first, "for" | "foreach") {
+    } else if matches!(first, "for" | "foreach") || n.kind().contains("for") {
         let flat: Vec<_> = cx
             .flat(hdr, FOR_FLAT)
             .into_iter()
-            .filter(|x| !in_words("( ) const let var", cx.trim(*x)))
+            .filter(|x| !in_words("for foreach ( ) const let var", cx.trim(*x)))
             .collect();
         if let Some(s) = cx.pos_w(&flat, "in of as :") {
             if s > 0 {
