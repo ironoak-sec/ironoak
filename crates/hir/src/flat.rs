@@ -452,7 +452,10 @@ fn lower_one_stmt(
         if k == "unless_expression" {
             cond = un_e(UnaryOp::Not, cond, span);
         }
-        let ep = inner.iter().position(|n| cx.trim(*n) == "else");
+        let ep = inner[ce..]
+            .iter()
+            .position(|n| cx.trim(*n) == "else")
+            .map(|off| ce + off);
         let then_body = lower_stmts(cx, &inner[ce..ep.unwrap_or(inner.len())], d + 1);
         let else_body = ep
             .map(|e| lower_stmts(cx, &inner[e + 1..], d + 1))

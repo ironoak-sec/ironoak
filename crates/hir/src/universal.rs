@@ -1248,7 +1248,17 @@ fn switch_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
             && scrut.is_none()
             && !matches!(cx.role(x), SyntaxRole::Block | SyntaxRole::SwitchArm)
         {
-            scrut = Some(expr(c, x));
+            // C# wraps `switch (expr)` scrutinee in `(arguments (argument (expression ...)))`
+            // which is excluded from generic single-child unwrapping (`UNWRAP_EXCL`).
+            let unwrapped = if x.kind() == "arguments" {
+                let args = cx.flat(vec![x], ARG_FLAT);
+                args.into_iter()
+                    .find(|a| !in_words("( ) ,", cx.trim(*a)))
+                    .unwrap_or(x)
+            } else {
+                x
+            };
+            scrut = Some(expr(c, unwrapped));
         }
     }
     let ft = in_words("c cpp java javascript typescript php php_only", cx.lang);
