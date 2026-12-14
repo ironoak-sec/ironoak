@@ -1439,12 +1439,18 @@ fn loop_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
             }
             ie = flat.get(s + 1).map(|&it| expr(c, it));
         } else {
+            let semi_count = flat.iter().filter(|x| cx.trim(**x) == ";").count();
             let mut ps: Vec<Vec<N<'_, '_>>> = vec![Vec::new()];
             for x in flat {
                 if cx.trim(x) == ";" {
                     ps.push(Vec::new());
                 } else {
+                    let init_swallowed_semi =
+                        semi_count == 1 && ps.len() == 1 && cx.trim(x).ends_with(';');
                     ps.last_mut().unwrap().push(x);
+                    if init_swallowed_semi {
+                        ps.push(Vec::new());
+                    }
                 }
             }
             init = ps
