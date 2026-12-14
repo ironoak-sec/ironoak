@@ -332,6 +332,41 @@ fn walk_scope(cx: Ctx<'_>, root: N<'_, '_>, sc: &mut Scope<'_>) {
                             {
                                 f.consts.push((nm.clone(), value.clone()));
                             }
+                            if cx.is_php()
+                                && let HirStmt::Expr {
+                                    expr:
+                                        HirExpr::Call {
+                                            callee,
+                                            args,
+                                            is_new: false,
+                                            span: call_sp,
+                                            ..
+                                        },
+                                    ..
+                                } = s
+                                && matches!(
+                                    callee.as_ref(),
+                                    HirExpr::Ident { name, .. }
+                                        if matches!(
+                                            name.as_str(),
+                                            "include"
+                                                | "include_once"
+                                                | "require"
+                                                | "require_once"
+                                        )
+                                )
+                                && args.len() == 1
+                                && let HirExpr::Lit {
+                                    value: HirLiteral::Str(module),
+                                    ..
+                                } = &args[0].value
+                            {
+                                f.imports.push(HirImport {
+                                    module: module.clone(),
+                                    names: Vec::new(),
+                                    span: *call_sp,
+                                });
+                            }
                         }
                         f.top_stmts.extend(stmts);
                     }
@@ -447,8 +482,15 @@ fn block(cx: Ctx<'_>, n: N<'_, '_>) -> Vec<HirStmt> {
 }
 
 fn leading_kw<'a>(cx: Ctx<'a>, n: N<'_, '_>) -> Option<&'a str> {
-    let t = cx.trim(cx.ne(n).into_iter().next()?);
-    in_words(STMT_KW, t).then_some(t)
+    let ks = cx.ne(n);
+    let first = cx.trim(*ks.first()?);
+    if first == "await"
+        && let Some(&second) = ks.get(1)
+        && cx.trim(second) == "using"
+    {
+        return Some("using");
+    }
+    in_words(STMT_KW, first).then_some(first)
 }
 
 fn stmt(cx: Ctx<'_>, n: N<'_, '_>) -> Vec<HirStmt> {
@@ -1441,9 +1483,9 @@ fn try_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
     for x in cx.flat(cx.ne(n), TRY_FLAT) {
         let (k, t, r) = (x.kind(), cx.trim(x), cx.role(x));
         match (k, t, r) {
-            (_, s, _) if in_words("try with using lock fixed : ( )", s) => {}
+            (_, s, _) if in_words("try with using await lock fixed : ( )", s) => {}
             (_, "finally", _) => in_fin = true,
-            ("with_item" | "resource" | "using_resource", _, _) => {
+            ("with_item" | "resource" | "using_resource" | "fixed_resource", _, _) => {
                 let wk = cx.ne(x);
                 if let Some(i) = cx.pos(&wk, "as")
                     && i > 0
@@ -1456,6 +1498,12 @@ fn try_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
                         false,
                         cx.span(x),
                     ));
+                } else if matches!(k, "using_resource" | "fixed_resource")
+                    && wk.iter().any(|y| {
+                        cx.role(*y) == SyntaxRole::VarDeclarator || in_words(VAR_FLAT, y.kind())
+                    })
+                {
+                    body.extend(var_decl(c, x, &[], None));
                 } else {
                     body.extend(stmt(c, x));
                 }
@@ -1503,6 +1551,7 @@ fn try_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
             }
             (_, _, SyntaxRole::Block) => body.extend(block(c, x)),
             ("else_clause", _, _) => body.extend(c.child_stmts(x, "else :")),
+            _ if in_words(STMT_WRAP, k) || in_words(EXPR_STMT, k) => body.extend(stmt(c, x)),
             _ => {}
         }
     }
@@ -1666,6 +1715,16 @@ fn compound_expr(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
             .unwrap_or_else(|| lit_e(HirLiteral::Str(String::new()), sp));
         return assign_e(HirTarget::Ident(var.trim().into()), op, val, sp);
     }
+    if n.kind() == "include_expression" && ks.len() >= 2 {
+        let kw = cx.trim(ks[0]).to_ascii_lowercase();
+        return call_e(
+            id_e(kw, cx.span(ks[0])),
+            vec![pos_arg(expr(c, ks[1]))],
+            false,
+            false,
+            sp,
+        );
+    }
     if n.kind() == "shell_command_expression" {
         let inner = text
             .strip_prefix('`')
@@ -1817,6 +1876,7 @@ fn compound_expr(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
                     };
                 }
                 "await" | "co_await" | "yield" | "clone" => return expr(c, last),
+                "@" if cx.is_php() => return expr(c, last),
                 "typeof" => {
                     return call_e(
                         id_e("typeof", sp),
@@ -3140,5 +3200,257 @@ pub(crate) fn loop_new(
         body,
         is_do_while,
         span,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironoak::{Language, Parser};
+
+    fn parse_lower(lang: &'static str, src: &str) -> HirFile {
+        let language = Language::by_name(lang).expect("language");
+        let mut parser = Parser::new(language);
+        let tree = parser.parse(src).expect("parse");
+        lower(lang, &tree, src)
+    }
+
+    fn collect_calls<'a>(stmts: &'a [HirStmt], out: &mut Vec<(&'a str, bool)>) {
+        fn walk_expr<'a>(e: &'a HirExpr, out: &mut Vec<(&'a str, bool)>) {
+            match e {
+                HirExpr::Call {
+                    callee,
+                    args,
+                    is_new,
+                    ..
+                } => {
+                    match callee.as_ref() {
+                        HirExpr::Ident { name, .. } => out.push((name.as_str(), *is_new)),
+                        HirExpr::Field { field, base, .. } => {
+                            out.push((field.as_str(), *is_new));
+                            walk_expr(base, out);
+                        }
+                        other => walk_expr(other, out),
+                    }
+                    for a in args {
+                        walk_expr(&a.value, out);
+                    }
+                }
+                HirExpr::Binary { left, right, .. } => {
+                    walk_expr(left, out);
+                    walk_expr(right, out);
+                }
+                HirExpr::Unary { operand, .. }
+                | HirExpr::Cast { expr: operand, .. }
+                | HirExpr::AddressOf { expr: operand, .. }
+                | HirExpr::Deref { expr: operand, .. } => walk_expr(operand, out),
+                HirExpr::Field { base, .. } => walk_expr(base, out),
+                HirExpr::Index { base, index, .. } => {
+                    walk_expr(base, out);
+                    walk_expr(index, out);
+                }
+                HirExpr::AssignExpr { value, .. } => walk_expr(value, out),
+                _ => {}
+            }
+        }
+        for s in stmts {
+            match s {
+                HirStmt::VarDecl { init: Some(e), .. }
+                | HirStmt::Assign { value: e, .. }
+                | HirStmt::Expr { expr: e, .. } => walk_expr(e, out),
+                HirStmt::Try {
+                    body,
+                    catches,
+                    finally,
+                    ..
+                } => {
+                    collect_calls(body, out);
+                    for c in catches {
+                        collect_calls(&c.body, out);
+                    }
+                    collect_calls(finally, out);
+                }
+                HirStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    walk_expr(cond, out);
+                    collect_calls(then_body, out);
+                    collect_calls(else_body, out);
+                }
+                HirStmt::Block { stmts, .. } => collect_calls(stmts, out),
+                HirStmt::Return { value: Some(e), .. } => walk_expr(e, out),
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_vardecls<'a>(stmts: &'a [HirStmt], out: &mut Vec<(&'a str, Option<&'a str>)>) {
+        for s in stmts {
+            match s {
+                HirStmt::VarDecl {
+                    target: HirTarget::Ident(name),
+                    ty,
+                    ..
+                } => out.push((name.as_str(), ty.as_deref())),
+                HirStmt::Try { body, .. } | HirStmt::Block { stmts: body, .. } => {
+                    collect_vardecls(body, out)
+                }
+                HirStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect_vardecls(then_body, out);
+                    collect_vardecls(else_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn csharp_nested_using_and_using_var_preserve_decls_and_bodies() {
+        let src = r#"
+class Net {
+    async Task Run(Stream s, SqlConnection existingConn) {
+        string data = "";
+        using (TcpClient tcpConn = new TcpClient("host", 39544)) {
+            using (StreamReader sr = new StreamReader(tcpConn.GetStream())) {
+                data = sr.ReadLine();
+            }
+        }
+        using (SqlConnection dbConnection = IO.GetDBConnection())
+        using (SqlCommand cmd = new SqlCommand(data, dbConnection)) {
+            cmd.ExecuteNonQuery();
+        }
+        using var sr2 = new StreamReader(s);
+        await using (var s3 = GetAsync()) {
+            s3.Read();
+        }
+        using (existingConn) {
+            existingConn.Open();
+        }
+    }
+}
+"#;
+        let hir = parse_lower("csharp", src);
+        let run = &hir.classes[0].methods[0];
+
+        let mut decls = Vec::new();
+        collect_vardecls(&run.body, &mut decls);
+        assert!(
+            decls.contains(&("tcpConn", Some("TcpClient"))),
+            "missing tcpConn decl: {decls:?}"
+        );
+        assert!(
+            decls.contains(&("sr", Some("StreamReader"))),
+            "missing sr decl: {decls:?}"
+        );
+        assert!(
+            decls.contains(&("dbConnection", Some("SqlConnection"))),
+            "missing dbConnection decl: {decls:?}"
+        );
+        assert!(
+            decls.contains(&("cmd", Some("SqlCommand"))),
+            "missing cmd decl: {decls:?}"
+        );
+        assert!(
+            decls.contains(&("sr2", Some("var"))),
+            "missing using var sr2 decl: {decls:?}"
+        );
+        assert!(
+            decls.contains(&("s3", Some("var"))),
+            "missing await using s3 decl: {decls:?}"
+        );
+
+        let mut calls = Vec::new();
+        collect_calls(&run.body, &mut calls);
+        for expected in [
+            ("TcpClient", true),
+            ("StreamReader", true),
+            ("GetStream", false),
+            ("ReadLine", false),
+            ("GetDBConnection", false),
+            ("SqlCommand", true),
+            ("ExecuteNonQuery", false),
+            ("GetAsync", false),
+            ("Read", false),
+            ("Open", false),
+        ] {
+            assert!(
+                calls.contains(&expected),
+                "missing call {expected:?} in {calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn php_dynamic_include_lowers_to_call_and_literal_top_level_emits_import() {
+        let src = r#"<?php
+include "static.php";
+require_once('db.php');
+include $path;
+include($path);
+$var = include("'" . $tainted . ".php'");
+function f($p) {
+    include $p;
+    $r = require_once($p . ".php");
+    if ($p) {
+        @include($p);
+    }
+}
+"#;
+        let hir = parse_lower("php", src);
+        // Only string-literal top-level includes emit static HirImport entries.
+        let import_mods: Vec<&str> = hir.imports.iter().map(|i| i.module.as_str()).collect();
+        assert_eq!(import_mods, vec!["static.php", "db.php"]);
+
+        let mut top_calls = Vec::new();
+        collect_calls(&hir.top_stmts, &mut top_calls);
+        assert_eq!(
+            top_calls.iter().filter(|(n, _)| *n == "include").count(),
+            4,
+            "expected 4 top-level include calls: {top_calls:?}"
+        );
+        assert!(
+            top_calls.contains(&("require_once", false)),
+            "expected top-level require_once call: {top_calls:?}"
+        );
+
+        // `$var = include("'" . $tainted . ".php'");` must be Assign with Call("include", [Binary(Concat, ...)])
+        let assign_inc = hir.top_stmts.iter().find_map(|s| match s {
+            HirStmt::Assign {
+                target: HirTarget::Ident(nm),
+                value: HirExpr::Call { callee, args, .. },
+                ..
+            } if nm == "var" => Some((callee.as_ref(), args.as_slice())),
+            _ => None,
+        });
+        let (callee, args) = assign_inc.expect("expected $var = include(...) assignment");
+        assert!(matches!(callee, HirExpr::Ident { name, .. } if name == "include"));
+        assert_eq!(args.len(), 1);
+        assert!(matches!(
+            args[0].value,
+            HirExpr::Binary {
+                op: BinOp::Concat,
+                ..
+            }
+        ));
+
+        // Inside function `f`, dynamic includes and `@include` must lower to Call expressions.
+        let f = hir.functions.iter().find(|f| f.name == "f").expect("fn f");
+        let mut fn_calls = Vec::new();
+        collect_calls(&f.body, &mut fn_calls);
+        assert_eq!(
+            fn_calls,
+            vec![
+                ("include", false),
+                ("require_once", false),
+                ("include", false),
+            ]
+        );
     }
 }

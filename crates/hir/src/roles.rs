@@ -69,7 +69,7 @@ const ROLE_TABLES: &[(SyntaxRole, &str)] = &[
     ),
     (
         Import,
-        "import_declaration using_directive use_item preproc_include preprocessor_include include_expression extern_crate_item",
+        "import_declaration using_directive use_item preproc_include preprocessor_include extern_crate_item",
     ),
     (
         VarDecl,
