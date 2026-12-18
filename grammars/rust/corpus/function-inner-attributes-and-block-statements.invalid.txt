@@ -26,6 +26,5 @@
 /* Valid Rust syntax; unsupported block-argument inner attribute. */ fn limit() { consume({ #![allow(unused)] 1 }); }
 /* Valid Rust syntax; unsupported const-initializer inner attribute. */ const VALUE: usize = { #![allow(unused)] 1 };
 /* Valid Rust syntax; unsupported standalone-block inner attribute. */ fn limit() { { #![allow(unused)] 1 } }
-/* Valid Rust syntax; unsupported inner-attribute token-tree metadata. */ fn limit() { #![settings(value =)] }
 /* Valid Rust syntax; unsupported spaced function inner-attribute prefix. */ fn limit() { # ![allow(unused)] }
 /* Valid Rust syntax; unsupported comment-separated function inner-attribute prefix. */ fn limit() { #/*gap*/![allow(unused)] }

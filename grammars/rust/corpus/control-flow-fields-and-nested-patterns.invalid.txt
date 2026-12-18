@@ -16,4 +16,3 @@
 /* Malformed: missing qualified-expression path. */ fn bad() { let value = <Value>::(); }
 /* Malformed: missing as-qualified trait path. */ fn bad() { let value = <Value as>::build(); }
 /* Valid Rust syntax; unsupported field if without else. */ fn limit() { let value = Packet { status: if true {} }; }
-/* Valid Rust syntax; unsupported no-as qualified type. */ type Limit = <Value>::Output;

@@ -349,3 +349,282 @@ fn annotation_array_values_accept_elements_but_reject_malformed_defaults() {
         );
     }
 }
+
+#[test]
+fn contextual_keywords_in_unparenthesized_lambdas_and_method_calls() {
+    let mut parser = parser();
+    let image = Language::from_grammar(&build()).unwrap().to_bytes();
+    let restored = ironoak::PrecompiledGrammar::from_bytes(&image).unwrap();
+    let mut restored_parser = Parser::new(restored.language());
+
+    let all_contextual = [
+        "record",
+        "module",
+        "open",
+        "opens",
+        "requires",
+        "exports",
+        "provides",
+        "uses",
+        "to",
+        "with",
+        "transitive",
+        "sealed",
+        "permits",
+        "yield",
+        "when",
+        "var",
+    ];
+    for kw in all_contextual {
+        for source in [
+            format!("class C {{ void f() {{ g({kw} -> {kw}); }} }}"),
+            format!("class C {{ void f() {{ g(({kw}) -> {kw}); }} }}"),
+            format!("class C {{ void f() {{ g({kw} -> {{ return {kw}; }}); }} }}"),
+            format!("class C {{ void f() {{ g({kw} -> {kw}.toString()); }} }}"),
+            format!("class C {{ void f() {{ this.{kw}(1); }} }}"),
+        ] {
+            let tree = parser.parse(&source).unwrap();
+            assert!(
+                !tree.root().has_error(),
+                "rejected valid contextual keyword {kw}: {source}\n{}",
+                tree.sexp()
+            );
+            assert!(
+                tree.sexp().contains("lambda_expression")
+                    || source.contains(&format!("this.{kw}(")),
+                "unexpected tree for {source}: {}",
+                tree.sexp()
+            );
+            for node in tree.nodes() {
+                assert!(node.start_byte <= node.end_byte);
+                assert!(node.end_byte as usize <= source.len());
+            }
+            let rt = restored_parser.parse(&source).unwrap();
+            assert_eq!(tree.nodes(), rt.nodes(), "round-trip mismatch for {source}");
+        }
+    }
+
+    // All contextual keywords except `yield` are valid `UnqualifiedMethodIdentifier`s (JLS §3.8 / §15.12).
+    for kw in all_contextual.into_iter().filter(|kw| *kw != "yield") {
+        for source in [
+            format!("class C {{ void f() {{ {kw}(); }} }}"),
+            format!("class C {{ void f() {{ {kw}(1, 2); }} }}"),
+            format!("class C {{ Object f() {{ return {kw}(1); }} }}"),
+            format!("class C {{ void f() {{ var r = {kw}(1).toString(); }} }}"),
+            format!("class C {{ void f() {{ g({kw} -> {kw}({kw})); }} }}"),
+        ] {
+            let tree = parser.parse(&source).unwrap();
+            assert!(
+                !tree.root().has_error(),
+                "rejected valid unqualified method call {kw}: {source}\n{}",
+                tree.sexp()
+            );
+            assert!(
+                tree.sexp().contains("arguments"),
+                "missing arguments node for {source}: {}",
+                tree.sexp()
+            );
+            let rt = restored_parser.parse(&source).unwrap();
+            assert_eq!(tree.nodes(), rt.nodes(), "round-trip mismatch for {source}");
+        }
+    }
+
+    // Preserve declaration, module, switch/yield, var, sealed, and Choice-0 precedence forms.
+    for source in [
+        "record Point(int x, int y) { Point { if (x < 0) throw new IllegalArgumentException(); } }",
+        "open module com.example.app { requires transitive java.base; requires static java.logging; exports com.example.api to com.example.client; opens com.example.internal to java.base; uses java.lang.Runnable; provides java.lang.Runnable with com.example.Task; }",
+        "sealed interface Shape permits Circle, Rect {} final class Circle implements Shape {} non-sealed class Rect implements Shape {}",
+        "class C { int f(int x) { var v = 1; return switch (x) { case 1: yield v; case 2: yield (x + 1); case 3: yield ++x; default: yield 1 + 2 * 3; }; } }",
+        "class C { int f(Object x) { return switch (x) { case String s when s.isEmpty() -> 0; case Integer i when i > 0 -> 1 + 2 * 3; default -> 2; }; } }",
+        "class C { int f(int x, int yield) { return switch (x) { case 1: yield yield; case 2 -> yield; default -> yield + 1; }; } }",
+        "class C { void f(boolean cond) { g((Function<String, String>) record -> record, cond ? a : module -> module); } }",
+        "class C { void f() { record(open(module(sealed(1)))); new Box(record(1), open(2), module(3), sealed(4)); obj.<String>record(1); } }",
+        "class C { void f(int x) { g(switch (x) { case 1 -> record -> record; default -> yield -> yield + 1; }); } }",
+        "class C { void f(int x) { switch (x) { case 1: yield(); case 2: yield(1, 2); default: yield 3; } } }",
+    ] {
+        let tree = parser.parse(source).unwrap();
+        assert!(
+            !tree.root().has_error(),
+            "rejected valid Java: {source}\n{}",
+            tree.sexp()
+        );
+        if source.contains("1 + 2 * 3") {
+            let sexp = tree.sexp();
+            assert!(sexp.contains("additive_expression"), "{sexp}");
+            assert!(sexp.contains("multiplicative_expression"), "{sexp}");
+        }
+    }
+
+    // Adversarial negative tests: reserved keywords, non-identifier `non-sealed`, JLS §3.8 `yield(...)`,
+    // and malformed contextual declarations must still be rejected.
+    for invalid in [
+        "class C { void f() { g(class -> 1); } }",
+        "class C { void f() { g(return -> 1); } }",
+        "class C { void f() { g(for -> 1); } }",
+        "class C { void f() { g(if -> 1); } }",
+        "class C { void f() { g(null -> 1); } }",
+        "class C { void f() { g(true -> 1); } }",
+        "class C { void f() { g(false -> 1); } }",
+        "class C { void f() { g(non-sealed -> 1); } }",
+        "class C { void f() { g(var x -> x); } }",
+        "class C { void f() { class(1); } }",
+        "class C { void f() { return(1, 2); } }",
+        "class C { void f() { if(1, 2); } }",
+        "class C { void f() { for(1); } }",
+        "class C { void f() { new(1); } }",
+        "class C { void f() { non-sealed(1); } }",
+        "class C { int f() { yield; } }",
+        "class C { int f() { return yield(1); } }",
+        "record() {}",
+        "module() {}",
+        "open() module m {}",
+        "sealed() class C {}",
+        "module m { requires ; }",
+        "module m { requires transitive static ; }",
+        "record Point() { int x = ; }",
+        "class C { int f(Object x) { return switch (x) { case String when -> 1; default -> 0; }; } }",
+    ] {
+        let tree = parser.parse(invalid).unwrap();
+        assert!(
+            tree.root().has_error(),
+            "accepted invalid Java: {invalid}\n{}",
+            tree.sexp()
+        );
+    }
+}
+
+#[test]
+fn varargs_type_use_annotations_follow_jls() {
+    let mut parser = parser();
+    let image = Language::from_grammar(&build()).unwrap().to_bytes();
+    let restored = ironoak::PrecompiledGrammar::from_bytes(&image).unwrap();
+    let mut restored_parser = Parser::new(restored.language());
+
+    for (source, expected_param) in [
+        (
+            "class V { void f(Object @Nullable... arguments) {} }",
+            "Object @Nullable... arguments",
+        ),
+        (
+            "class V { void f(Object @Nullable ... arguments) {} }",
+            "Object @Nullable ... arguments",
+        ),
+        (
+            "class V { void f(Object @A @B... arguments) {} }",
+            "Object @A @B... arguments",
+        ),
+        (
+            "class V { void f(Object @A@B... arguments) {} }",
+            "Object @A@B... arguments",
+        ),
+        (
+            "class V { void f(Object @pkg.Nullable(\"reason\")... arguments) {} }",
+            "Object @pkg.Nullable(\"reason\")... arguments",
+        ),
+        (
+            "class V { void f(Object @A(value = {\"a\", \"b\"}) ... arguments) {} }",
+            "Object @A(value = {\"a\", \"b\"}) ... arguments",
+        ),
+        (
+            "class V { void f(@A Object @B... arguments) {} }",
+            "@A Object @B... arguments",
+        ),
+        (
+            "class V { void f(final Object @Nullable... arguments) {} }",
+            "final Object @Nullable... arguments",
+        ),
+        (
+            "class V { void f(@SuppressWarnings(\"unchecked\") final @A Object @B... arguments) {} }",
+            "@SuppressWarnings(\"unchecked\") final @A Object @B... arguments",
+        ),
+        (
+            "class V { void f(String @A [] @B... arguments) {} }",
+            "String @A [] @B... arguments",
+        ),
+        (
+            "class V { void f(String @A [] @B [] @C... arguments) {} }",
+            "String @A [] @B [] @C... arguments",
+        ),
+        (
+            "class V { void f(String[] @Nullable... arguments) {} }",
+            "String[] @Nullable... arguments",
+        ),
+        (
+            "class V { void f(int @Nullable... values) {} }",
+            "int @Nullable... values",
+        ),
+        (
+            "class V { void f(int[] @A [] @B... values) {} }",
+            "int[] @A [] @B... values",
+        ),
+        (
+            "class V { void f(List<@NonNull String> @Nullable... items) {} }",
+            "List<@NonNull String> @Nullable... items",
+        ),
+        (
+            "class V { void f(Map.@NonNull Entry<String, Object> @Nullable... entries) {} }",
+            "Map.@NonNull Entry<String, Object> @Nullable... entries",
+        ),
+        (
+            "class V { V(Object @Nullable... arguments) {} }",
+            "Object @Nullable... arguments",
+        ),
+        (
+            "interface I { void f(Object @Nullable... arguments); }",
+            "Object @Nullable... arguments",
+        ),
+        (
+            "record R(Object @Nullable... arguments) {}",
+            "Object @Nullable... arguments",
+        ),
+        (
+            "class V { <T> void f(T @Nullable... record) {} }",
+            "T @Nullable... record",
+        ),
+        (
+            "class V { void f() { var fn = (Object @Nullable... args) -> args.length; } }",
+            "Object @Nullable... args",
+        ),
+        (
+            "class V { void f(String @A []... arguments) {} }",
+            "String @A []... arguments",
+        ),
+        (
+            "class V { void f(String @A [] arguments) {} }",
+            "String @A [] arguments",
+        ),
+    ] {
+        let tree = parser.parse(source).unwrap();
+        assert!(
+            !tree.root().has_error(),
+            "rejected valid annotated varargs: {source}\n{}",
+            tree.sexp()
+        );
+        let start = source.find(expected_param).unwrap();
+        let end = start + expected_param.len();
+        let node = tree.root().named_descendant_for_byte_range(start, end);
+        assert_eq!(node.kind(), "parameter", "for {source}: {}", tree.sexp());
+        assert_eq!(node.text(), expected_param.as_bytes());
+        let rt = restored_parser.parse(source).unwrap();
+        assert_eq!(tree.nodes(), rt.nodes(), "round-trip mismatch for {source}");
+    }
+
+    for invalid in [
+        "class V { void f(Object @Nullable arguments) {} }",
+        "class V { void f(Object @Nullable...) {} }",
+        "class V { void f(Object @Nullable... arguments[]) {} }",
+        "class V { void f(Object @ ... arguments) {} }",
+        "class V { void f(Object @Nullable @ ... arguments) {} }",
+        "class V { void f(Object @Nullable.. arguments) {} }",
+        "class V { void f(@Nullable... arguments) {} }",
+        "class V { void f(Object @Nullable... 123) {} }",
+        "class V { void f(Object @Nullable ... class) {} }",
+    ] {
+        let tree = parser.parse(invalid).unwrap();
+        assert!(
+            tree.root().has_error(),
+            "accepted invalid varargs annotation syntax: {invalid}\n{}",
+            tree.sexp()
+        );
+    }
+}

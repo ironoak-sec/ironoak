@@ -1000,6 +1000,15 @@ fn build() -> OwnedGrammar {
         let mut p3 = pm.clone();
         p3.extend([unann_ty, ellipsis, annotations, id]);
         b.production(param, p3);
+        // Left-factor `unann_ty` so `@` shifts cleanly for both `dim` (`@A []`) and varargs (`@A ...`).
+        for base in [primitive, class_ty] {
+            let mut p4a = pm.clone();
+            p4a.extend([base, annotations, ellipsis, id]);
+            b.production(param, p4a);
+            let mut p4b = pm.clone();
+            p4b.extend([base, dims, annotations, ellipsis, id]);
+            b.production(param, p4b);
+        }
         let mut p5 = pm.clone();
         p5.extend([unann_ty, this_kw]);
         b.production(param, p5);
@@ -1274,7 +1283,12 @@ fn build() -> OwnedGrammar {
     b.allow_conflict(p_postfix_qual, p_type_args_list, lt);
     b.production(postfix, [non_qual_postfix]);
     b.production(non_qual_postfix, [primary]);
+    let unqual_method_kw = nt_u(&mut b, "unqual_method_kw");
+    for tok in [record_kw, sealed_kw, module_kw, open_kw] {
+        b.production(unqual_method_kw, [tok]);
+    }
     b.production(non_qual_postfix, [qualified, lp, args, rp]);
+    b.production(non_qual_postfix, [unqual_method_kw, lp, args, rp]);
     b.production(non_qual_postfix, [this_kw, lp, args, rp]);
     b.production(non_qual_postfix, [super_kw, lp, args, rp]);
     b.production(non_qual_postfix, [postfix, inc]);
@@ -1348,6 +1362,7 @@ fn build() -> OwnedGrammar {
     b.production(primary, [sealed_kw]);
     b.production(primary, [module_kw]);
     b.production(primary, [open_kw]);
+    b.production(primary, [yield_kw]);
     b.production(primary, [number]);
     b.production(primary, [string]);
     b.production(primary, [character]);
@@ -1474,6 +1489,7 @@ fn build() -> OwnedGrammar {
     b.production(s_postfix, [s_nq_postfix]);
     b.production(s_nq_postfix, [s_primary]);
     b.production(s_nq_postfix, [qualified, lp, args, rp]);
+    b.production(s_nq_postfix, [unqual_method_kw, lp, args, rp]);
     b.production(s_nq_postfix, [this_kw, lp, args, rp]);
     b.production(s_nq_postfix, [super_kw, lp, args, rp]);
     b.production(s_nq_postfix, [s_postfix, inc]);
@@ -1531,7 +1547,7 @@ fn build() -> OwnedGrammar {
     let id_list2 = nt_u(&mut b, "id_list2");
     b.production(id_list2, [id, comma, id]);
     b.production(id_list2, [id_list2, comma, id]);
-    b.production(lambda, [stmt_id, arrow, lambda_body]);
+    b.production(lambda, [id, arrow, lambda_body]);
     b.production(lambda, [lp, rp, arrow, lambda_body]);
     b.production(lambda, [lp, expr, rp, arrow, lambda_body]);
     b.production(lambda, [lp, id_list2, rp, arrow, lambda_body]);

@@ -20,4 +20,3 @@
 /* ValidTS unsupported: untyped async field */ class Unsupported { async; }
 /* ValidTS unsupported: untyped void field */ class Unsupported { void; }
 /* ValidTS unsupported: untyped switch field */ class Unsupported { switch; }
-/* ValidTS unsupported: untyped declare field */ class Unsupported { declare field; }

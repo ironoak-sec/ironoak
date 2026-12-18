@@ -23,4 +23,3 @@
 /* Malformed: addition after a block and an empty statement. */ fn bad() { { 1 }; +2; }
 /* Malformed: missing block close after an empty statement. */ fn bad() { ;
 /* Malformed: empty local initializer. */ fn bad() { let value = ; }
-/* Valid Rust syntax; unsupported grouped block after an empty statement. */ fn limit() { ; ({ 1 }); }

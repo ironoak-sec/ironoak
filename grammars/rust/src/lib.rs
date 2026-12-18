@@ -704,30 +704,64 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         [hash, bang, ls, unsafe_kw, lp, meta_item, rp, rs],
     );
     let meta_value = g.nonterminal("meta_value", false);
+    let meta_value_non_path = g.nonterminal("meta_value_non_path", false);
+    let meta_item_closed = g.nonterminal("meta_item_closed", false);
+    let meta_item_non_group_closed = g.nonterminal("meta_item_non_group_closed", false);
     let attr_punct = g.nonterminal("attr_punct", false);
     let meta_items_punct = g.nonterminal("meta_items_punct", false);
+    let meta_items_end = g.nonterminal("meta_items_end", false);
     let meta_item_non_group = g.nonterminal("meta_item_non_group", false);
+    let meta_token_tail = g.nonterminal("meta_token_tail", false);
+    let meta_after_eq_bad = g.nonterminal("meta_after_eq_bad", false);
+    let meta_after_path_sep_bad = g.nonterminal("meta_after_path_sep_bad", false);
+    let meta_after_eq_path_sep_bad = g.nonterminal("meta_after_eq_path_sep_bad", false);
+    let meta_after_bang_bad = g.nonterminal("meta_after_bang_bad", false);
     g.production(meta_value, [path]);
-    g.production(meta_value, [string]);
-    g.production(meta_value, [float]);
-    g.production(meta_value, [integer]);
-    g.production(meta_value, [minus, integer]);
-    g.production(meta_value, [minus, float]);
-    g.production(meta_value, [character]);
-    g.production(meta_value, [byte_string]);
-    g.production(meta_value, [byte_character]);
-    g.production(meta_value, [true_kw]);
-    g.production(meta_value, [false_kw]);
-    g.production(meta_value, [lp, rp]);
-    g.production(meta_value, [path, bang, macro_group]);
-    for tok in tokens.iter().chain(&kw).copied() {
+    g.production(meta_value, [meta_value_non_path]);
+    g.production(meta_value_non_path, [string]);
+    g.production(meta_value_non_path, [float]);
+    g.production(meta_value_non_path, [integer]);
+    g.production(meta_value_non_path, [minus, integer]);
+    g.production(meta_value_non_path, [minus, float]);
+    g.production(meta_value_non_path, [character]);
+    g.production(meta_value_non_path, [byte_string]);
+    g.production(meta_value_non_path, [byte_character]);
+    g.production(meta_value_non_path, [true_kw]);
+    g.production(meta_value_non_path, [false_kw]);
+    g.production(meta_value_non_path, [lp, rp]);
+    g.production(meta_value_non_path, [path, bang, macro_group]);
+    let meta_non_delim_tokens: Vec<_> = tokens
+        .iter()
+        .chain(&kw)
+        .copied()
+        .filter(|tok| ![lb, rb, lp, rp, ls, rs].contains(tok))
+        .collect();
+    let meta_value_starts = [
+        identifier,
+        default_kw,
+        union_kw,
+        raw_kw,
+        crate_kw,
+        super_kw,
+        self_kw,
+        self_type_kw,
+        path_sep,
+        string,
+        float,
+        integer,
+        character,
+        byte_string,
+        byte_character,
+        true_kw,
+        false_kw,
+        minus,
+    ];
+    let meta_path_seg_starts = [
+        identifier, default_kw, union_kw, raw_kw, gen_kw, crate_kw, super_kw, self_kw, lt, shl,
+    ];
+    let meta_leading_path_seg_starts = [identifier, default_kw, union_kw, raw_kw, gen_kw];
+    for tok in meta_non_delim_tokens.iter().copied() {
         if ![
-            lb,
-            rb,
-            lp,
-            rp,
-            ls,
-            rs,
             comma,
             eq,
             bang,
@@ -753,23 +787,57 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         {
             g.production(attr_punct, [tok]);
         }
+        g.production(meta_token_tail, [tok]);
+        if !meta_value_starts.contains(&tok) {
+            g.production(meta_after_eq_bad, [tok]);
+        }
+        if !meta_path_seg_starts.contains(&tok) {
+            g.production(meta_after_path_sep_bad, [tok]);
+        }
+        if !meta_leading_path_seg_starts.contains(&tok) {
+            g.production(meta_after_eq_path_sep_bad, [tok]);
+        }
+        g.production(meta_after_bang_bad, [tok]);
     }
+    g.production(meta_token_tail, [macro_group]);
+    g.production(meta_after_eq_bad, [lb, macro_tokens, rb]);
+    g.production(meta_after_eq_bad, [ls, macro_tokens, rs]);
+    g.production(meta_after_eq_bad, [lp, meta_token_tail, macro_tokens, rp]);
+    g.production(meta_after_path_sep_bad, [macro_group]);
+    g.production(meta_after_eq_path_sep_bad, [macro_group]);
+    // Exclude integer/float after minus for `meta_after_eq_bad`; keep non-number tokens.
+    let meta_after_minus_bad = g.nonterminal("meta_after_minus_bad", false);
+    for tok in meta_non_delim_tokens.iter().copied() {
+        if ![integer, float].contains(&tok) {
+            g.production(meta_after_minus_bad, [tok]);
+        }
+    }
+    g.production(meta_after_minus_bad, [macro_group]);
+    let meta_after_eq_minus_bad = g.nonterminal("meta_after_eq_minus_bad", false);
+    g.production(meta_after_eq_minus_bad, [minus, meta_after_minus_bad]);
     g.production(meta_item, [path]);
-    g.production(meta_item, [string]);
-    g.production(meta_item, [float]);
-    g.production(meta_item, [integer]);
-    g.production(meta_item, [character]);
-    g.production(meta_item, [byte_string]);
-    g.production(meta_item, [byte_character]);
-    g.production(meta_item, [true_kw]);
-    g.production(meta_item, [false_kw]);
-    g.production(meta_item, [path, eq, meta_value]);
-    g.production(meta_item, [path, lp, rp]);
-    g.production(meta_item, [path, lp, meta_items, rp]);
-    g.production(meta_item, [path, lp, meta_items, comma, rp]);
-    g.production(meta_item, [path, lp, meta_items_punct, rp]);
-    g.production(meta_item, [path, lb, macro_tokens, rb]);
-    g.production(meta_item, [path, ls, macro_tokens, rs]);
+    g.production(meta_item, [path, eq, path]);
+    g.production(meta_item, [meta_item_closed]);
+    for lit in [
+        string,
+        float,
+        integer,
+        character,
+        byte_string,
+        byte_character,
+        true_kw,
+        false_kw,
+    ] {
+        g.production(meta_item_closed, [lit]);
+    }
+    g.production(meta_item_closed, [path, eq, meta_value_non_path]);
+    g.production(meta_item_closed, [path, lp, rp]);
+    g.production(meta_item_closed, [path, lp, meta_items, rp]);
+    g.production(meta_item_closed, [path, lp, meta_items, comma, rp]);
+    g.production(meta_item_closed, [path, lp, meta_items_punct, rp]);
+    g.production(meta_item_closed, [path, lp, meta_items_end, rp]);
+    g.production(meta_item_closed, [path, lb, macro_tokens, rb]);
+    g.production(meta_item_closed, [path, ls, macro_tokens, rs]);
     let meta_rel_path = g.nonterminal("meta_rel_path", false);
     g.production(meta_rel_path, [ident]);
     g.production(meta_rel_path, [crate_identifier]);
@@ -781,40 +849,212 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(meta_rel_path, [meta_rel_path, path_sep, super_kw]);
     g.production(meta_rel_path, [meta_rel_path, path_sep, self_kw]);
     g.production(meta_item_non_group, [meta_rel_path]);
-    g.production(meta_item_non_group, [string]);
-    g.production(meta_item_non_group, [float]);
-    g.production(meta_item_non_group, [integer]);
-    g.production(meta_item_non_group, [character]);
-    g.production(meta_item_non_group, [byte_string]);
-    g.production(meta_item_non_group, [byte_character]);
-    g.production(meta_item_non_group, [true_kw]);
-    g.production(meta_item_non_group, [false_kw]);
-    g.production(meta_item_non_group, [meta_rel_path, eq, meta_value]);
-    g.production(meta_item_non_group, [meta_rel_path, lp, rp]);
-    g.production(meta_item_non_group, [meta_rel_path, lp, meta_items, rp]);
+    g.production(meta_item_non_group, [meta_rel_path, eq, path]);
+    g.production(meta_item_non_group, [meta_item_non_group_closed]);
+    for lit in [
+        string,
+        float,
+        integer,
+        character,
+        byte_string,
+        byte_character,
+        true_kw,
+        false_kw,
+    ] {
+        g.production(meta_item_non_group_closed, [lit]);
+    }
     g.production(
-        meta_item_non_group,
+        meta_item_non_group_closed,
+        [meta_rel_path, eq, meta_value_non_path],
+    );
+    g.production(meta_item_non_group_closed, [meta_rel_path, lp, rp]);
+    g.production(
+        meta_item_non_group_closed,
+        [meta_rel_path, lp, meta_items, rp],
+    );
+    g.production(
+        meta_item_non_group_closed,
         [meta_rel_path, lp, meta_items, comma, rp],
     );
     g.production(
-        meta_item_non_group,
+        meta_item_non_group_closed,
         [meta_rel_path, lp, meta_items_punct, rp],
     );
-    g.production(meta_item_non_group, [meta_rel_path, lb, macro_tokens, rb]);
-    g.production(meta_item_non_group, [meta_rel_path, ls, macro_tokens, rs]);
+    g.production(
+        meta_item_non_group_closed,
+        [meta_rel_path, lp, meta_items_end, rp],
+    );
+    g.production(
+        meta_item_non_group_closed,
+        [meta_rel_path, lb, macro_tokens, rb],
+    );
+    g.production(
+        meta_item_non_group_closed,
+        [meta_rel_path, ls, macro_tokens, rs],
+    );
     g.production(meta_items, [meta_item]);
     g.production(meta_items, [meta_items, comma, meta_item]);
     g.production(meta_items, [meta_items, meta_item_non_group]);
-    g.production(meta_items, [meta_items_punct, meta_item_non_group]);
-    g.production(meta_items_punct, [attr_punct]);
-    g.production(meta_items_punct, [macro_group]);
+    // Inside `path(...)`, allow arbitrary balanced RFC 1559 DelimTokenTree
+    // sequences that diverge from structured `meta_items`.
+    for tok in [attr_punct, macro_group, bang, comma, eq] {
+        g.production(meta_items_punct, [tok]);
+        g.production(meta_items_punct, [meta_items, comma, tok]);
+    }
     g.production(meta_items_punct, [meta_items, attr_punct]);
-    g.production(meta_items_punct, [meta_items_punct, attr_punct]);
-    g.production(meta_items_punct, [meta_items_punct, macro_group]);
-    g.production(meta_items_punct, [meta_items_punct, comma]);
-    g.production(meta_items_punct, [meta_items_punct, eq]);
-    g.production(meta_items_punct, [meta_items, comma, attr_punct]);
-    g.production(meta_items_punct, [meta_items, comma, macro_group]);
+    // After a bare `path` (or `meta_rel_path`), `(`, `[`, `{`, `=`, and `::` continue
+    // structured `meta_item`; only `!` immediately breaks out to `meta_items_punct`.
+    // After a closed item, `macro_group`, `!`, `::`, and `=` break out without
+    // conflicting with `meta_item` shifts.
+    for prefix in [vec![], vec![meta_items, comma]] {
+        let mut r = prefix.clone();
+        r.extend([path, bang]);
+        g.production(meta_items_punct, r);
+        let mut r = prefix.clone();
+        r.extend([path, eq, path, eq]);
+        g.production(meta_items_punct, r);
+        let mut r = prefix.clone();
+        r.extend([path, eq, path, macro_group]);
+        g.production(meta_items_punct, r);
+        for tok in [macro_group, bang, path_sep, eq] {
+            let mut r = prefix.clone();
+            r.extend([meta_item_closed, tok]);
+            g.production(meta_items_punct, r);
+        }
+    }
+    g.production(meta_items_punct, [meta_items, meta_rel_path, bang]);
+    g.production(meta_items_punct, [meta_items, meta_rel_path, eq, path, eq]);
+    g.production(
+        meta_items_punct,
+        [meta_items, meta_rel_path, eq, path, macro_group],
+    );
+    for tok in [macro_group, bang, path_sep, eq] {
+        g.production(
+            meta_items_punct,
+            [meta_items, meta_item_non_group_closed, tok],
+        );
+    }
+    g.production(meta_items_punct, [path_sep, meta_after_eq_path_sep_bad]);
+    g.production(
+        meta_items_punct,
+        [meta_items, comma, path_sep, meta_after_eq_path_sep_bad],
+    );
+    g.production(meta_items_end, [path_sep]);
+    g.production(meta_items_end, [meta_items, comma, path_sep]);
+    // Partial structured prefixes followed by non-metadata tokens or closing `)`.
+    for bad_eq in [meta_after_eq_bad, meta_after_eq_minus_bad] {
+        g.production(meta_items_punct, [path, eq, bad_eq]);
+        g.production(meta_items_punct, [meta_items, comma, path, eq, bad_eq]);
+        g.production(meta_items_punct, [meta_items, meta_rel_path, eq, bad_eq]);
+    }
+    g.production(meta_items_end, [path, eq]);
+    g.production(meta_items_end, [meta_items, comma, path, eq]);
+    g.production(meta_items_end, [meta_items, meta_rel_path, eq]);
+    g.production(meta_items_end, [path, eq, minus]);
+    g.production(meta_items_end, [meta_items, comma, path, eq, minus]);
+    g.production(meta_items_end, [meta_items, meta_rel_path, eq, minus]);
+    // Trailing `::` on path / value path / standalone leading `::`.
+    g.production(meta_items_punct, [path, path_sep, meta_after_path_sep_bad]);
+    g.production(
+        meta_items_punct,
+        [meta_items, comma, path, path_sep, meta_after_path_sep_bad],
+    );
+    g.production(
+        meta_items_punct,
+        [meta_items, meta_rel_path, path_sep, meta_after_path_sep_bad],
+    );
+    g.production(
+        meta_items_punct,
+        [path, eq, path, path_sep, meta_after_path_sep_bad],
+    );
+    g.production(
+        meta_items_punct,
+        [
+            meta_items,
+            comma,
+            path,
+            eq,
+            path,
+            path_sep,
+            meta_after_path_sep_bad,
+        ],
+    );
+    g.production(
+        meta_items_punct,
+        [
+            meta_items,
+            meta_rel_path,
+            eq,
+            path,
+            path_sep,
+            meta_after_path_sep_bad,
+        ],
+    );
+    g.production(
+        meta_items_punct,
+        [path, eq, path_sep, meta_after_eq_path_sep_bad],
+    );
+    g.production(
+        meta_items_punct,
+        [
+            meta_items,
+            comma,
+            path,
+            eq,
+            path_sep,
+            meta_after_eq_path_sep_bad,
+        ],
+    );
+    g.production(
+        meta_items_punct,
+        [
+            meta_items,
+            meta_rel_path,
+            eq,
+            path_sep,
+            meta_after_eq_path_sep_bad,
+        ],
+    );
+    g.production(meta_items_end, [path, path_sep]);
+    g.production(meta_items_end, [meta_items, comma, path, path_sep]);
+    g.production(meta_items_end, [meta_items, meta_rel_path, path_sep]);
+    g.production(meta_items_end, [path, eq, path, path_sep]);
+    g.production(
+        meta_items_end,
+        [meta_items, comma, path, eq, path, path_sep],
+    );
+    g.production(
+        meta_items_end,
+        [meta_items, meta_rel_path, eq, path, path_sep],
+    );
+    g.production(meta_items_end, [path, eq, path_sep]);
+    g.production(meta_items_end, [meta_items, comma, path, eq, path_sep]);
+    g.production(meta_items_end, [meta_items, meta_rel_path, eq, path_sep]);
+    // `value = path!` followed by non-group token or closing `)`.
+    g.production(
+        meta_items_punct,
+        [path, eq, path, bang, meta_after_bang_bad],
+    );
+    g.production(
+        meta_items_punct,
+        [meta_items, comma, path, eq, path, bang, meta_after_bang_bad],
+    );
+    g.production(
+        meta_items_punct,
+        [
+            meta_items,
+            meta_rel_path,
+            eq,
+            path,
+            bang,
+            meta_after_bang_bad,
+        ],
+    );
+    g.production(meta_items_end, [path, eq, path, bang]);
+    g.production(meta_items_end, [meta_items, comma, path, eq, path, bang]);
+    g.production(meta_items_end, [meta_items, meta_rel_path, eq, path, bang]);
+    // Absorb arbitrary balanced tokens once inside `meta_items_punct`.
+    g.production(meta_items_punct, [meta_items_punct, macro_token]);
     g.production(pub_visibility, [pub_kw]);
     g.production(pub_visibility, [pub_kw, lp, path, rp]);
     g.production(pub_visibility, [pub_kw, lp, in_kw, path, rp]);
@@ -1119,9 +1359,26 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(type_path_segment, [ident, type_arguments]);
     g.production(type_path_segment, [self_type_kw]);
     let qualified_type_tail = g.nonterminal("qualified_type_tail", false);
+    let qualified_type_tail_nested = g.nonterminal("qualified_type_tail_nested", false);
     g.production(
         qualified_type_tail,
         [ty, as_kw, type_path, gt, path_sep, type_path],
+    );
+    g.production(qualified_type_tail, [ty, gt, path_sep, type_path]);
+    g.production(
+        qualified_type_tail_nested,
+        [
+            qualified_type_tail,
+            as_kw,
+            type_path,
+            gt,
+            path_sep,
+            type_path,
+        ],
+    );
+    g.production(
+        qualified_type_tail_nested,
+        [qualified_type_tail, gt, path_sep, type_path],
     );
     g.production(type_arguments, [lt, gt]);
     g.production(type_arguments, [lt, type_argument_list, gt]);
@@ -1237,10 +1494,13 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(tail, [tail_break]);
     g.production(tail_return, [return_kw]);
     g.production(tail_return, [return_kw, expr]);
+    g.production(tail_return, [return_kw, block]);
     g.production(tail_break, [break_kw]);
     g.production(tail_break, [break_kw, expr]);
+    g.production(tail_break, [break_kw, block]);
     g.production(tail_break, [break_kw, lifetime]);
     g.production(tail_break, [break_kw, lifetime, expr]);
+    g.production(tail_break, [break_kw, lifetime, block]);
     g.production(tail, [continue_kw]);
     g.production(tail, [continue_kw, lifetime]);
     g.production(tail, [yield_kw]);
@@ -1338,6 +1598,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         attributed_stmt,
         [statement_attributes, return_kw, expr, semi],
     );
+    g.production(
+        attributed_stmt,
+        [statement_attributes, return_kw, block, semi],
+    );
     g.production(statement_attributes, [outer_attribute]);
     g.production(
         statement_attributes,
@@ -1347,10 +1611,13 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(stmt, [bare_match_expr, semi]);
     g.production(stmt, [return_kw, semi]);
     g.production(stmt, [return_kw, expr, semi]);
+    g.production(stmt, [return_kw, block, semi]);
     g.production(stmt, [break_kw, semi]);
     g.production(stmt, [break_kw, expr, semi]);
+    g.production(stmt, [break_kw, block, semi]);
     g.production(stmt, [break_kw, lifetime, semi]);
     g.production(stmt, [break_kw, lifetime, expr, semi]);
+    g.production(stmt, [break_kw, lifetime, block, semi]);
     g.production(stmt, [continue_kw, semi]);
     g.production(stmt, [continue_kw, lifetime, semi]);
     g.production(stmt, [yield_kw, semi]);
@@ -1528,6 +1795,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         struct_pattern_field,
         [member_ident, colon, nested_pattern_alternatives],
     );
+    g.production(struct_pattern_field, [integer, colon, match_pattern]);
+    g.production(
+        struct_pattern_field,
+        [integer, colon, nested_pattern_alternatives],
+    );
     g.production(
         struct_pattern_field,
         [outer_attribute, struct_pattern_field],
@@ -1535,6 +1807,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(struct_pattern_rest, [range]);
     let p_full_range = g.production_id(full_range, [range]);
     let mut expr_andand_shifts = Vec::new();
+    let mut all_range_from_reduces = Vec::new();
     // A body brace must not become a struct literal in an unparenthesized condition.
     let shift_expr = g.nonterminal("shift_expression", false);
     let shift_tail = g.nonterminal("shift_expression_tail", false);
@@ -1755,6 +2028,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             }
         }
         if expression == expr {
+            all_range_from_reduces.extend_from_slice(&range_from_reduces);
+        } else {
+            all_range_from_reduces.extend_from_slice(&range_from_reduces[1..]);
+        }
+        if expression == expr {
             expr_andand_shifts.extend_from_slice(&andand_shifts);
         }
         g.production(suffix, [atom]);
@@ -1822,6 +2100,78 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             g.production(atom, [loop_expr]);
             g.production(atom, [while_expr]);
             g.production(atom, [for_expr]);
+            // Allow `block` as a non-left-edge operand/subexpression without creating
+            // conflicts against `block_initializer`, `block_argument`, or
+            // `block_match_arm`. Left-edge block operator chains live in `block_left_expr`.
+            g.production(atom, [lp, block, rp]);
+            g.production(atom, [ls, expr, semi, block, rs]);
+            g.production(atom, [ls, block, semi, expr, rs]);
+            g.production(atom, [ls, block, semi, block, rs]);
+            for op in [minus, bang, star, amp] {
+                g.production(prefix, [op, block]);
+            }
+            g.production(prefix, [amp, mut_kw, block]);
+            g.production(prefix, [amp, raw_kw, const_kw, block]);
+            g.production(prefix, [amp, raw_kw, mut_kw, block]);
+            for op_rhs in [
+                vec![andand, block],
+                vec![andand, mut_kw, block],
+                vec![andand, raw_kw, const_kw, block],
+                vec![andand, raw_kw, mut_kw, block],
+            ] {
+                let shift_rule = g.production_id(prefix, op_rhs);
+                for &reduce_rule in &range_from_reduces {
+                    g.commit_shift(reduce_rule, shift_rule, andand);
+                }
+                expr_andand_shifts.push(shift_rule);
+            }
+            g.production(suffix, [suffix, ls, block, rs]);
+            for (normal, trailing, _lower, _lower_tail, ops) in [
+                (bitor, bitor_tail, bitxor, bitxor_tail, vec![pipe]),
+                (bitxor, bitxor_tail, bitand, bitand_tail, vec![caret]),
+                (bitand, bitand_tail, shift_nt, shift_nt_tail, vec![amp]),
+                (shift_nt, shift_nt_tail, add, additive_tail, vec![shl]),
+                (
+                    add,
+                    additive_tail,
+                    mul,
+                    multiplicative_tail,
+                    vec![plus, minus],
+                ),
+                (
+                    mul,
+                    multiplicative_tail,
+                    conversion,
+                    conversion_tail,
+                    vec![star, slash, percent],
+                ),
+            ] {
+                for op in ops {
+                    for left in [normal, trailing] {
+                        if op == shl && left == trailing {
+                            continue;
+                        }
+                        g.production(normal, [left, op, block]);
+                    }
+                }
+            }
+            for op in [lt, gt, le, ge, eqeq, ne] {
+                g.production(operand, [operand, op, block]);
+                if op != lt {
+                    g.production(operand, [operand_tail, op, block]);
+                }
+            }
+            g.production(operand, [operand, gt, gt, block]);
+            g.production(operand, [operand_tail, gt, gt, block]);
+            g.production(and, [and, andand, block]);
+            g.production(or, [or, oror, block]);
+            for op in [
+                eq, add_eq, sub_eq, mul_eq, div_eq, rem_eq, bit_and_eq, bit_xor_eq, bit_or_eq,
+                shl_eq, shr_eq,
+            ] {
+                g.production(assignment, [or, op, block]);
+            }
+            g.production(assignment, [yield_kw, block]);
         }
         g.production(lambda, [pipe, closure_params, pipe, expression]);
         g.production(lambda, [move_kw, pipe, closure_params, pipe, expression]);
@@ -2021,6 +2371,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(s_prefix_range, [range, block]);
         for endpoint in [s_add, s_add_tail] {
             let p_s_range_from = g.production_id(s_compare, [endpoint, range]);
+            all_range_from_reduces.push(p_s_range_from);
             for &shift_rule in &expr_andand_shifts {
                 g.commit_shift(p_s_range_from, shift_rule, andand);
             }
@@ -2305,6 +2656,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(struct_update, [range, expr]);
     let tuple_elem = g.nonterminal("tuple_element", false);
     g.production(tuple_elem, [expr]);
+    g.production(tuple_elem, [block]);
     g.production(tuple_elem, [attr_arg]);
     g.production(tuple_expr, [lp, tuple_elem, comma, tuple_expr_tail, rp]);
     g.production(tuple_expr_tail, []);
@@ -2355,7 +2707,24 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(macro_matcher_token, [macro_matcher]);
     g.production(macro_matcher_token, [macro_metavariable]);
     g.production(macro_matcher_token, [macro_matcher_repetition]);
-    g.production(macro_metavariable, [dollar, ident, colon, ident]);
+    // Rust Reference `MacroMatch` permits IDENTIFIER_OR_KEYWORD (except `crate`)
+    // as a metavariable name; transcriber substitutions also allow `$crate`.
+    let macro_meta_ident = g.nonterminal("macro_meta_ident", false);
+    g.production(macro_meta_ident, [ident]);
+    for tok in kw.iter().copied().chain([
+        ref_kw,
+        dyn_kw,
+        macro_rules_kw,
+        extern_kw,
+        unsafe_kw,
+        super_kw,
+        try_kw,
+        gen_kw,
+        yield_kw,
+    ]) {
+        g.production(macro_meta_ident, [tok]);
+    }
+    g.production(macro_metavariable, [dollar, macro_meta_ident, colon, ident]);
     g.production(macro_transcriber_tokens, []);
     g.production(
         macro_transcriber_tokens,
@@ -2364,7 +2733,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(macro_transcriber_token, [macro_transcriber]);
     g.production(macro_transcriber_token, [macro_substitution]);
     g.production(macro_transcriber_token, [macro_transcriber_repetition]);
-    g.production(macro_substitution, [dollar, ident]);
+    g.production(macro_substitution, [dollar, macro_meta_ident]);
     g.production(macro_substitution, [dollar, crate_identifier]);
     for repeat in [star, plus, question] {
         g.production(
@@ -2493,7 +2862,604 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(match_arm, [match_arm_head, fat_arrow, match_arm_value]);
     g.production(block_match_arm, [match_arm_head, fat_arrow, block]);
     g.production(block_match_arm, [match_arm_head, fat_arrow, if_statement]);
+    // Separate block-started operator chains from `expr` so `match_arm_value`
+    // stays unambiguous with comma-less `block_match_arm` patterns (e.g.
+    // `match x { (0, 0) => { 1 } (a, b) => 2 }`), matching rustc.
+    let block_dot_postfix = g.nonterminal("block_dot_postfix", false);
+    let block_left_postfix = g.nonterminal("block_left_postfix", false);
+    let block_left_cast_tail = g.nonterminal("block_left_cast_tail", false);
+    let block_left_mul = g.nonterminal("block_left_mul", false);
+    let block_left_mul_tail = g.nonterminal("block_left_mul_tail", false);
+    let block_left_add = g.nonterminal("block_left_add", false);
+    let block_left_add_tail = g.nonterminal("block_left_add_tail", false);
+    let block_left_shift = g.nonterminal("block_left_shift", false);
+    let block_left_shift_tail = g.nonterminal("block_left_shift_tail", false);
+    let block_left_bit_and = g.nonterminal("block_left_bit_and", false);
+    let block_left_bit_and_tail = g.nonterminal("block_left_bit_and_tail", false);
+    let block_left_bit_xor = g.nonterminal("block_left_bit_xor", false);
+    let block_left_bit_xor_tail = g.nonterminal("block_left_bit_xor_tail", false);
+    let block_left_bit_or = g.nonterminal("block_left_bit_or", false);
+    let block_left_bit_or_tail = g.nonterminal("block_left_bit_or_tail", false);
+    let block_left_comparable = g.nonterminal("block_left_comparable", false);
+    let block_left_comparable_tail = g.nonterminal("block_left_comparable_tail", false);
+    let block_left_compare = g.nonterminal("block_left_compare", false);
+    let block_left_and = g.nonterminal("block_left_and", false);
+    let block_left_or = g.nonterminal("block_left_or", false);
+    let block_left_expr = g.nonterminal("block_left_expr", false);
+    for base in [block, block_dot_postfix] {
+        g.production(
+            block_dot_postfix,
+            [base, dot, member_ident, path_sep, type_arguments, args],
+        );
+        g.production(block_dot_postfix, [base, dot, member_ident]);
+        g.production(block_dot_postfix, [base, dot, integer]);
+        g.production(block_dot_postfix, [base, dot, float]);
+        g.production(block_dot_postfix, [base, dot, await_kw]);
+        g.production(block_dot_postfix, [base, question]);
+    }
+    g.production(block_dot_postfix, [block_dot_postfix, args]);
+    g.production(block_dot_postfix, [block_dot_postfix, ls, expr, rs]);
+    g.production(block_dot_postfix, [block_dot_postfix, ls, block, rs]);
+    for base in [block, block_left_postfix] {
+        g.production(
+            block_left_postfix,
+            [base, dot, member_ident, path_sep, type_arguments, args],
+        );
+        g.production(block_left_postfix, [base, dot, member_ident]);
+        g.production(block_left_postfix, [base, dot, integer]);
+        g.production(block_left_postfix, [base, dot, float]);
+        g.production(block_left_postfix, [base, dot, await_kw]);
+        g.production(block_left_postfix, [base, question]);
+        g.production(block_left_postfix, [base, args]);
+        g.production(block_left_postfix, [base, ls, expr, rs]);
+        g.production(block_left_postfix, [base, ls, block, rs]);
+    }
+    g.production(block_left_cast_tail, [block, as_kw, cast_type]);
+    g.production(block_left_cast_tail, [block_left_postfix, as_kw, cast_type]);
+    g.production(
+        block_left_cast_tail,
+        [block_left_cast_tail, as_kw, cast_type],
+    );
+    g.production(block_left_mul, [block_left_postfix]);
+    g.production(block_left_mul_tail, [block_left_cast_tail]);
+    for (normal, trailing, lower, lower_tail, right, right_tail, ops) in [
+        (
+            block_left_bit_or,
+            block_left_bit_or_tail,
+            block_left_bit_xor,
+            block_left_bit_xor_tail,
+            bit_xor,
+            bit_xor_tail,
+            vec![pipe],
+        ),
+        (
+            block_left_bit_xor,
+            block_left_bit_xor_tail,
+            block_left_bit_and,
+            block_left_bit_and_tail,
+            bit_and,
+            bit_and_tail,
+            vec![caret],
+        ),
+        (
+            block_left_bit_and,
+            block_left_bit_and_tail,
+            block_left_shift,
+            block_left_shift_tail,
+            shift_expr,
+            shift_tail,
+            vec![amp],
+        ),
+        (
+            block_left_shift,
+            block_left_shift_tail,
+            block_left_add,
+            block_left_add_tail,
+            additive,
+            add_tail,
+            vec![shl],
+        ),
+        (
+            block_left_add,
+            block_left_add_tail,
+            block_left_mul,
+            block_left_mul_tail,
+            multiplicative,
+            mul_tail,
+            vec![plus, minus],
+        ),
+        (
+            block_left_mul,
+            block_left_mul_tail,
+            block_left_postfix,
+            block_left_cast_tail,
+            cast,
+            cast_tail,
+            vec![star, slash, percent],
+        ),
+    ] {
+        if normal != block_left_mul {
+            g.production(normal, [lower]);
+            g.production(trailing, [lower_tail]);
+        }
+        for op in ops {
+            g.production(normal, [block, op, right]);
+            g.production(normal, [block, op, block]);
+            g.production(trailing, [block, op, right_tail]);
+            for left in [normal, trailing] {
+                if op == shl && left == trailing {
+                    continue;
+                }
+                g.production(normal, [left, op, right]);
+                g.production(normal, [left, op, block]);
+                g.production(trailing, [left, op, right_tail]);
+            }
+        }
+    }
+    g.production(block_left_comparable, [block_left_bit_or]);
+    g.production(block_left_comparable_tail, [block_left_bit_or_tail]);
+    for op in [lt, gt, le, ge, eqeq, ne] {
+        g.production(block_left_comparable, [block, op, bit_or]);
+        g.production(block_left_comparable, [block, op, block]);
+        g.production(block_left_comparable_tail, [block, op, bit_or_tail]);
+        g.production(block_left_comparable, [block_left_comparable, op, bit_or]);
+        g.production(block_left_comparable, [block_left_comparable, op, block]);
+        g.production(
+            block_left_comparable_tail,
+            [block_left_comparable, op, bit_or_tail],
+        );
+        if op != lt {
+            g.production(
+                block_left_comparable,
+                [block_left_comparable_tail, op, bit_or],
+            );
+            g.production(
+                block_left_comparable,
+                [block_left_comparable_tail, op, block],
+            );
+            g.production(
+                block_left_comparable_tail,
+                [block_left_comparable_tail, op, bit_or_tail],
+            );
+        }
+    }
+    g.production(block_left_comparable, [block, gt, gt, bit_or]);
+    g.production(block_left_comparable, [block, gt, gt, block]);
+    g.production(block_left_comparable_tail, [block, gt, gt, bit_or_tail]);
+    g.production(
+        block_left_comparable,
+        [block_left_comparable, gt, gt, bit_or],
+    );
+    g.production(
+        block_left_comparable,
+        [block_left_comparable, gt, gt, block],
+    );
+    g.production(
+        block_left_comparable_tail,
+        [block_left_comparable, gt, gt, bit_or_tail],
+    );
+    g.production(
+        block_left_comparable,
+        [block_left_comparable_tail, gt, gt, bit_or],
+    );
+    g.production(
+        block_left_comparable,
+        [block_left_comparable_tail, gt, gt, block],
+    );
+    g.production(
+        block_left_comparable_tail,
+        [block_left_comparable_tail, gt, gt, bit_or_tail],
+    );
+    g.production(block_left_compare, [block_left_comparable]);
+    g.production(block_left_compare, [block_left_comparable_tail]);
+    for start in [block, block_left_add, block_left_add_tail] {
+        let p_range = g.production_id(block_left_compare, [start, range]);
+        all_range_from_reduces.push(p_range);
+        for &shift_rule in &expr_andand_shifts {
+            g.commit_shift(p_range, shift_rule, andand);
+        }
+        g.production(block_left_compare, [start, range, block]);
+        g.production(block_left_compare, [start, inclusive_range, block]);
+        for end in [additive, add_tail] {
+            g.production(block_left_compare, [start, range, end]);
+            g.production(block_left_compare, [start, inclusive_range, end]);
+        }
+    }
+    g.production(block_left_and, [block_left_compare]);
+    g.production(block_left_and, [block, andand, compare]);
+    g.production(block_left_and, [block, andand, block]);
+    g.production(block_left_and, [block_left_and, andand, compare]);
+    g.production(block_left_and, [block_left_and, andand, block]);
+    g.production(block_left_or, [block_left_and]);
+    g.production(block_left_or, [block, oror, logic_and]);
+    g.production(block_left_or, [block, oror, block]);
+    g.production(block_left_or, [block_left_or, oror, logic_and]);
+    g.production(block_left_or, [block_left_or, oror, block]);
+    g.production(block_left_expr, [block_left_or]);
+    for op in [
+        eq, add_eq, sub_eq, mul_eq, div_eq, rem_eq, bit_and_eq, bit_xor_eq, bit_or_eq, shl_eq,
+        shr_eq,
+    ] {
+        g.production(block_left_expr, [block, op, assign]);
+        g.production(block_left_expr, [block, op, block]);
+        g.production(block_left_expr, [block_left_or, op, assign]);
+        g.production(block_left_expr, [block_left_or, op, block]);
+    }
+    g.production(local_initializer, [block_left_expr]);
+    g.production(arg_list, [block_left_expr]);
+    g.production(arg_list, [arg_list, comma, block_left_expr]);
+    g.production(attr_arg, [statement_attributes, block_left_expr]);
+    g.production(primary, [lp, block_left_expr, rp]);
+    g.production(primary, [ls, block_left_expr, semi, expr, rs]);
+    g.production(primary, [ls, expr, semi, block_left_expr, rs]);
+    g.production(primary, [ls, block_left_expr, semi, block_left_expr, rs]);
+    g.production(primary, [ls, block_left_expr, semi, block, rs]);
+    g.production(primary, [ls, block, semi, block_left_expr, rs]);
+    g.production(postfix, [postfix, ls, block_left_expr, rs]);
+    g.production(tuple_elem, [block_left_expr]);
+    g.production(struct_expr_field, [member_ident, colon, block_left_expr]);
+    g.production(struct_expr_field, [integer, colon, block_left_expr]);
+    g.production(
+        struct_expr_field,
+        [
+            struct_expr_field_attributes,
+            member_ident,
+            colon,
+            block_left_expr,
+        ],
+    );
+    g.production(
+        struct_expr_field,
+        [
+            struct_expr_field_attributes,
+            integer,
+            colon,
+            block_left_expr,
+        ],
+    );
+    g.production(tail_return, [return_kw, block_left_expr]);
+    g.production(tail_break, [break_kw, block_left_expr]);
+    g.production(tail_break, [break_kw, lifetime, block_left_expr]);
+    g.production(stmt, [return_kw, block_left_expr, semi]);
+    g.production(stmt, [break_kw, block_left_expr, semi]);
+    g.production(stmt, [break_kw, lifetime, block_left_expr, semi]);
+    g.production(
+        attributed_stmt,
+        [statement_attributes, return_kw, block_left_expr, semi],
+    );
+    g.production(assign, [yield_kw, block_left_expr]);
+    // Allow block-started operator chains as right-hand operands in `expr` so
+    // precedence binds naturally (e.g., `1 + { 2 } * 3` parses as `1 + ({ 2 } * 3)`).
+    for op in [minus, bang, star, amp] {
+        g.production(unary, [op, block_left_postfix]);
+    }
+    g.production(unary, [amp, mut_kw, block_left_postfix]);
+    g.production(unary, [amp, raw_kw, const_kw, block_left_postfix]);
+    g.production(unary, [amp, raw_kw, mut_kw, block_left_postfix]);
+    for op_rhs in [
+        vec![andand, block_left_postfix],
+        vec![andand, mut_kw, block_left_postfix],
+        vec![andand, raw_kw, const_kw, block_left_postfix],
+        vec![andand, raw_kw, mut_kw, block_left_postfix],
+    ] {
+        let shift_rule = g.production_id(unary, op_rhs);
+        for &reduce_rule in &all_range_from_reduces {
+            g.commit_shift(reduce_rule, shift_rule, andand);
+        }
+        expr_andand_shifts.push(shift_rule);
+    }
+    for (normal, trailing, right, right_tail, ops) in [
+        (
+            bit_or,
+            bit_or_tail,
+            block_left_bit_xor,
+            block_left_bit_xor_tail,
+            vec![pipe],
+        ),
+        (
+            bit_xor,
+            bit_xor_tail,
+            block_left_bit_and,
+            block_left_bit_and_tail,
+            vec![caret],
+        ),
+        (
+            bit_and,
+            bit_and_tail,
+            block_left_shift,
+            block_left_shift_tail,
+            vec![amp],
+        ),
+        (
+            shift_expr,
+            shift_tail,
+            block_left_add,
+            block_left_add_tail,
+            vec![shl],
+        ),
+        (
+            additive,
+            add_tail,
+            block_left_mul,
+            block_left_mul_tail,
+            vec![plus, minus],
+        ),
+        (
+            multiplicative,
+            mul_tail,
+            block_left_postfix,
+            block_left_cast_tail,
+            vec![star, slash, percent],
+        ),
+    ] {
+        for op in ops {
+            for left in [normal, trailing] {
+                if op == shl && left == trailing {
+                    continue;
+                }
+                g.production(normal, [left, op, right]);
+                g.production(trailing, [left, op, right_tail]);
+            }
+        }
+    }
+    for op in [lt, gt, le, ge, eqeq, ne] {
+        g.production(comparable, [comparable, op, block_left_bit_or]);
+        g.production(comparable_tail, [comparable, op, block_left_bit_or_tail]);
+        if op != lt {
+            g.production(comparable, [comparable_tail, op, block_left_bit_or]);
+            g.production(
+                comparable_tail,
+                [comparable_tail, op, block_left_bit_or_tail],
+            );
+        }
+    }
+    g.production(comparable, [comparable, gt, gt, block_left_bit_or]);
+    g.production(
+        comparable_tail,
+        [comparable, gt, gt, block_left_bit_or_tail],
+    );
+    g.production(comparable, [comparable_tail, gt, gt, block_left_bit_or]);
+    g.production(
+        comparable_tail,
+        [comparable_tail, gt, gt, block_left_bit_or_tail],
+    );
+    for end in [block_left_add, block_left_add_tail] {
+        g.production(prefix_range, [range, end]);
+        for start in [additive, add_tail] {
+            g.production(compare, [start, range, end]);
+            g.production(compare, [start, inclusive_range, end]);
+        }
+    }
+    g.production(logic_and, [logic_and, andand, block_left_compare]);
+    g.production(logic_or, [logic_or, oror, block_left_and]);
+    for op in [
+        eq, add_eq, sub_eq, mul_eq, div_eq, rem_eq, bit_and_eq, bit_xor_eq, bit_or_eq, shl_eq,
+        shr_eq,
+    ] {
+        g.production(assign, [logic_or, op, block_left_expr]);
+    }
+    // Mirror non-left-edge block operands in `statement_expr` so statements like
+    // `({ 1 });`, `1 + { 2 } * 3;`, `&{ 1 };`, and `x = { 1 } + 2;` work while
+    // `{ 1 } + 2;` remains rejected per rustc.
+    g.production(statement_primary, [lp, block, rp]);
+    g.production(statement_primary, [lp, block_left_expr, rp]);
+    g.production(statement_primary, [ls, expr, semi, block, rs]);
+    g.production(statement_primary, [ls, block, semi, expr, rs]);
+    g.production(statement_primary, [ls, block, semi, block, rs]);
+    g.production(statement_primary, [ls, block_left_expr, semi, expr, rs]);
+    g.production(statement_primary, [ls, expr, semi, block_left_expr, rs]);
+    g.production(
+        statement_primary,
+        [ls, block_left_expr, semi, block_left_expr, rs],
+    );
+    g.production(statement_primary, [ls, block_left_expr, semi, block, rs]);
+    g.production(statement_primary, [ls, block, semi, block_left_expr, rs]);
+    g.production(statement_postfix, [statement_postfix, ls, block, rs]);
+    g.production(
+        statement_postfix,
+        [statement_postfix, ls, block_left_expr, rs],
+    );
+    for op in [minus, bang, star, amp] {
+        g.production(statement_unary, [op, block]);
+        g.production(statement_unary, [op, block_left_postfix]);
+    }
+    g.production(statement_unary, [amp, mut_kw, block]);
+    g.production(statement_unary, [amp, raw_kw, const_kw, block]);
+    g.production(statement_unary, [amp, raw_kw, mut_kw, block]);
+    g.production(statement_unary, [amp, mut_kw, block_left_postfix]);
+    g.production(statement_unary, [amp, raw_kw, const_kw, block_left_postfix]);
+    g.production(statement_unary, [amp, raw_kw, mut_kw, block_left_postfix]);
+    for op_rhs in [
+        vec![andand, block],
+        vec![andand, mut_kw, block],
+        vec![andand, raw_kw, const_kw, block],
+        vec![andand, raw_kw, mut_kw, block],
+        vec![andand, block_left_postfix],
+        vec![andand, mut_kw, block_left_postfix],
+        vec![andand, raw_kw, const_kw, block_left_postfix],
+        vec![andand, raw_kw, mut_kw, block_left_postfix],
+    ] {
+        let shift_rule = g.production_id(statement_unary, op_rhs);
+        for &reduce_rule in &all_range_from_reduces {
+            g.commit_shift(reduce_rule, shift_rule, andand);
+        }
+    }
+    for (normal, trailing, right, right_tail, ops) in [
+        (
+            statement_bit_or,
+            statement_bit_or_tail,
+            block_left_bit_xor,
+            block_left_bit_xor_tail,
+            vec![pipe],
+        ),
+        (
+            statement_bit_xor,
+            statement_bit_xor_tail,
+            block_left_bit_and,
+            block_left_bit_and_tail,
+            vec![caret],
+        ),
+        (
+            statement_bit_and,
+            statement_bit_and_tail,
+            block_left_shift,
+            block_left_shift_tail,
+            vec![amp],
+        ),
+        (
+            statement_shift,
+            statement_shift_tail,
+            block_left_add,
+            block_left_add_tail,
+            vec![shl],
+        ),
+        (
+            statement_add,
+            statement_add_tail,
+            block_left_mul,
+            block_left_mul_tail,
+            vec![plus, minus],
+        ),
+        (
+            statement_mul,
+            statement_mul_tail,
+            block_left_postfix,
+            block_left_cast_tail,
+            vec![star, slash, percent],
+        ),
+    ] {
+        for op in ops {
+            for left in [normal, trailing] {
+                if op == shl && left == trailing {
+                    continue;
+                }
+                g.production(normal, [left, op, block]);
+                g.production(normal, [left, op, right]);
+                g.production(trailing, [left, op, right_tail]);
+            }
+        }
+    }
+    for op in [lt, gt, le, ge, eqeq, ne] {
+        g.production(statement_comparable, [statement_comparable, op, block]);
+        g.production(
+            statement_comparable,
+            [statement_comparable, op, block_left_bit_or],
+        );
+        g.production(
+            statement_comparable_tail,
+            [statement_comparable, op, block_left_bit_or_tail],
+        );
+        if op != lt {
+            g.production(statement_comparable, [statement_comparable_tail, op, block]);
+            g.production(
+                statement_comparable,
+                [statement_comparable_tail, op, block_left_bit_or],
+            );
+            g.production(
+                statement_comparable_tail,
+                [statement_comparable_tail, op, block_left_bit_or_tail],
+            );
+        }
+    }
+    g.production(statement_comparable, [statement_comparable, gt, gt, block]);
+    g.production(
+        statement_comparable,
+        [statement_comparable, gt, gt, block_left_bit_or],
+    );
+    g.production(
+        statement_comparable_tail,
+        [statement_comparable, gt, gt, block_left_bit_or_tail],
+    );
+    g.production(
+        statement_comparable,
+        [statement_comparable_tail, gt, gt, block],
+    );
+    g.production(
+        statement_comparable,
+        [statement_comparable_tail, gt, gt, block_left_bit_or],
+    );
+    g.production(
+        statement_comparable_tail,
+        [statement_comparable_tail, gt, gt, block_left_bit_or_tail],
+    );
+    for end in [block_left_add, block_left_add_tail] {
+        g.production(statement_prefix_range, [range, end]);
+        for start in [statement_add, statement_add_tail] {
+            g.production(statement_compare, [start, range, end]);
+            g.production(statement_compare, [start, inclusive_range, end]);
+        }
+    }
+    g.production(statement_and, [statement_and, andand, block]);
+    g.production(statement_and, [statement_and, andand, block_left_compare]);
+    g.production(statement_or, [statement_or, oror, block]);
+    g.production(statement_or, [statement_or, oror, block_left_and]);
+    for op in [
+        eq, add_eq, sub_eq, mul_eq, div_eq, rem_eq, bit_and_eq, bit_xor_eq, bit_or_eq, shl_eq,
+        shr_eq,
+    ] {
+        g.production(statement_assign, [statement_or, op, block]);
+        g.production(statement_assign, [statement_or, op, block_left_expr]);
+    }
+    g.production(
+        const_item,
+        [const_kw, ident, colon, ty, eq, block_left_expr, semi],
+    );
+    g.production(
+        const_item,
+        [
+            pub_visibility,
+            const_kw,
+            ident,
+            colon,
+            ty,
+            eq,
+            block_left_expr,
+            semi,
+        ],
+    );
+    g.production(
+        static_item,
+        [
+            visibility,
+            static_kw,
+            ident,
+            colon,
+            ty,
+            eq,
+            block_left_expr,
+            semi,
+        ],
+    );
+    g.production(
+        static_item,
+        [
+            visibility,
+            static_kw,
+            mut_kw,
+            ident,
+            colon,
+            ty,
+            eq,
+            block_left_expr,
+            semi,
+        ],
+    );
+    g.production(
+        static_item,
+        [
+            visibility,
+            static_kw,
+            ref_kw,
+            ident,
+            colon,
+            ty,
+            eq,
+            block_left_expr,
+            semi,
+        ],
+    );
     g.production(match_arm_value, [expr]);
+    g.production(match_arm_value, [block_dot_postfix]);
     g.production(match_arm_value, [match_arm_return]);
     g.production(match_arm_value, [break_kw]);
     g.production(match_arm_value, [break_kw, expr]);
@@ -2783,11 +3749,28 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     );
     g.production(higher_ranked_reference_type, [amp, lifetime, ty]);
     g.production(qualified_type, [lt, qualified_type_tail]);
+    g.production(qualified_type, [shl, qualified_type_tail_nested]);
     g.production(
         qualified_expression,
         [lt, ty, as_kw, type_path, gt, path_sep, path],
     );
     g.production(qualified_expression, [lt, ty, gt, path_sep, path]);
+    g.production(
+        qualified_expression,
+        [
+            shl,
+            qualified_type_tail,
+            as_kw,
+            type_path,
+            gt,
+            path_sep,
+            path,
+        ],
+    );
+    g.production(
+        qualified_expression,
+        [shl, qualified_type_tail, gt, path_sep, path],
+    );
     g.production(use_item, [visibility, use_kw, use_tree, semi]);
     g.production(use_tree, [path]);
     g.production(use_tree, [gen_kw]);
@@ -3213,6 +4196,10 @@ fn raw_quoted(prefix: &str, limit: u8) -> Regex {
         ])
     }))
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod spec_tests;
 
 #[cfg(test)]
 mod tests {

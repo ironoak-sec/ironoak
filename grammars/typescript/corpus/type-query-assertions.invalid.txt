@@ -18,7 +18,6 @@
 /* Malformed: missing function return query name */ const invalid = handler as () => typeof;
 /* Malformed: ungrouped function after union separator */ const invalid = handler as keyof T | () => Result;
 /* Malformed: ungrouped function after intersection separator */ const invalid = handler as typeof error & () => Result;
-/* ValidTS unsupported: grouped keyof assertion target */ const unsupported = value as (keyof T)[];
 /* ValidTS unsupported: grouped query assertion target */ const unsupported = value as (typeof NS.Error)[];
 /* ValidTS unsupported: ungrouped arithmetic after keyof assertion */ const unsupported = value as keyof T + other;
 /* ValidTS unsupported: ungrouped arithmetic after query assertion */ const unsupported = value as typeof error + other;

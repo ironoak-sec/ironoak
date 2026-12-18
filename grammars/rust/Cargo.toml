@@ -11,3 +11,6 @@ categories.workspace = true
 [dependencies]
 ironoak-abi.workspace = true
 ironoak-grammar.workspace = true
+
+[dev-dependencies]
+ironoak.workspace = true

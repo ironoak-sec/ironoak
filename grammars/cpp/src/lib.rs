@@ -531,6 +531,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     let include_directive = g.nonterminal("preprocessor_include", true);
     let pragma_directive = g.nonterminal("preprocessor_pragma", true);
     let preproc_line = g.nonterminal("preprocessor_line", false);
+    let preproc_lines = g.nonterminal("preprocessor_lines", false);
     let preproc_def = g.nonterminal("preprocessor_definition", true);
     let preproc_undef = g.nonterminal("preprocessor_undef", true);
     let preproc_error = g.nonterminal("preprocessor_error", true);
@@ -1170,6 +1171,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(preproc_line, [directive, directive_newline]);
         g.production(source, [items, directive]);
     }
+    g.production(preproc_lines, [preproc_line]);
+    g.production(preproc_lines, [preproc_lines, preproc_line]);
     g.production(include_directive, [pp_include, string]);
     g.production(include_directive, [pp_include, header_name]);
     g.production(include_directive, [pp_include, pp_id]);
@@ -1599,6 +1602,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(members, []);
     g.production(members, [members, member]);
     g.production(member, [access, colon]);
+    g.production(member, [semi]);
     g.production(member, [class]);
     g.production(member, [declaration]);
     g.production(member, [alias]);
@@ -1803,8 +1807,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(anonymous_enum, [k_enum, enum_base, enum_body]);
     let enum_body_rules = [
         g.production_id(enum_body, [lb, rb]),
+        g.production_id(enum_body, [lb, preproc_lines, rb]),
         g.production_id(enum_body, [lb, enumerators, rb]),
+        g.production_id(enum_body, [lb, enumerators, preproc_lines, rb]),
         g.production_id(enum_body, [lb, enumerators, comma, rb]),
+        g.production_id(enum_body, [lb, enumerators, comma, preproc_lines, rb]),
     ];
     for (tag_rule, name_rule) in [
         (enum_tag_rule, enum_name_rules[0]),
@@ -1823,11 +1830,22 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         }
     }
     g.production(enumerators, [enumerator]);
+    g.production(enumerators, [preproc_lines, enumerator]);
     g.production(enumerators, [enumerators, comma, enumerator]);
+    g.production(enumerators, [enumerators, preproc_lines, comma, enumerator]);
+    g.production(enumerators, [enumerators, comma, preproc_lines, enumerator]);
+    g.production(
+        enumerators,
+        [enumerators, preproc_lines, comma, preproc_lines, enumerator],
+    );
     g.production(enumerator, [id]);
+    g.production(enumerator, [id, attr_seq]);
     g.production(enumerator, [id, eq, conditional]);
+    g.production(enumerator, [id, attr_seq, eq, conditional]);
     g.production(enumerator, [type_id]);
+    g.production(enumerator, [type_id, attr_seq]);
     g.production(enumerator, [type_id, eq, conditional]);
+    g.production(enumerator, [type_id, attr_seq, eq, conditional]);
     let known_type_rule = g.production_id(type_spec, [type_id]);
     let dependent_type_spec_rule = g.production_id(type_spec, [dependent_type]);
     let decltype_type_spec_rule = g.production_id(type_spec, [decltype_specifier]);
@@ -2031,6 +2049,55 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(type_definition, [k_typedef, type_spec, name, semi]);
     }
     g.production(complex_typedef, [k_typedef, type_spec, pointers, id, semi]);
+    let typedef_array_dims = g.nonterminal("typedef_array_dims", false);
+    let typedef_dim_expr = g.nonterminal("typedef_dim_expr", false);
+    let typedef_dim_atom = g.nonterminal("typedef_dim_atom", false);
+    g.production(typedef_dim_atom, [number]);
+    g.production(typedef_dim_atom, [id]);
+    g.production(typedef_dim_atom, [qualified_type]);
+    g.production(typedef_dim_atom, [sizeof_expr]);
+    g.production(typedef_dim_atom, [lp, expr, rp]);
+    g.production(typedef_dim_expr, [typedef_dim_atom]);
+    for op in [plus, minus, tilde, bang] {
+        g.production(typedef_dim_expr, [op, typedef_dim_atom]);
+    }
+    for op in [
+        plus, minus, star, slash, percent, shl, shr, pipe, amp, caret,
+    ] {
+        g.production(typedef_dim_expr, [typedef_dim_expr, op, typedef_dim_atom]);
+    }
+    g.production(typedef_array_dims, [lbracket, typedef_dim_expr, rbracket]);
+    g.production(typedef_array_dims, [lbracket, rbracket]);
+    g.production(
+        typedef_array_dims,
+        [typedef_array_dims, lbracket, typedef_dim_expr, rbracket],
+    );
+    g.production(typedef_array_dims, [typedef_array_dims, lbracket, rbracket]);
+    for name in [id, type_id] {
+        g.production(
+            complex_typedef,
+            [k_typedef, type_spec, name, typedef_array_dims, semi],
+        );
+        g.production(
+            complex_typedef,
+            [
+                k_typedef,
+                type_spec,
+                pointers,
+                name,
+                typedef_array_dims,
+                semi,
+            ],
+        );
+        g.production(
+            complex_typedef,
+            [k_typedef, id, name, typedef_array_dims, semi],
+        );
+        g.production(
+            complex_typedef,
+            [k_typedef, id, pointers, name, typedef_array_dims, semi],
+        );
+    }
     g.production(
         complex_typedef,
         [k_typedef, type_spec, id, pointers, id, semi],
@@ -2657,6 +2724,12 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         .map(|arguments| g.production_id(function_attribute_macro, [raw_id, lp, arguments, rp]));
     let override_final_rule = g.production_id(virtual_specifiers, [k_override, k_final]);
     let final_override_rule = g.production_id(virtual_specifiers, [k_final, k_override]);
+    let override_attr_rule = g.production_id(virtual_specifiers, [k_override, attr_seq]);
+    let final_attr_rule = g.production_id(virtual_specifiers, [k_final, attr_seq]);
+    let override_final_attr_rule =
+        g.production_id(virtual_specifiers, [k_override, k_final, attr_seq]);
+    let final_override_attr_rule =
+        g.production_id(virtual_specifiers, [k_final, k_override, attr_seq]);
     // Keep existing qualifier paths ahead of unresolved macro bodies.
     for reduction in nonvirtual_prototype_rules
         .iter()
@@ -2679,8 +2752,24 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         .copied()
     {
         for (lookahead, shifts) in [
-            (k_override, [override_specifier_rule, override_final_rule]),
-            (k_final, [final_specifier_rule, final_override_rule]),
+            (
+                k_override,
+                [
+                    override_specifier_rule,
+                    override_final_rule,
+                    override_attr_rule,
+                    override_final_attr_rule,
+                ],
+            ),
+            (
+                k_final,
+                [
+                    final_specifier_rule,
+                    final_override_rule,
+                    final_attr_rule,
+                    final_override_attr_rule,
+                ],
+            ),
         ] {
             for shift in shifts {
                 g.commit_shift(reduction, shift, lookahead);
@@ -2688,7 +2777,23 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         }
     }
     g.commit_shift(override_specifier_rule, override_final_rule, k_final);
+    g.commit_shift(override_specifier_rule, override_final_attr_rule, k_final);
     g.commit_shift(final_specifier_rule, final_override_rule, k_override);
+    g.commit_shift(final_specifier_rule, final_override_attr_rule, k_override);
+    for reduction in [
+        override_specifier_rule,
+        final_specifier_rule,
+        override_final_rule,
+        final_override_rule,
+        override_attr_rule,
+        final_attr_rule,
+        override_final_attr_rule,
+        final_override_attr_rule,
+    ] {
+        for attr_rule in cpp_attr_rules {
+            g.commit_shift(reduction, attr_rule, lbracket);
+        }
+    }
     g.allow_conflict(identifier_rules[3], final_specifier_rule, lb);
     g.allow_conflict(identifier_rules[4], override_specifier_rule, lb);
     let noexcept_rule = g.production_id(noexcept_specifier, [k_noexcept]);
@@ -3534,6 +3639,14 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         c_style_cast,
         [lp, qualified_cast_type, cast_pointers, rp, unary],
     );
+    let template_cast_rule = g.production_id(c_style_cast, [lp, template_type, rp, unary]);
+    g.production(c_style_cast, [lp, template_type, cast_pointers, rp, unary]);
+    let const_template_cast_rule =
+        g.production_id(c_style_cast, [lp, k_const, template_type, rp, unary]);
+    g.production(
+        c_style_cast,
+        [lp, k_const, template_type, cast_pointers, rp, unary],
+    );
     let elaborated_compound_lit_rule =
         g.production_id(construction, [lp, elaborated_type, rp, initializer]);
     g.production(
@@ -4048,6 +4161,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.allow_conflict(qualified_type_spec_rule, const_qualified_cast_rule, rp);
     g.allow_conflict(qualified_type_spec_rule, cast_ptr_star, star);
     g.allow_conflict(qualified_type_spec_rule, cast_ptr_amp, amp);
+    g.allow_conflict(template_type_spec_rule, template_cast_rule, rp);
+    g.allow_conflict(template_type_spec_rule, const_template_cast_rule, rp);
+    g.allow_conflict(template_type_spec_rule, cast_ptr_star, star);
+    g.allow_conflict(template_type_spec_rule, cast_ptr_amp, amp);
     g.allow_conflict(declarator_identifier_rule, attr_init_decl_rule, lbracket);
     for rule in class_tag_rules {
         g.allow_conflict(rule, bound_qualified_type_rule, scope);
@@ -5330,5 +5447,68 @@ mod tests {
         assert!(!after.root().has_error());
         assert_eq!(after.root().byte_range(), fresh.root().byte_range());
         assert_eq!(after.source(), fresh.source());
+    }
+
+    #[test]
+    fn wave2_cpp_spec_constructs_positive_and_negative() {
+        let valid = [
+            // ISO C++17 [dcl.enum] enumerator attributes & #ifdef/#endif in enumerator-list
+            "enum Status { Old [[deprecated(\"use New\")]] = 1, New [[maybe_unused]] };",
+            "enum class Flag { A [[deprecated]],\n#ifdef EXTRA_FLAG\nB = 2,\n#endif\nC };",
+            "enum Guarded {\n#ifdef HAVE_FIRST\nFirst = 1,\n#endif\nSecond = 2\n#ifdef HAVE_LAST\n, Last = 3\n#endif\n};",
+            // ISO C++ [expr.cast] C-style cast to template-id pointer/reference
+            "void f(void *p) { auto *x = (HttpResponseData<SSL> *)p; }",
+            "void f(void *p) { auto *x = (const HttpResponseData<SSL> *)p; }",
+            "void f(void *p) { auto &r = (HttpResponseData<SSL> &)p; }",
+            "void f(void *p) { auto x = (std::vector<int> *)p; }",
+            // ISO C++ [class.mem] empty ; after inline ctor/dtor
+            "struct Foo { Foo() {}; virtual ~Foo() {}; void bar() {}; ; };",
+            // Class-scope array typedef (known & headerless base type)
+            "typedef unsigned int uint32_t; struct S { typedef uint32_t d[5]; typedef int m[2][3]; typedef char u[]; };",
+            "struct Headerless { typedef uint32_t d[5]; typedef MyWord *p[4]; typedef Byte buf[NS::SIZE * 2]; };",
+            // Trailing C++11/GNU attribute after override/final
+            "struct Derived : Base { void f() override [[noreturn]]; void g() final [[nodiscard]] {} void h() override final [[noreturn]]; void k() final override [[deprecated(\"x\")]]; void m() override __attribute__((noreturn)); };",
+            // Precedence / Choice-0 preservation: parenthesized template-id comparisons and typedef [[attr]]
+            "int f(int a, int b, int c) { return (a < b) && (b > c); }",
+            "typedef int attr_alias [[deprecated(\"old\")]];",
+        ];
+        for src in valid {
+            let tree = parse(src);
+            assert!(
+                !tree.root().has_error(),
+                "expected clean C++ parse for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+
+        // Verify C-style template-id cast produces a c_style_cast_expression node
+        let cast_src = "void f(void *p) { auto *x = (HttpResponseData<SSL> *)p; }";
+        let cast_tree = parse(cast_src);
+        let mut kinds = Vec::new();
+        collect_kinds(cast_tree.root(), &mut kinds);
+        assert!(
+            kinds.iter().any(|k| k == "c_style_cast_expression"),
+            "missing c_style_cast_expression in {kinds:?}"
+        );
+
+        let invalid = [
+            "enum Bad { A,, B };",
+            "enum Bad { A [[deprecated(]] };",
+            "void f(void *p) { auto *x = (HttpResponseData<SSL> *) ; }",
+            "void f(void *p) { auto *x = (HttpResponseData<SSL> * p; }",
+            "struct S { typedef uint32_t d[5; };",
+            "struct S { typedef uint32_t d[[a, b]; };",
+            "struct D : Base { void f() override [[noreturn; };",
+            "struct D : Base { void f() override final override; };",
+            "struct D : Base { virtual ~D() { };",
+        ];
+        for src in invalid {
+            let tree = parse(src);
+            assert!(
+                tree.root().has_error(),
+                "expected C++ syntax error for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
     }
 }

@@ -2085,6 +2085,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     }
     g.production(for_intro, [for_separator]);
     g.production(for_intro, [spacing, for_afterspace]);
+    // POSIX §2.9.4.2 allows omitting `;` / newline when `in` is omitted (`for name do ... done`).
+    g.production(for_afterspace, []);
     g.production(for_afterspace, [for_separator]);
     g.production(for_afterspace, [in_kw, for_words, for_separator]);
     g.production(for_words, []);
@@ -2424,6 +2426,40 @@ mod tests {
             "double_quoted_string",
         ] {
             assert!(names.iter().any(|s| s.as_ref() == name));
+        }
+    }
+
+    #[test]
+    fn for_without_in_allows_omitting_separator_before_do() {
+        let language = ironoak::Language::from_grammar(tables()).expect("valid Bash grammar");
+        let mut parser = ironoak::Parser::new(language);
+        for source in [
+            "for arg do echo \"$arg\"; done\n",
+            "for arg do\n  echo \"$arg\"\ndone\n",
+            "for arg; do echo \"$arg\"; done\n",
+            "for arg\ndo echo \"$arg\"; done\n",
+            "for arg in a b; do echo \"$arg\"; done\n",
+            "select opt do echo \"$opt\"; done\n",
+        ] {
+            let tree = parser.parse(source).expect("parse Bash");
+            assert!(
+                !tree.root().has_error(),
+                "expected valid Bash for {source:?}: {}",
+                tree.sexp()
+            );
+        }
+        for source in [
+            "for arg in a b do echo \"$arg\"; done\n",
+            "for do echo hi; done\n",
+            "for argdo echo hi; done\n",
+            "for arg do echo missing\n",
+        ] {
+            let tree = parser.parse(source).expect("parse malformed Bash");
+            assert!(
+                tree.root().has_error(),
+                "expected syntax error for {source:?}: {}",
+                tree.sexp()
+            );
         }
     }
 }

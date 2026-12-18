@@ -14,5 +14,4 @@ const shorthand = { is };
 const { is } = source;
 function unsupported(is: Item) {}
 type Unsupported = is;
-const unsupported = { is<T>(value: T): T { return value; } };
 class Unsupported { is; }

@@ -55,6 +55,7 @@ dependencies = [
 name = "ironoak-bash"
 version = "0.1.0"
 dependencies = [
+ "ironoak",
  "ironoak-abi",
  "ironoak-grammar",
 ]
@@ -71,6 +72,7 @@ dependencies = [
 name = "ironoak-c"
 version = "0.1.0"
 dependencies = [
+ "ironoak",
  "ironoak-abi",
  "ironoak-grammar",
  "regex-syntax",
@@ -146,6 +148,7 @@ dependencies = [
 name = "ironoak-hcl"
 version = "0.1.0"
 dependencies = [
+ "ironoak",
  "ironoak-abi",
  "ironoak-grammar",
 ]
@@ -169,6 +172,7 @@ dependencies = [
 name = "ironoak-html"
 version = "0.1.0"
 dependencies = [
+ "ironoak",
  "ironoak-abi",
  "ironoak-grammar",
 ]
@@ -233,6 +237,7 @@ dependencies = [
 name = "ironoak-php"
 version = "0.1.0"
 dependencies = [
+ "ironoak",
  "ironoak-abi",
  "ironoak-grammar",
 ]
@@ -265,6 +270,7 @@ dependencies = [
 name = "ironoak-ruby"
 version = "0.1.0"
 dependencies = [
+ "ironoak",
  "ironoak-abi",
  "ironoak-grammar",
 ]
@@ -281,6 +287,7 @@ dependencies = [
 name = "ironoak-rust"
 version = "0.1.0"
 dependencies = [
+ "ironoak",
  "ironoak-abi",
  "ironoak-grammar",
 ]
@@ -297,6 +304,7 @@ dependencies = [
 name = "ironoak-sql"
 version = "0.1.0"
 dependencies = [
+ "ironoak",
  "ironoak-abi",
  "ironoak-grammar",
 ]
@@ -345,6 +353,7 @@ dependencies = [
 name = "ironoak-typescript"
 version = "0.1.0"
 dependencies = [
+ "ironoak",
  "ironoak-abi",
  "ironoak-grammar",
 ]

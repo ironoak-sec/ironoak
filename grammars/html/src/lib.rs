@@ -48,9 +48,17 @@ fn build() -> OwnedGrammar {
         Regex::sequence([comment_dash.clone(), comment_dash, not_bytes(b">-")]),
     ])
     .zero_or_more();
+    let html_comment =
+        Regex::sequence([Regex::literal("<!--"), comment_body, Regex::literal("-->")]);
+    // WHATWG §13.2.5.41 bogus comment state (`<?...>`).
+    let bogus_comment = Regex::sequence([
+        Regex::literal("<?"),
+        not_bytes(b">").zero_or_more(),
+        Regex::byte(b'>'),
+    ]);
     let comment = g.terminal(
         "comment",
-        Regex::sequence([Regex::literal("<!--"), comment_body, Regex::literal("-->")]),
+        Regex::choice([html_comment, bogus_comment]),
         true,
     );
     let script_open = token(
@@ -463,6 +471,42 @@ mod tests {
                 flags[index] & ironoak_abi::SYMBOL_NAMED,
                 0,
                 "unnamed {name}",
+            );
+        }
+    }
+
+    #[test]
+    fn bogus_comments_parse_as_comments_and_keep_strict_errors() {
+        let language = ironoak::Language::from_grammar(tables()).expect("valid HTML grammar");
+        let mut parser = ironoak::Parser::new(language);
+        for (source, expected_comment) in [
+            (
+                "<?xml version=\"1.0\"?><div>ok</div>\n",
+                "<?xml version=\"1.0\"?>",
+            ),
+            ("<?><div>ok</div>\n", "<?>"),
+            ("<?pi foo bar ?>\n", "<?pi foo bar ?>"),
+            ("<?php echo 1; ?>\n", "<?php echo 1; ?>"),
+            ("<!-- normal -->\n", "<!-- normal -->"),
+        ] {
+            let tree = parser.parse(source).expect("parse HTML");
+            assert!(
+                !tree.root().has_error(),
+                "expected valid HTML for {source:?}: {}",
+                tree.sexp()
+            );
+            let comments: Vec<_> = tree
+                .query_kind("comment")
+                .map(|n| std::str::from_utf8(n.text()).unwrap())
+                .collect();
+            assert_eq!(comments, vec![expected_comment], "for {source:?}");
+        }
+        for source in ["<?unterminated", "<!DOCTYPE>", "<!-- open", "<"] {
+            let tree = parser.parse(source).expect("parse malformed HTML");
+            assert!(
+                tree.root().has_error(),
+                "expected syntax error for {source:?}: {}",
+                tree.sexp()
             );
         }
     }

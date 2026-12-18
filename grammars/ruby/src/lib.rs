@@ -2101,6 +2101,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     let body_opt = g.nonterminal("_body_opt", false);
     let body_items = g.nonterminal("_body_items", false);
     let body_item = g.nonterminal("_body_item", false);
+    let block_if_expr = g.nonterminal("_block_if_expression", false);
+    let block_unless_expr = g.nonterminal("_block_unless_expression", false);
+    let block_while_expr = g.nonterminal("_block_while_expression", false);
+    let block_until_expr = g.nonterminal("_block_until_expression", false);
 
     let module_definition = g.nonterminal("module_definition", true);
     let class_definition = g.nonterminal("class_definition", true);
@@ -2177,11 +2181,24 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(do_block, [kw_do, body_opt, kw_end]);
 
     // Bracket-delimited constructs (strictly matched!)
+    // Because `{` uses MODE_OPEN to preserve heredoc frames across `{ <<~EOF }`, the first token
+    // inside `{ ... }` may be lexed in `expr_end_sp`, emitting `*_mod` for leading compound keywords.
+    // A leading `if`/`unless`/`while`/`until` right after `{` is always a prefix compound expression.
     g.production(parenthesized, [lparen, body_opt, rparen]);
     g.production(parenthesized, [dot_lparen, body_opt, rparen]);
     g.production(array, [lbracket, body_opt, rbracket]);
     g.production(block_or_hash, [lbrace, body_opt, rbrace]);
     g.production(block_or_hash, [empty_braces]);
+    for (nt, kw) in [
+        (block_if_expr, kw_if_mod),
+        (block_unless_expr, kw_unless_mod),
+        (block_while_expr, kw_while_mod),
+        (block_until_expr, kw_until_mod),
+    ] {
+        g.production(nt, [kw, body_opt, kw_end]);
+        g.production(block_or_hash, [lbrace, nt, rbrace]);
+        g.production(block_or_hash, [lbrace, nt, body_items, rbrace]);
+    }
 
     // Interpolation `#{...}`
     g.production(interpolation, [hd_interp_open, body_opt, rbrace]);
@@ -2312,11 +2329,6 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         kw_loop_do,
         kw_rescue,
         kw_ensure,
-        kw_if_mod,
-        kw_unless_mod,
-        kw_while_mod,
-        kw_until_mod,
-        kw_rescue_mod,
         kw_return,
         kw_yield,
         kw_break,
@@ -2367,6 +2379,17 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     ] {
         g.production(body_item, [tok]);
     }
+    // Postfix modifier keywords can only follow a preceding body item, keeping leading `{ until ... }`
+    // unambiguous while preserving the exact `_body_item` CST spine for non-modifier tokens.
+    for tok in [
+        kw_if_mod,
+        kw_unless_mod,
+        kw_while_mod,
+        kw_until_mod,
+        kw_rescue_mod,
+    ] {
+        g.production(body_items, [body_items, tok]);
+    }
 
     g.start(program);
     g.compile()
@@ -2382,5 +2405,45 @@ mod tests {
         assert_eq!(compiled.as_abi().abi_version, ironoak_abi::MODE_ABI_VERSION);
         assert!(compiled.as_abi().state_count > 0);
         assert!(compiled.as_abi().lexer_state_count > 0);
+    }
+
+    #[test]
+    fn brace_blocks_parse_leading_inline_loops_and_conditionals() {
+        let language = ironoak::Language::from_grammar(tables()).expect("valid Ruby grammar");
+        let mut parser = ironoak::Parser::new(language);
+        for source in [
+            "{ until stop; sleep 0.05; end }\n",
+            "t = Thread.new { until stop; sleep 0.05; end }\n",
+            "t = Thread.new { while running; sleep 0.05; end }\n",
+            "t = Thread.new { if ok; 1; else; 2; end }\n",
+            "t = Thread.new { unless ok; 1; end }\n",
+            "t = Thread.new { until stop; sleep 0.05; end; done }\n",
+            "t = Thread.new { x until stop }\n",
+            "x = { a: 1 } until stop\n",
+            "let(:src) { <<~RUBY }\n  puts 'hi'\nRUBY\n",
+            "s = \"#{ foo { a: 1 } }\"\n",
+            "h = { until: 1, while: 2 }\n",
+            "return until stop\n",
+        ] {
+            let tree = parser.parse(source).expect("parse Ruby");
+            assert!(
+                !tree.root().has_error(),
+                "expected valid Ruby for {source:?}: {}",
+                tree.sexp()
+            );
+        }
+        for source in [
+            "t = Thread.new { until stop; sleep 0.05 }\n",
+            "t = Thread.new { while running; sleep 0.05 }\n",
+            "t = Thread.new { if ok; 1 }\n",
+            "t = Thread.new { until stop; sleep 0.05; end\n",
+        ] {
+            let tree = parser.parse(source).expect("parse malformed Ruby");
+            assert!(
+                tree.root().has_error(),
+                "expected syntax error for {source:?}: {}",
+                tree.sexp()
+            );
+        }
     }
 }

@@ -5,11 +5,6 @@
 /* Malformed: missing compact alias target. */ type Bad<T>=;
 /* Malformed: missing alias semicolon. */ type Bad<T> = T
 /* Malformed: missing alias parameter comma. */ type Bad<T U> = T;
-/* Valid Rust attribute tokens; unsupported missing metadata value. */ #[helper(value =)] fn limit() {}
-/* Valid Rust attribute tokens; unsupported metadata path suffix. */ #[helper(value = app::)] fn limit() {}
-/* Valid Rust attribute tokens; unsupported nonunit tuple value. */ #[helper(value = (1,))] fn limit() {}
-/* Valid Rust attribute tokens; unsupported path call value. */ #[helper(value = AppState())] fn limit() {}
-/* Valid Rust attribute tokens; unsupported nested unit tuple value. */ #[helper(value = ((),))] fn limit() {}
 /* Malformed: missing metadata parenthesis. */ #[helper(value = ()] fn bad() {}
 /* Malformed: missing attribute bracket. */ #[helper(value = ()) fn bad() {}
 /* Malformed: empty tuple field before comma. */ struct Bad(,);

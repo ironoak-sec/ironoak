@@ -20,6 +20,4 @@
 /* Malformed: missing async generic constraint */ const invalid = async <T extends>(value: T) => value;
 /* ValidTS unsupported: optional untyped computed initializer */ class Unsupported { [key]? = value; }
 /* ValidTS unsupported: optional untyped contextual initializer */ class Unsupported { type? = value; }
-/* ValidTS unsupported: optional declared computed field */ class Unsupported { declare [key]?: Item; }
-/* ValidTS unsupported: optional declared contextual field */ class Unsupported { declare type?: Item; }
 /* Malformed: missing array parameter type */ const invalid = async <T>([value]:) => value;

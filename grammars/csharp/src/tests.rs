@@ -504,3 +504,294 @@ fn modern_csharp_framework_parity_constructs_parse_cleanly() {
         assert_eq!(tree.root().text(), malformed.as_bytes());
     }
 }
+
+#[test]
+fn conditional_preprocessor_headers_and_dapper_corpus() {
+    let mut parser = parser();
+
+    for valid in [
+        // Alternative method headers (#if/#else/#endif and #if/#elif/#else/#endif).
+        "class C {\n#if NET6_0\npublic void Foo()\n#else\npublic int Foo()\n#endif\n{ }\n}\n",
+        "class C {\n#if A\npublic void Foo(int x)\n#elif B\npublic void Foo(long x)\n#else\npublic void Foo(string x)\n#endif\n{ }\n}\n",
+        "class C {\n#if NET6_0\npublic async Task<int> Foo<T>(T x) where T : class\n#else\npublic Task<int> Foo<T>(T x)\n#endif\n{ return Task.FromResult(0); }\n}\n",
+        "class C {\n#if NET6_0\npublic int Foo() =>\n#else\npublic long Foo() =>\n#endif\n1;\n}\n",
+        // Alternative member body (#if ... => expr; #else => expr; #endif).
+        "class C {\ninternal static bool IsOk(int x)\n#if NET6_0_OR_GREATER\n=> x > 0;\n#else\n=> false;\n#endif\n}\n",
+        // Alternative constructor and property headers.
+        "class C {\n#if NET6_0\npublic C(int x) : base(x)\n#else\npublic C(int x)\n#endif\n{ }\n}\n",
+        "class C {\n#if NET6_0\npublic required string Name\n#else\npublic string Name\n#endif\n{ get; set; }\n}\n",
+        // Alternative class, struct, interface, record, nested type, and namespace headers.
+        "#if NET6_0\npublic class Foo : BaseA\n#else\npublic class Foo : BaseB\n#endif\n{ }\n",
+        "#if A\npublic sealed record Item(int Id)\n#elif B\npublic record struct Item(int Id)\n#else\npublic struct Item\n#endif\n{ }\n",
+        "class Outer {\n#if NET6_0\nprivate class Inner : BaseA\n#else\nprivate class Inner : BaseB\n#endif\n{ }\n}\n",
+        "#if NET6_0\nnamespace A.B\n#else\nnamespace C.D\n#endif\n{ class E {} }\n",
+        // Nested #if inside alternative header.
+        "class C {\n#if A\n#if B\npublic void Foo()\n#else\npublic int Foo()\n#endif\n#else\npublic long Foo()\n#endif\n{ }\n}\n",
+        // Directive spacing, #if(COND), #if!COND, and unrelated skipped directives.
+        "#define FOO\n#nullable enable\n#pragma warning disable CS0168\n#region Demo\n  #  if(NET6_0)\npublic class Foo\n  #else // legacy\npublic class Bar\n  #endif // NET6_0\n{ }\n#endregion\n",
+        "#if!NET472\nclass C {}\n#endif\n",
+        // Conditional attributes, statements, `else if`, additive terms, and dictionary entries.
+        "class C {\n#if DEBUG\n[Obsolete(\"old\")]\n#endif\npublic int P { get; set; }\n}\n",
+        "class C { void M(bool a, bool b) {\n#if A\nif (a)\n#else\nif (b)\n#endif\n{ return; }\n} }\n",
+        "class C { void M(bool a, bool b) { if (a) { } \n#if B\nelse if (b) { }\n#endif\nelse { } } }\n",
+        "class C { void M(bool a) { if (a) { }\n#if B\nvar x = 1;\n#endif\n} }\n",
+        "class C { void M() { var n = 41\n#if NET6_0_OR_GREATER\n+ 4\n#endif\n; var d = new Dictionary<int, int> { [1] = 1,\n#if NET6_0_OR_GREATER\n[2] = 2,\n#endif\n}; } }\n",
+        // Ordinary #if wrapping empty section and unrelated #ifdef-like line skipped.
+        "#if EMPTY\n#endif\nclass C {}\n",
+    ] {
+        let tree = parser.parse(valid).expect("parse #if fixture");
+        assert!(
+            !tree.root().has_error(),
+            "expected clean parse for:\n{valid}\nsexp:\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.root().text(), valid.as_bytes());
+    }
+
+    // Dangling else must still bind to the innermost `if`.
+    let dangling = "class C { void M(bool a, bool b) { if (a) if (b) Foo(); else Bar(); } }";
+    let dangling_tree = parser.parse(dangling).unwrap();
+    assert!(
+        !dangling_tree.root().has_error(),
+        "{}",
+        dangling_tree.sexp()
+    );
+    let inner_if = "if (b) Foo(); else Bar();";
+    let start = dangling.find(inner_if).unwrap();
+    let node = dangling_tree
+        .root()
+        .descendant_for_byte_range(start, start + inner_if.len());
+    assert_eq!(node.kind(), "if_statement");
+    assert_eq!(node.text(), inner_if.as_bytes());
+
+    // Malformed preprocessor conditional structures must produce parse errors.
+    for invalid in [
+        "#if NET6_0\nclass C {}\n",
+        "class C {\n#if A\npublic void Foo()\n#else\npublic int Foo()\n{ }\n}\n",
+        "class C {\n#if A\npublic void Foo()\n#else\npublic int Foo()\n#elif B\npublic long Foo()\n#endif\n{ }\n}\n",
+        "class C {\n#if A\npublic void Foo()\n#else\npublic int Foo()\n#else\npublic long Foo()\n#endif\n{ }\n}\n",
+        "#else\nclass C {}\n#endif\n",
+        "#elif FOO\nclass C {}\n#endif\n",
+        "class C {}\n#endif\n",
+    ] {
+        let tree = parser.parse(invalid).expect("error recovery returns tree");
+        assert!(
+            tree.root().has_error(),
+            "expected syntax error for:\n{invalid}\nsexp:\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.root().text(), invalid.as_bytes());
+    }
+
+    // Full upstream Dapper corpus (including SqlMapper.cs with #if/#else expression bodies,
+    // conditional `else if`, conditional additive terms, and conditional initializer entries).
+    let sql_mapper = include_str!("../../../dataset/csharp/upstream/dapper/Dapper/SqlMapper.cs");
+    let tree = parser.parse(sql_mapper).expect("parse SqlMapper.cs");
+    assert!(
+        !tree.root().has_error(),
+        "SqlMapper.cs had {} errors",
+        tree.statistics().errors
+    );
+    assert_eq!(tree.root().text(), sql_mapper.as_bytes());
+}
+
+#[test]
+fn ternary_nullable_relational_and_interpolated_disambiguation() {
+    let mut parser = parser();
+
+    for valid in [
+        "class C { void M(int length, int a, int b) { int max = length < 0 ? a : b; } }",
+        "class C { string M(bool isRidMatch, string a, string b) => isRidMatch ? $\"{a}\" : b; }",
+        "class C { string M(bool isRidMatch, string a, string b) { var s = isRidMatch ? $\"rid:{a}\" : b; return s; } }",
+        "class C { string M(bool isRidMatch, bool f, string a, string b) => isRidMatch ? $\"{(f ? a : b)}\" : b; }",
+        "class C { string M(bool isRidMatch, string a, string b) => isRidMatch ? $\"{a ?? \"x\"}\" : b; }",
+        "class C { string M(bool isRidMatch, int a, string b) => isRidMatch ? $\"{a:X}\" : b; }",
+        "class C { void M(int a, int b, int c, int d) { var ok = a < b && c > d; } }",
+        "class C { void M() { int? x = null; string? s = null; List<int>? list = null; } }",
+        "class C { int M(object o, int a, int b) => o is int? ? a : b; }",
+        "class C { int M(object o, int a, int b) => o is List<int>? ? a : b; }",
+        "class C { void M(bool f, int length, int a, int b, int c) { var x = f ? length < 0 ? a : b : c; } }",
+        "class C { string? M(int length, string? a, string b) => length < 0 ? a : b; }",
+        "class C { void M(bool isRidMatch, string a, string b) { Log(isRidMatch ? $\"{a}\" : b); } }",
+    ] {
+        let tree = parser.parse(valid).expect("parse ternary fixture");
+        assert!(
+            !tree.root().has_error(),
+            "expected clean parse for:\n{valid}\nsexp:\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.root().text(), valid.as_bytes());
+    }
+
+    // Verify AST disambiguation (conditional_expression vs nullable_type vs relational_expression).
+    let interp_src =
+        "class C { string M(bool isRidMatch, string a, string b) => isRidMatch ? $\"{a}\" : b; }";
+    let interp_tree = parser.parse(interp_src).unwrap();
+    let ternary_text = "isRidMatch ? $\"{a}\" : b";
+    let start = interp_src.find(ternary_text).unwrap();
+    let node = interp_tree
+        .root()
+        .descendant_for_byte_range(start, start + ternary_text.len());
+    assert_eq!(node.kind(), "conditional_expression");
+    assert!(!interp_tree.sexp().contains("nullable_type"));
+
+    let nullable_src = "class C { void M() { int? x = null; } }";
+    let nullable_tree = parser.parse(nullable_src).unwrap();
+    let null_ty_text = "int?";
+    let nt_start = nullable_src.find(null_ty_text).unwrap();
+    let nt_node = nullable_tree
+        .root()
+        .descendant_for_byte_range(nt_start, nt_start + null_ty_text.len());
+    assert_eq!(nt_node.kind(), "nullable_type");
+    assert_eq!(nt_node.text(), null_ty_text.as_bytes());
+    let null_val_start = nullable_src.find("null").unwrap();
+    let null_val_node = nullable_tree
+        .root()
+        .descendant_for_byte_range(null_val_start, null_val_start + 4);
+    assert_eq!(null_val_node.kind(), "null");
+    assert!(
+        !nullable_tree.sexp().contains("(\"?\") (expression"),
+        "nullable `?` misparsed as ternary: {}",
+        nullable_tree.sexp()
+    );
+
+    let rel_src = "class C { void M(int a, int b, int c, int d) { var ok = a < b && c > d; } }";
+    let rel_tree = parser.parse(rel_src).unwrap();
+    assert!(rel_tree.sexp().contains("relational_expression"));
+    assert!(rel_tree.sexp().contains("logical_and_expression"));
+    assert!(!rel_tree.sexp().contains("type_arguments"));
+
+    let lt_tern_src =
+        "class C { void M(int length, int a, int b) { var x = length < 0 ? a : b; } }";
+    let lt_tern_tree = parser.parse(lt_tern_src).unwrap();
+    let lt_tern_text = "length < 0 ? a : b";
+    let start = lt_tern_src.find(lt_tern_text).unwrap();
+    let node = lt_tern_tree
+        .root()
+        .descendant_for_byte_range(start, start + lt_tern_text.len());
+    assert_eq!(node.kind(), "conditional_expression");
+    assert!(lt_tern_tree.sexp().contains("relational_expression"));
+    assert!(!lt_tern_tree.sexp().contains("type_arguments"));
+
+    for invalid in [
+        "class C { void M(bool a, int b) { var x = a ? b; } }",
+        "class C { void M(bool a, int b) { var x = a ? b : ; } }",
+        "class C { void M() { int? = null; } }",
+        "class C { void M(int a, int b) { var x = a < ? b : a; } }",
+    ] {
+        let tree = parser.parse(invalid).expect("error recovery returns tree");
+        assert!(
+            tree.root().has_error(),
+            "expected syntax error for:\n{invalid}\nsexp:\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.root().text(), invalid.as_bytes());
+    }
+}
+
+#[test]
+fn contextual_not_pattern_designation_and_negated_patterns() {
+    let mut parser = parser();
+
+    for valid in [
+        "class C { void M(object x) { if (x is { } not) { _ = not; } } }",
+        "class C { void M(object x) { if (x is { } not) { not.ToString(); var s = not?.ToString(); } } }",
+        "class C { void M(object x) { if (x is string not) { _ = not; } } }",
+        "class C { void M(object x) { if (x is { Length: > 0 } not) { _ = not; } } }",
+        "class C { void M(object x) { if (x is (1, 2) not) { _ = not; } } }",
+        "class C { void M(int[] x) { if (x is [1, ..] not) { _ = not; } } }",
+        "class C { void M(object? x) { if (x is not null) { } } }",
+        "class C { void M(object? x) { if (x is not string s) { } } }",
+        "class C { void M(object? x) { if (x is not Foo x2) { } } }",
+        "class C { void M(object? x) { if (x is not { } not) { _ = not; } } }",
+        "class C { void M(object? x) { if (x is { } not and not null) { _ = not; } } }",
+        "class C { void M() { var not = 1; var y = not + 2; Use(not); } }",
+        "class C { object? M(object x) { return x switch { { } not => not, _ => null }; } }",
+        "class C { object? M(object x) { switch (x) { case { } not: return not; default: return null; } } }",
+    ] {
+        let tree = parser.parse(valid).expect("parse contextual not fixture");
+        assert!(
+            !tree.root().has_error(),
+            "expected clean parse for:\n{valid}\nsexp:\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.root().text(), valid.as_bytes());
+    }
+
+    // `is not null` and `is not string s` must remain negated patterns, not variable designations.
+    for negated in [
+        "class C { void M(object? x) { if (x is not null) { } } }",
+        "class C { void M(object? x) { if (x is not string s) { } } }",
+    ] {
+        let tree = parser.parse(negated).unwrap();
+        assert!(!tree.root().has_error());
+        assert!(
+            tree.sexp().contains("(not) ("),
+            "expected negated pattern `not`: {}",
+            tree.sexp()
+        );
+    }
+
+    for invalid in [
+        "class C { void M(object x) { if (x is not) { } } }",
+        "class C { void M(object x) { if (x is { } not not) { } } }",
+        "class C { void M(object x) { if (x is not and null) { } } }",
+    ] {
+        let tree = parser.parse(invalid).expect("error recovery returns tree");
+        assert!(
+            tree.root().has_error(),
+            "expected syntax error for:\n{invalid}\nsexp:\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.root().text(), invalid.as_bytes());
+    }
+}
+
+#[test]
+fn switch_default_label_and_linq_select_expressions() {
+    let mut parser = parser();
+
+    for valid in [
+        // Switch `default:` after `case ...: return;` variants.
+        "class C { void M(int x) { switch (x) { case 1: return; default: break; } } }",
+        "class C { int M(int x) { switch (x) { case 1: return 1; case 2: return 2; default: return 3; } } }",
+        "class C { void M(int x) { switch (x) { case 1: return; case 2: return; default: break; case 3: return; } } }",
+        "class C { int M(int x) { switch (x) { case 1: return default; default: return default(int); } } }",
+        "class C { void M(int x) { switch (x) { case 1: return; default: } } }",
+        "class C { void M(int x) { switch (x) { default: break; } } }",
+        // LINQ `select` with `as`, `is`, nullable, generic, relational, and ternary expressions.
+        "class C { void M(IEnumerable<object> items) { var q = from item in items select item as IDisposable; } }",
+        "class C { void M(IEnumerable<object> items) { var q = from item in items select item as IDisposable?; } }",
+        "class C { void M(IEnumerable<object> items) { var q = from item in items select item is IDisposable; } }",
+        "class C { void M(IEnumerable<object> items) { var q = from item in items select item is not null; } }",
+        "class C { void M(IEnumerable<int> items) { var q = from item in items select item < 5; } }",
+        "class C { void M(IEnumerable<object> items) { var q = from item in items select item as IDisposable into d where d != null select d; } }",
+        "class C { void M(IEnumerable<object> items) { var q = from item in items select (item as IDisposable)?.ToString(); } }",
+        "class C { void M(IEnumerable<object> items) { var q = from item in items select item is IDisposable ? item as IDisposable : null; } }",
+        "class C { void M(IEnumerable<object> items) { var q = from item in items select item as List<int>; } }",
+    ] {
+        let tree = parser.parse(valid).expect("parse switch/LINQ fixture");
+        assert!(
+            !tree.root().has_error(),
+            "expected clean parse for:\n{valid}\nsexp:\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.root().text(), valid.as_bytes());
+    }
+
+    for invalid in [
+        "class C { void M(int x) { switch (x) { case 1: return; default break; } } }",
+        "class C { void M(int x) { switch (x) { default: return; case: break; } } }",
+        "class C { void M(IEnumerable<object> items) { var q = from item in items select item as; } }",
+        "class C { void M(IEnumerable<object> items) { var q = from item in items select; } }",
+        "class C { void M(IEnumerable<object> items) { var q = from item in items select item select item; } }",
+    ] {
+        let tree = parser.parse(invalid).expect("error recovery returns tree");
+        assert!(
+            tree.root().has_error(),
+            "expected syntax error for:\n{invalid}\nsexp:\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.root().text(), invalid.as_bytes());
+    }
+}

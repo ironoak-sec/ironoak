@@ -11,10 +11,4 @@ class BadArray { @Field declare value: Item[; }
 class MissingBrace { @Field declare value: Item;
 class BadFunction { @Field declare value: (item: Item) => ; }
 class Initialized { @Field declare value: Item = source; }
-class Optional { @Field declare value?: Item; }
 class Definite { @Field declare value!: Item; }
-class Computed { @Field declare [key]: Item; }
-class Contextual { @Field declare type: Item; }
-class Untyped { @Field declare value; }
-class NoSemicolon { @Field declare value: Item }
-class Quoted { @Field declare "value": Item; }

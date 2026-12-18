@@ -36,6 +36,7 @@ pub fn mode_grammar() -> &'static ModeGrammar {
 
 fn build() -> OwnedGrammar {
     let mut g = GrammarBuilder::new();
+    g.merge_compatible_states(true);
     g.limits(Limits {
         max_nfa_states: 65_536,
         max_dfa_states: 16_384,
@@ -166,6 +167,11 @@ fn build() -> OwnedGrammar {
     let kgoto = token(&mut g, "goto", Regex::literal("goto"));
     let ksizeof = token(&mut g, "sizeof", Regex::literal("sizeof"));
     let k_generic = token(&mut g, "_Generic", Regex::literal("_Generic"));
+    let k_builtin_available = token(
+        &mut g,
+        "__builtin_available",
+        Regex::literal("__builtin_available"),
+    );
     let k_extension = token(&mut g, "__extension__", Regex::literal("__extension__"));
     let k_attribute = token(
         &mut g,
@@ -303,10 +309,46 @@ fn build() -> OwnedGrammar {
     g.set_token_modes(id, &[LexerMode::DEFAULT]);
     g.set_token_modes(pp_id, &[directive_mode]);
     for word_token in [
-        ktypedef, kstatic, kextern, kinline, kregister, kauto, kconst, kvolatile, krestrict,
-        kstruct, kenum, kunion, kreturn, kif, kelse, kwhile, kdo, kfor, kswitch, kcase, kdefault,
-        kbreak, kcontinue, kgoto, ksizeof, kvoid, kchar, kshort, kint, klong, kfloat, kdouble,
-        ksigned, kunsigned, k_bool, ktrue, kfalse, knull, k_generic,
+        ktypedef,
+        kstatic,
+        kextern,
+        kinline,
+        kregister,
+        kauto,
+        kconst,
+        kvolatile,
+        krestrict,
+        kstruct,
+        kenum,
+        kunion,
+        kreturn,
+        kif,
+        kelse,
+        kwhile,
+        kdo,
+        kfor,
+        kswitch,
+        kcase,
+        kdefault,
+        kbreak,
+        kcontinue,
+        kgoto,
+        ksizeof,
+        kvoid,
+        kchar,
+        kshort,
+        kint,
+        klong,
+        kfloat,
+        kdouble,
+        ksigned,
+        kunsigned,
+        k_bool,
+        ktrue,
+        kfalse,
+        knull,
+        k_generic,
+        k_builtin_available,
     ] {
         g.set_token_modes(word_token, &[LexerMode::DEFAULT]);
     }
@@ -445,6 +487,10 @@ fn build() -> OwnedGrammar {
     let parenthesized_func_decl = g.nonterminal("parenthesized_function_declarator", true);
     let type_name = g.nonterminal("type_descriptor", true);
     let generic_selection = g.nonterminal("generic_selection", true);
+    let builtin_available_expr = g.nonterminal("builtin_available_expression", true);
+    let availability_specs = g.nonterminal("availability_specs", false);
+    let availability_spec = g.nonterminal("availability_spec", false);
+    let availability_version = g.nonterminal("availability_version", false);
     let generic_associations = g.nonterminal("generic_association_list", false);
     let generic_association = g.nonterminal("generic_association", true);
     let params = g.nonterminal("parameter_list", true);
@@ -876,6 +922,7 @@ fn build() -> OwnedGrammar {
         kfalse,
         knull,
         k_generic,
+        k_builtin_available,
         kdefined,
         lp,
         lb,
@@ -1356,6 +1403,16 @@ fn build() -> OwnedGrammar {
         declaration_base,
         [storage, preproc_lines, declaration_type_spec],
     );
+    g.production(
+        declaration_base,
+        [
+            storage,
+            preproc_lines,
+            type_qualifier,
+            preproc_lines,
+            declaration_type_spec,
+        ],
+    );
     g.production(declaration_base, [declaration_type_spec, storage]);
     g.production(declaration_base, [storage, declaration_type_spec, storage]);
     g.production(
@@ -1383,14 +1440,47 @@ fn build() -> OwnedGrammar {
         declaration_base,
         [k_extension, storage, declaration_type_spec],
     );
+    let spec_prefix = g.nonterminal("conditional_specifier_prefix", false);
+    g.production(spec_prefix, [type_qualifier, preproc_lines]);
+    g.production(spec_prefix, [gnu_attribute, preproc_lines]);
+    g.production(spec_prefix, [spec_prefix, type_qualifier, preproc_lines]);
+    g.production(spec_prefix, [spec_prefix, gnu_attribute, preproc_lines]);
+    g.production(
+        spec_prefix,
+        [spec_prefix, unresolved_modifiers, preproc_lines],
+    );
     g.production(declaration_specifiers, [declaration_base]);
+    g.production(declaration_specifiers, [spec_prefix, declaration_base]);
     g.production(
         declaration_specifiers,
-        [gnu_attribute, preproc_lines, declaration_base],
+        [spec_prefix, unresolved_modifiers, declaration_base],
     );
     g.production(
         declaration_specifiers,
         [unresolved_modifiers, declaration_base],
+    );
+    g.production(
+        declaration_specifiers,
+        [
+            unresolved_modifiers,
+            preproc_lines,
+            spec_prefix,
+            declaration_base,
+        ],
+    );
+    g.production(
+        declaration_specifiers,
+        [
+            unresolved_modifiers,
+            preproc_lines,
+            spec_prefix,
+            unresolved_modifiers,
+            declaration_base,
+        ],
+    );
+    g.production(
+        declaration_specifiers,
+        [unresolved_modifiers, preproc_lines, declaration_base],
     );
     g.production(declaration_specifiers, [call_modifier, declaration_base]);
     g.production(declaration_specifiers, [declaration_base, call_modifier]);
@@ -2263,6 +2353,11 @@ fn build() -> OwnedGrammar {
     for operator in [eq, neq, lt, gt, lte, gte] {
         g.production(operator_argument, [operator]);
     }
+    let adjacent_strings = g.nonterminal("adjacent_macro_string", true);
+    g.production(adjacent_strings, [id, id]);
+    g.production(adjacent_strings, [adjacent_strings, id]);
+    g.production(adjacent_strings, [adjacent_strings, string]);
+    g.production(arg_item, [adjacent_strings]);
     g.production(arg_item, [assign_expr]);
     g.production(arg_item, [assign_expr, semi]);
     g.production(arg_item, [operator_argument]);
@@ -2323,6 +2418,7 @@ fn build() -> OwnedGrammar {
             kfalse,
             knull,
             k_generic,
+            k_builtin_available,
             kdefined,
             ksizeof,
             k_asm,
@@ -2387,6 +2483,10 @@ fn build() -> OwnedGrammar {
         for lookahead in [preproc_define_tok, preproc_undef_tok] {
             g.allow_conflict(rule, macro_statement_head_rule, lookahead);
         }
+    }
+    for &(_, lookahead) in &conditional_shift_rules {
+        g.allow_conflict(unresolved_modifier_rule, unresolved_type_rule, lookahead);
+        g.allow_conflict(unresolved_modifier_rule, identifier_expression, lookahead);
     }
     g.allow_conflict(empty_pointer_rule, unresolved_modifier_rule, id);
     g.allow_conflict(declaration_pointer_rule, unresolved_modifier_rule, id);
@@ -2507,6 +2607,9 @@ fn build() -> OwnedGrammar {
     g.allow_conflict(identifier_name_rule, identifier_expression, lp);
     g.allow_conflict(ordinary_name_rule, ordinary_expression, lp);
     g.allow_conflict(identifier_name_rule, unresolved_parameter_type, lp);
+    for lookahead in [id, ordinary_id, type_id] {
+        g.allow_conflict(identifier_name_rule, unresolved_parameter_type, lookahead);
+    }
     for lookahead in [comma, rp] {
         g.allow_conflict(unresolved_parameter_type, old_parameter_name, lookahead);
     }
@@ -2541,6 +2644,19 @@ fn build() -> OwnedGrammar {
     g.production(primary, [kfalse]);
     g.production(primary, [knull]);
     g.production(primary, [generic_selection]);
+    g.production(primary, [builtin_available_expr]);
+    g.production(
+        builtin_available_expr,
+        [k_builtin_available, lp, availability_specs, comma, star, rp],
+    );
+    g.production(availability_specs, [availability_spec]);
+    g.production(
+        availability_specs,
+        [availability_specs, comma, availability_spec],
+    );
+    g.production(availability_spec, [id, availability_version]);
+    g.production(availability_version, [number]);
+    g.production(availability_version, [number, number]);
     g.production(
         generic_selection,
         [k_generic, lp, assign_expr, comma, generic_associations, rp],
@@ -2907,6 +3023,59 @@ mod tests {
                 flags[index] & ironoak_abi::SYMBOL_NAMED,
                 0,
                 "unnamed {name}",
+            );
+        }
+    }
+
+    #[test]
+    fn wave2_c_spec_constructs_positive_and_negative() {
+        let language = ironoak::Language::from_grammar(tables()).expect("load C grammar");
+        let mut parser = ironoak::Parser::new(language);
+
+        let valid = [
+            // ISO C11 §6.10.1 #if/#endif inside declaration-specifier sequences
+            "#if USE_VOLATILE\nvolatile\n#endif\nstruct foo x;\n",
+            "static\n#if USE_VOLATILE\nvolatile\n#endif\nstruct foo x;\n",
+            "const\n#if USE_VOLATILE\nvolatile\n#else\nrestrict\n#endif\nint *p;\n",
+            "void f(void) {\n#if USE_VOLATILE\nvolatile\n#endif\nstruct foo x;\n}\n",
+            // Stacked #if-guarded GNU __attribute__((...)) + attribute macros before function definitions
+            "#if __GNUC__ >= 3\n__attribute__((noinline))\n#endif\n#if USE_COLD\n__attribute__((cold))\n#endif\nMY_EXPORT\nstatic int lzf_compress(const void *in, unsigned int len) { return 0; }\n",
+            "MY_API\n#if USE_ATTR\n__attribute__((unused))\n#endif\nint helper(void) { return 1; }\n",
+            // ISO C11 Phase 6 adjacent macro-identifier string concatenation
+            "int f(void) { return strlen(PREFIX SUFFIX); }\n",
+            "int f(void) { return strlen(A B \"tail\"); }\n",
+            "int f(void) { return strlen(PREFIX \"mid\" SUFFIX); }\n",
+            // Clang __builtin_available
+            "int f(void) { if (__builtin_available(macOS 10.11, *)) return 1; return 0; }\n",
+            "int f(void) { if (__builtin_available(macOS 10.11.2, iOS 12.0, tvOS 13, *)) return 1; return 0; }\n",
+            "int f(void) { return !__builtin_available(macOS 14.0, *); }\n",
+        ];
+        for src in valid {
+            let tree = parser.parse(src).expect("parse C");
+            assert!(
+                !tree.root().has_error(),
+                "expected clean C parse for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+
+        // Verify adjacent macro concatenation does NOT weaken statement/expression syntax
+        let invalid = [
+            "int f(void) { return a b; }\n",
+            "int f(void) { int x = 0 return x; }\n",
+            "int f(void) { if (a b) return 1; return 0; }\n",
+            "int f(void) { if (__builtin_available()) return 1; return 0; }\n",
+            "int f(void) { if (__builtin_available(macOS 10.11)) return 1; return 0; }\n",
+            "int f(void) { if (__builtin_available(macOS, *)) return 1; return 0; }\n",
+            "int f(void) { if (__builtin_available(*)) return 1; return 0; }\n",
+            "int f(void) { return 1 2; }\n",
+        ];
+        for src in invalid {
+            let tree = parser.parse(src).expect("parse C");
+            assert!(
+                tree.root().has_error(),
+                "expected C syntax error for:\n{src}\ngot:\n{}",
+                tree.sexp()
             );
         }
     }

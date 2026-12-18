@@ -31,7 +31,6 @@
 /* Malformed: adjacent computed properties without separator */ type Invalid = { [keys.first]: Item [keys.second]: Item };
 /* ValidTS unsupported: optional untyped field initializer */ class Unsupported { scope? = Scope.DEFAULT; }
 /* ValidTS unsupported: optional untyped async field initializer */ class Unsupported { async? = true; }
-/* ValidTS unsupported: readonly computed type property */ type Unsupported = { readonly [keys.name]: Item };
 /* ValidTS unsupported: arithmetic computed type key */ type Unsupported = { [keys.name + suffix]: Item };
 /* ValidTS unsupported: call computed type key */ type Unsupported = { [keys.name()]: Item };
 /* ValidTS unsupported: indexed computed type key */ type Unsupported = { [keys[name]]: Item };

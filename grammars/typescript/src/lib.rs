@@ -683,6 +683,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
 
     let template_mode = g.lexer_mode("template");
     let template_expression_mode = g.lexer_mode("template_expression");
+    let template_expression_operand_mode = g.lexer_mode("template_expression_operand");
     let regex_mode = g.lexer_mode("regular_expression");
     let regex_class_mode = g.lexer_mode("regular_expression_class");
     for token in [
@@ -711,7 +712,12 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.set_token_modes(regex_start, &[LexerMode::DEFAULT, template_expression_mode]);
     g.set_token_modes(
         template_quote,
-        &[LexerMode::DEFAULT, template_mode, template_expression_mode],
+        &[
+            LexerMode::DEFAULT,
+            template_mode,
+            template_expression_mode,
+            template_expression_operand_mode,
+        ],
     );
     for mode in [LexerMode::DEFAULT, template_expression_mode] {
         g.mode_action(
@@ -736,23 +742,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         template_open,
         ModeAction {
             operation: MODE_PUSH,
-            target: template_expression_mode.id(),
-        },
-    );
-    g.mode_action(
-        template_expression_mode,
-        lb,
-        ModeAction {
-            operation: MODE_OPEN,
-            target: 0,
-        },
-    );
-    g.mode_action(
-        template_expression_mode,
-        rb,
-        ModeAction {
-            operation: MODE_CLOSE,
-            target: 0,
+            target: template_expression_operand_mode.id(),
         },
     );
 
@@ -1263,6 +1253,209 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.prefix_alternative(gte, gt, 1);
     g.prefix_alternative(regex_lit, slash, 1);
 
+    // Template-expression operand mode mirrors JSX expression operand mode so regex literals
+    // like `${a.replace(/=/g, '')}` work while `${a / b / c}` and `${a /= b}` stay division.
+    g.copy_lexer_mode(operand_mode, template_expression_operand_mode);
+    for mode in [template_expression_mode, template_expression_operand_mode] {
+        g.mode_action(
+            mode,
+            lb,
+            ModeAction {
+                operation: MODE_OPEN,
+                target: 0,
+            },
+        );
+        g.mode_action(
+            mode,
+            rb,
+            ModeAction {
+                operation: MODE_CLOSE,
+                target: 0,
+            },
+        );
+    }
+    for token in [
+        assign,
+        plus_assign,
+        minus_assign,
+        multiply_assign,
+        divide_assign,
+        remainder_assign,
+        nullish_assign,
+        or_assign,
+        and_assign,
+        exp_assign,
+        shl_assign,
+        shr_assign,
+        ushr_assign,
+        bit_and_assign,
+        bit_or_assign,
+        bit_xor_assign,
+        lp,
+        ls,
+        comma,
+        semi,
+        colon,
+        arrow,
+        dot,
+        question,
+        and,
+        or,
+        coalesce,
+        plus,
+        minus,
+        star,
+        percent,
+        exp,
+        shl,
+        lt,
+        lte,
+        eq,
+        neq,
+        strict_eq,
+        strict_neq,
+        tilde,
+        type_union,
+        type_intersection,
+        caret,
+        decorator_mark,
+        kif,
+        kelse,
+        kwhile,
+        kfor,
+        kdo,
+        kswitch,
+        kcase,
+        kdefault,
+        ktry,
+        kcatch,
+        kfinally,
+        kwith,
+        ktypeof,
+        kdelete,
+        kin,
+        kinstanceof,
+        kawait,
+        knew,
+        klet,
+        kvar,
+        kfunction,
+        kinterface,
+        kenum,
+        kexport,
+        kimport,
+        kextends,
+        kimplements,
+        kreturn,
+        kthrow,
+        kbreak,
+        kcontinue,
+        kyield,
+    ] {
+        g.mode_action(
+            template_expression_mode,
+            token,
+            ModeAction {
+                operation: MODE_SWITCH,
+                target: template_expression_operand_mode.id(),
+            },
+        );
+        if token != divide_assign {
+            g.mode_action(
+                template_expression_operand_mode,
+                token,
+                ModeAction {
+                    operation: MODE_STAY,
+                    target: 0,
+                },
+            );
+        }
+    }
+    g.mode_action(
+        template_expression_mode,
+        qdot,
+        ModeAction {
+            operation: MODE_SWITCH,
+            target: template_expression_operand_mode.id(),
+        }
+        .with_prefix(2),
+    );
+    g.mode_action(
+        template_expression_operand_mode,
+        qdot,
+        ModeAction {
+            operation: MODE_STAY,
+            target: 0,
+        }
+        .with_prefix(2),
+    );
+    for token in [
+        kof,
+        ktype,
+        kmeta,
+        kfrom,
+        as_token,
+        kdeclare,
+        kabstract,
+        kstatic,
+        kpublic,
+        kprivate,
+        kprotected,
+        kreadonly,
+        koverride,
+        kunique,
+        kout,
+        kvoid,
+        kconst,
+        ktrue,
+        kfalse,
+        knull,
+        kasync,
+        kdebugger,
+        knamespace,
+        kmodule,
+        kusing,
+        kkeyof,
+        kis,
+        kget,
+        kset,
+        rp,
+        rs,
+        not,
+        inc,
+        dec,
+        asserts_token,
+        infer_token,
+        satisfies_token,
+        identifier_token,
+        private_identifier,
+        number,
+        string,
+    ] {
+        g.mode_action(
+            template_expression_operand_mode,
+            token,
+            ModeAction {
+                operation: MODE_SWITCH,
+                target: template_expression_mode.id(),
+            },
+        );
+    }
+    for (token, child_mode) in [
+        (template_quote, template_mode),
+        (regex_start, regex_mode),
+        (general_regex_start, regex_first_mode),
+    ] {
+        g.mode_action(
+            template_expression_operand_mode,
+            token,
+            ModeAction {
+                operation: MODE_ENTER,
+                target: (template_expression_mode.id() << 16) | child_mode.id(),
+            },
+        );
+    }
+
     // JSX / TSX lexer modes.
     let jsx_open_mode = g.lexer_mode("jsx_open");
     let jsx_children_mode = g.lexer_mode("jsx_children");
@@ -1635,23 +1828,24 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
             Regex::byte(b'>'),
         ])
         .optional();
-        let child_lookahead = Regex::choice([
-            Regex::sequence([opt_ws.clone(), Regex::bytes(b"<{")]),
-            Regex::sequence([
-                not_bytes(b"<>;(){}").zero_or_more(),
-                Regex::choice([
-                    Regex::literal("</"),
-                    Regex::sequence([
-                        Regex::byte(b'<'),
-                        Regex::choice([
-                            Regex::range(b'a', b'z'),
-                            Regex::range(b'A', b'Z'),
-                            Regex::bytes(b"_$"),
-                        ]),
-                    ]),
-                    Regex::byte(b'{'),
-                ]),
-            ]),
+        let braced_0 = Regex::sequence([
+            Regex::byte(b'{'),
+            not_bytes(b"{}").zero_or_more(),
+            Regex::byte(b'}'),
+        ]);
+        let braced_1 = Regex::sequence([
+            Regex::byte(b'{'),
+            Regex::choice([not_bytes(b"{}"), braced_0]).zero_or_more(),
+            Regex::byte(b'}'),
+        ]);
+        let braced_2 = Regex::sequence([
+            Regex::byte(b'{'),
+            Regex::choice([not_bytes(b"{}"), braced_1]).zero_or_more(),
+            Regex::byte(b'}'),
+        ]);
+        let child_lookahead = Regex::sequence([
+            Regex::choice([not_bytes(b";{}"), braced_2]).zero_or_more(),
+            Regex::choice([Regex::literal("</"), Regex::literal("/>")]),
         ]);
         let attr_lookahead = Regex::choice([
             Regex::sequence([
@@ -1717,6 +1911,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
             type_colon_mode,
             restricted_operand_mode,
             template_expression_mode,
+            template_expression_operand_mode,
             jsx_expr_mode,
             jsx_expr_operand_mode,
             jsx_children_mode,
@@ -1728,7 +1923,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
             operand_mode,
             type_colon_mode,
             restricted_operand_mode,
-            template_expression_mode,
+            template_expression_operand_mode,
             jsx_expr_operand_mode,
         ],
     );
@@ -1767,11 +1962,19 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         },
     );
     g.mode_action(
-        template_expression_mode,
+        template_expression_operand_mode,
+        jsx_frag_open,
+        ModeAction {
+            operation: MODE_ENTER,
+            target: (template_expression_mode.id() << 16) | jsx_children_mode.id(),
+        },
+    );
+    g.mode_action(
+        template_expression_operand_mode,
         jsx_tag_open,
         ModeAction {
-            operation: MODE_PUSH,
-            target: jsx_open_mode.id(),
+            operation: MODE_ENTER,
+            target: (template_expression_mode.id() << 16) | jsx_open_mode.id(),
         }
         .with_prefix(1),
     );
@@ -2017,6 +2220,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     let indexed_constructor_target = g.nonterminal("indexed_constructor_target", false);
     let implements_list = g.nonterminal("implements_list", false);
     let member_modifiers = g.nonterminal("member_modifiers", false);
+    let class_keyword_identifier = g.nonterminal("class_keyword_identifier", false);
     let class_members = g.nonterminal("class_members", false);
     let class_members_body = g.nonterminal("class_members_body", false);
     let open_class_member = g.nonterminal("open_class_member", false);
@@ -2361,6 +2565,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     for token in [kpublic, kprivate, kprotected, kstatic, kabstract, kreadonly] {
         g.production(property_name, [token]);
     }
+    g.production(property_name, [as_token]);
     let p_stmts_empty = g.production_id(stmts, []);
     g.production(stmts, [stmts, stmt]);
     g.production(stmts, [stmts, asi_nl]);
@@ -3369,7 +3574,9 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         g.production(decl, [kdeclare, kconst, enumeration]);
     }
     g.production(decl, [class]);
-    g.production(decl, [kdeclare, alias]);
+    if typescript {
+        g.production(decl, [kdeclare, alias]);
+    }
     g.production(decorated_declaration, [decorators, class]);
     g.production(variable, [klet, vars, stmt_end]);
     g.production(variable, [kconst, opt_asi, vars, stmt_end]);
@@ -3432,30 +3639,10 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         kprivate,
         kprotected,
         kabstract,
-        kexport,
-        kimport,
-        kfunction,
-        kclass,
-        kconst,
-        klet,
-        kvar,
-        kreturn,
-        kfor,
-        kif,
-        kelse,
-        kwhile,
         ktry,
         kcatch,
         kfinally,
-        kthrow,
-        ktypeof,
-        kin,
-        kinstanceof,
-        knew,
-        ktrue,
-        kfalse,
-        knull,
-        as_token,
+        class_keyword_identifier,
     ] {
         g.production(binding_property, [kw_key, colon, binding_pattern]);
         g.production(
@@ -3753,30 +3940,10 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         kprivate,
         kprotected,
         kabstract,
-        kexport,
-        kimport,
-        kfunction,
-        kclass,
-        kconst,
-        klet,
-        kvar,
-        kreturn,
-        kfor,
-        kif,
-        kelse,
-        kwhile,
         ktry,
         kcatch,
         kfinally,
-        kthrow,
-        ktypeof,
-        kin,
-        kinstanceof,
-        knew,
-        ktrue,
-        kfalse,
-        knull,
-        as_token,
+        class_keyword_identifier,
     ] {
         g.production(noncand_obj_binding_prop, [kw_key, colon, binding_pattern]);
         g.production(
@@ -4575,6 +4742,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         vec![kin, kout],
         vec![kconst, kin],
         vec![kconst, kout],
+        vec![kconst, kin, kout],
     ] {
         for suffix in [
             &[identifier][..],
@@ -4776,7 +4944,12 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         parenthesized_type,
         [lp, parenthesized_nontrivial_intersection, rp],
     );
-    g.production(parenthesized_type, [lp, kkeyof, typeof_type_query, rp]);
+    g.production(parenthesized_type, [lp, keyof_type, rp]);
+    g.production(parenthesized_type, [lp, void_type_qualified_name, rp]);
+    g.production(parenthesized_type, [lp, kunique, identifier_token, rp]);
+    for tok in [ktrue, kfalse, knull, string, number, template_literal_type] {
+        g.production(parenthesized_type, [lp, tok, rp]);
+    }
     // The existing intersection rule already handles every earlier member.
     g.production(
         parenthesized_nontrivial_intersection,
@@ -4922,14 +5095,20 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         [computed_type_postfix, dot, property_name],
     );
     for (lhs, ending) in [(member, vec![member_end]), (final_member, vec![])] {
-        for optional in [false, true] {
-            let mut rhs = vec![computed_type_property];
-            if optional {
-                rhs.push(question);
+        for is_readonly in [false, true] {
+            for optional in [false, true] {
+                let mut rhs = Vec::new();
+                if is_readonly {
+                    rhs.push(kreadonly);
+                }
+                rhs.push(computed_type_property);
+                if optional {
+                    rhs.push(question);
+                }
+                rhs.extend_from_slice(&[colon, ty]);
+                rhs.extend_from_slice(&ending);
+                g.production(lhs, rhs);
             }
-            rhs.extend_from_slice(&[colon, ty]);
-            rhs.extend_from_slice(&ending);
-            g.production(lhs, rhs);
         }
     }
     for (lhs, ending) in [
@@ -5142,6 +5321,19 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     }
     if typescript {
         g.production(member, [kexport, function]);
+        for (lhs, ending) in [
+            (method_signature, vec![member_end]),
+            (final_method_signature, vec![]),
+        ] {
+            for prop in [property_name, computed_type_property, string, number] {
+                let mut getter = vec![kget, prop, lp, rp, opttype];
+                getter.extend_from_slice(&ending);
+                g.production(lhs, getter);
+                let mut setter = vec![kset, prop, lp, binding_pattern, opttype, rp];
+                setter.extend_from_slice(&ending);
+                g.production(lhs, setter);
+            }
+        }
     }
     g.production(
         method_signature,
@@ -5438,6 +5630,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         kextends,
         kimplements,
         kinstanceof,
+        as_token,
     ] {
         g.production(qualified_tail, [tok]);
     }
@@ -5566,6 +5759,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         private_identifier,
         computed_property,
         contextual_field_identifier,
+        class_keyword_identifier,
         number,
         string,
     ] {
@@ -5587,6 +5781,37 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
             }
         }
     }
+    if typescript {
+        for name in [
+            identifier,
+            private_identifier,
+            computed_property,
+            contextual_field_identifier,
+            async_field_identifier,
+            void_type_identifier,
+            property_keyword_identifier,
+            class_keyword_identifier,
+            number,
+            string,
+        ] {
+            for prefix in [
+                vec![member_modifiers, kdeclare, member_modifiers],
+                vec![decorators, member_modifiers, kdeclare, member_modifiers],
+            ] {
+                for suffix in [
+                    &[][..],
+                    &[question][..],
+                    &[colon, ty][..],
+                    &[question, colon, ty][..],
+                ] {
+                    let mut rhs = prefix.clone();
+                    rhs.push(name);
+                    rhs.extend_from_slice(suffix);
+                    g.production(open_class_member, rhs);
+                }
+            }
+        }
+    }
     g.production(class_members, []);
     g.production(class_members, [class_members, class_member]);
     g.production(class_members, [class_members, semi]);
@@ -5595,6 +5820,68 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     // Match the unnamed identifier level only for new contextual field names.
     for token in [ktype, kof, kfrom, kmeta] {
         g.production(contextual_field_identifier, [token]);
+    }
+    // Reserved/contextual keywords valid as ECMAScript IdentifierName class members
+    // (excluding member modifiers to avoid colliding with modifier sequences and `declare protected readonly: T`).
+    for token in [
+        as_token,
+        kthrow,
+        kreturn,
+        kif,
+        kelse,
+        kwhile,
+        kfor,
+        kfunction,
+        kclass,
+        kexport,
+        kimport,
+        knew,
+        kconst,
+        klet,
+        kvar,
+        ktrue,
+        kfalse,
+        knull,
+        kextends,
+        kimplements,
+        kinterface,
+        kenum,
+        ktypeof,
+        kin,
+        kinstanceof,
+    ] {
+        g.production(class_keyword_identifier, [token]);
+    }
+    if typescript {
+        for name in [
+            identifier,
+            computed_property,
+            contextual_field_identifier,
+            async_field_identifier,
+            private_identifier,
+            void_type_identifier,
+            property_keyword_identifier,
+            class_keyword_identifier,
+            number,
+            string,
+        ] {
+            for prefix in [
+                vec![member_modifiers, kdeclare, member_modifiers],
+                vec![decorators, member_modifiers, kdeclare, member_modifiers],
+            ] {
+                for suffix in [
+                    &[stmt_end][..],
+                    &[question, stmt_end][..],
+                    &[colon, ty, stmt_end][..],
+                    &[question, colon, ty, stmt_end][..],
+                ] {
+                    let mut rhs = prefix.clone();
+                    rhs.push(name);
+                    rhs.extend_from_slice(suffix);
+                    g.production(class_member, rhs);
+                }
+            }
+        }
     }
     for name in [
         computed_property,
@@ -5619,10 +5906,6 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
                 g.production(class_member, rhs);
             }
         }
-        g.production(
-            class_member,
-            [kdeclare, member_modifiers, name, colon, ty, stmt_end],
-        );
     }
     for name in [
         private_identifier,
@@ -5687,17 +5970,6 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
             g.production(class_member, rhs);
         }
     }
-    g.production(
-        class_member,
-        [
-            kdeclare,
-            member_modifiers,
-            async_field_identifier,
-            colon,
-            ty,
-            stmt_end,
-        ],
-    );
     for prefix in [vec![member_modifiers], vec![decorators, member_modifiers]] {
         for name in [
             identifier,
@@ -5886,22 +6158,6 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.production(
         class_member,
         [member_modifiers, identifier, colon, ty, stmt_end],
-    );
-    g.production(
-        class_member,
-        [kdeclare, member_modifiers, identifier, colon, ty, stmt_end],
-    );
-    g.production(
-        class_member,
-        [
-            decorators,
-            kdeclare,
-            member_modifiers,
-            identifier,
-            colon,
-            ty,
-            stmt_end,
-        ],
     );
     g.production(
         class_member,
@@ -6145,14 +6401,6 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     for rhs in [
         &[member_modifiers, void_type_identifier, colon, ty, stmt_end][..],
         &[
-            kdeclare,
-            member_modifiers,
-            void_type_identifier,
-            colon,
-            ty,
-            stmt_end,
-        ][..],
-        &[
             member_modifiers,
             void_type_identifier,
             colon,
@@ -6310,6 +6558,77 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
                     symbol
                 }
             }),
+        );
+        g.production(
+            class_member,
+            rhs.iter().copied().map(|symbol| {
+                if symbol == void_type_identifier {
+                    class_keyword_identifier
+                } else {
+                    symbol
+                }
+            }),
+        );
+    }
+    for prefix in [vec![member_modifiers], vec![decorators, member_modifiers]] {
+        let mut body_rhs = prefix.clone();
+        body_rhs.extend_from_slice(&[
+            class_keyword_identifier,
+            lp,
+            runtime_params,
+            rp,
+            optreturn,
+            opt_asi,
+            block,
+        ]);
+        g.production(class_member, body_rhs);
+        let mut opt_rhs = prefix;
+        opt_rhs.extend_from_slice(&[
+            class_keyword_identifier,
+            question,
+            colon,
+            ty,
+            assign,
+            expr,
+            stmt_end,
+        ]);
+        g.production(class_member, opt_rhs);
+    }
+    for prefix in [vec![member_modifiers], vec![decorators, member_modifiers]] {
+        let mut method = prefix.clone();
+        method.extend_from_slice(&[kstatic, lp, runtime_params, rp, optreturn, opt_asi, block]);
+        g.production(class_member, method);
+        let mut field = prefix;
+        field.extend_from_slice(&[kstatic, colon, ty, stmt_end]);
+        g.production(class_member, field);
+    }
+    if typescript {
+        for prefix in [vec![member_modifiers], vec![decorators, member_modifiers]] {
+            let mut sig = prefix.clone();
+            sig.extend_from_slice(&[
+                kstatic,
+                generic_parameters,
+                lp,
+                runtime_params,
+                rp,
+                optreturn,
+                opt_asi,
+                block,
+            ]);
+            g.production(class_member, sig);
+        }
+        g.production(
+            class_member,
+            [
+                member_modifiers,
+                class_keyword_identifier,
+                generic_parameters,
+                lp,
+                runtime_params,
+                rp,
+                optreturn,
+                semi,
+            ],
         );
     }
     g.production(
@@ -7036,6 +7355,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     }
     if typescript {
         g.production(statement_unary, [lt, ty, gt, unary]);
+        g.production(statement_unary, [lt, kconst, gt, unary]);
     }
     g.production(statement_assignment, [kyield]);
     g.production(statement_assignment, [kyield, assignment_expr]);
@@ -7215,6 +7535,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     }
     if typescript {
         g.production(unary, [lt, ty, gt, unary]);
+        g.production(unary, [lt, kconst, gt, unary]);
     }
     g.production(assignment_expr, [kyield]);
     g.production(assignment_expr, [kyield, assignment_expr]);
@@ -7364,6 +7685,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     let p_nc_obj_empty = g.production_id(noncandidate_object, [empty_object]);
     g.production(empty_object, [lb, object_list_line_trivia, rb]);
     g.production(shorthand_property, [identifier_name]);
+    g.production(shorthand_property, [as_token]);
     g.production(
         candidate_object_properties,
         [shorthand_property, candidate_object_property_tail],
@@ -7421,38 +7743,15 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         kfinally,
         kasync,
         kawait,
-        knew,
         kpublic,
         kprivate,
         kprotected,
         kreadonly,
         kabstract,
         kdeclare,
-        kfunction,
-        kclass,
-        kexport,
-        kimport,
-        kreturn,
-        kif,
-        kelse,
-        kwhile,
-        kfor,
-        klet,
-        kconst,
-        kvar,
-        ktrue,
-        kfalse,
-        knull,
-        kin,
-        kinstanceof,
-        ktypeof,
-        kthrow,
-        kextends,
-        kimplements,
-        kinterface,
-        kenum,
         void_type_identifier_name,
         property_keyword_identifier_name,
+        class_keyword_identifier,
     ] {
         g.production(nonshorthand_property, [name, colon, expr]);
     }
@@ -7464,23 +7763,20 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     g.production(nonshorthand_property, [object_method]);
     g.production(nonshorthand_property, [get_accessor]);
     g.production(nonshorthand_property, [set_accessor]);
-    g.production(
-        object_method,
-        [property_name, lp, runtime_params, rp, optreturn, block],
-    );
-    g.production(
-        object_method,
-        [computed_property, lp, runtime_params, rp, optreturn, block],
-    );
-    g.production(
-        object_method,
-        [string, lp, runtime_params, rp, optreturn, block],
-    );
-    for prefix in [vec![star], vec![kasync], vec![kasync, star]] {
+    for prefix in [vec![], vec![star], vec![kasync], vec![kasync, star]] {
         for name in [property_name, string, computed_property] {
-            let mut rhs = prefix.clone();
-            rhs.extend_from_slice(&[name, lp, runtime_params, rp, optreturn, block]);
-            g.production(object_method, rhs);
+            for generic in [false, true] {
+                if generic && !typescript {
+                    continue;
+                }
+                let mut rhs = prefix.clone();
+                rhs.push(name);
+                if generic {
+                    rhs.push(generic_parameters);
+                }
+                rhs.extend_from_slice(&[lp, runtime_params, rp, optreturn, block]);
+                g.production(object_method, rhs);
+            }
         }
     }
     g.production(spread_property, [dot, dot, dot, expr]);
@@ -7661,6 +7957,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     }
     if typescript {
         g.production(array_value_unary, [lt, ty, gt, unary]);
+        g.production(array_value_unary, [lt, kconst, gt, unary]);
     }
     g.production(array_value_postfix, [array_value_primary]);
     g.production(array_value_postfix, [postfix, dot, property_name]);
@@ -7875,6 +8172,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
     }
     if typescript {
         g.production(nonbare_unary, [lt, ty, gt, unary]);
+        g.production(nonbare_unary, [lt, kconst, gt, unary]);
     }
     g.production(nonbare_postfix, [nonbare_primary]);
     g.production(nonbare_postfix, [postfix, dot, property_name]);
@@ -8043,6 +8341,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
         computed_property,
         void_type_identifier_name,
         property_keyword_identifier_name,
+        class_keyword_identifier,
     ] {
         g.production(arrow_destr_obj_prop, [key, colon, arrow_destr_bind]);
         g.production(
@@ -8424,6 +8723,10 @@ fn not_bytes(bytes: &[u8]) -> Regex {
     }
     Regex::Bytes(ranges)
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod wave2_tests;
 
 #[cfg(test)]
 mod tests {

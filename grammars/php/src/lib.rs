@@ -2383,7 +2383,13 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
     g.production(dynamic_object_creation, [new_kw, dollar, lb, expr, rb]);
     g.production(dynamic_object_creation, [new_kw, lp, expr, rp]);
     g.production(primary, [dynamic_object_creation]);
-    for prefix in [vec![new_kw], vec![new_kw, attributes]] {
+    // PHP 8.3 allows `readonly` on anonymous classes after any optional attributes.
+    for prefix in [
+        vec![new_kw],
+        vec![new_kw, attributes],
+        vec![new_kw, readonly_kw],
+        vec![new_kw, attributes, readonly_kw],
+    ] {
         for constructor in [vec![], vec![args]] {
             for base in [vec![], vec![extends_kw, class_name]] {
                 for interfaces in [vec![], vec![implements_kw, name_list]] {
@@ -2660,6 +2666,56 @@ mod tests {
                     .iter()
                     .any(|production| production.lhs == symbol(node) && production.rhs_len == arity),
                 "missing {node} production with arity {arity}"
+            );
+        }
+    }
+
+    #[test]
+    fn php83_anonymous_readonly_classes_parse_and_enforce_modifier_order() {
+        let mixed = ironoak::Language::from_grammar(mixed_tables()).expect("valid PHP grammar");
+        let php_only =
+            ironoak::Language::from_grammar(php_only_tables()).expect("valid PHP-only grammar");
+        let mut mixed_parser = ironoak::Parser::new(mixed);
+        let mut only_parser = ironoak::Parser::new(php_only);
+        for body in [
+            "$x = new readonly class(1) {};\n",
+            "$x = new readonly class {};\n",
+            "$x = new #[Attr] readonly class(1) extends Base implements Iface {};\n",
+            "$x = new class(1) {};\n",
+            "$x = new #[Attr] class {};\n",
+        ] {
+            let source = format!("<?php {body}");
+            let tree = mixed_parser.parse(&source).expect("parse PHP");
+            assert!(
+                !tree.root().has_error(),
+                "expected valid PHP for {source:?}: {}",
+                tree.sexp()
+            );
+            let only_tree = only_parser.parse(body).expect("parse PHP-only");
+            assert!(
+                !only_tree.root().has_error(),
+                "expected valid PHP-only for {body:?}: {}",
+                only_tree.sexp()
+            );
+        }
+        for body in [
+            "$x = new readonly #[Attr] class(1) {};\n",
+            "$x = new readonly readonly class(1) {};\n",
+            "$x = new readonly();\n",
+            "$x = new readonly;\n",
+        ] {
+            let source = format!("<?php {body}");
+            let tree = mixed_parser.parse(&source).expect("parse malformed PHP");
+            assert!(
+                tree.root().has_error(),
+                "expected syntax error for {source:?}: {}",
+                tree.sexp()
+            );
+            let only_tree = only_parser.parse(body).expect("parse malformed PHP-only");
+            assert!(
+                only_tree.root().has_error(),
+                "expected syntax error for PHP-only {body:?}: {}",
+                only_tree.sexp()
             );
         }
     }

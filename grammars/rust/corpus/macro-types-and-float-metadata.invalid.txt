@@ -8,4 +8,3 @@
 /* Malformed: missing nested type-argument close. */ fn bad(values: Values) { values.collect::<Punctuated<Type, Token![,]>(); }
 /* Malformed: missing attribute parenthesis. */ #[rustversion::since(1.80] fn bad() {}
 /* Malformed: missing attribute bracket. */ #[settings(version = 1.80) fn bad() {}
-/* Valid Rust attribute tokens; unsupported metadata structure. */ #[settings(version =)] fn limit() {}

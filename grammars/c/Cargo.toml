@@ -12,3 +12,6 @@ categories.workspace = true
 ironoak-abi.workspace = true
 ironoak-grammar.workspace = true
 regex-syntax = { version = "0.8.11", default-features = false, features = ["std", "unicode-bool"] }
+
+[dev-dependencies]
+ironoak.workspace = true

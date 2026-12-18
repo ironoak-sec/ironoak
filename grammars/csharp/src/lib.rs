@@ -37,6 +37,27 @@ fn build() -> OwnedGrammar {
     .one_or_more();
     b.skip("whitespace", ws);
     let not_nl = Regex::Bytes(vec![(0x00, b'\n' - 1), (b'\n' + 1, 0xff)]);
+    let pp_ws = Regex::bytes(b" \t").zero_or_more();
+    let pp_word_end = Regex::Bytes(vec![
+        (0x00, b'\n' - 1),
+        (b'\n' + 1, b'0' - 1),
+        (b'9' + 1, b'A' - 1),
+        (b'Z' + 1, b'_' - 1),
+        (b'_' + 1, b'a' - 1),
+        (b'z' + 1, 0xff),
+    ]);
+    let pp_dir = |word: &str| {
+        Regex::sequence([
+            Regex::byte(b'#'),
+            pp_ws.clone(),
+            Regex::literal(word),
+            Regex::sequence([pp_word_end.clone(), not_nl.clone().zero_or_more()]).optional(),
+        ])
+    };
+    let pp_if = b.terminal("pp_if", pp_dir("if"), false);
+    let pp_elif = b.terminal("pp_elif", pp_dir("elif"), false);
+    let pp_else = b.terminal("pp_else", pp_dir("else"), false);
+    let pp_endif = b.terminal("pp_endif", pp_dir("endif"), false);
     b.skip(
         "line_comment",
         Regex::sequence([Regex::literal("//"), not_nl.clone().zero_or_more()]),
@@ -642,6 +663,9 @@ fn build() -> OwnedGrammar {
     ] {
         b.production(pat_id, [tok]);
     }
+    let pat_desig_id = nt_u(&mut b, "pat_desig_ident");
+    b.production(pat_desig_id, [pat_id]);
+    b.production(pat_desig_id, [k_not]);
     b.production(id, [pat_id]);
     for tok in [k_and, k_or, k_when, k_from, k_not] {
         b.production(id, [tok]);
@@ -806,15 +830,54 @@ fn build() -> OwnedGrammar {
     b.production(member_ty, [member_non_null_ty]);
     b.production(member_ty, [nullable_member_ty]);
 
+    let pp_hdr_group =
+        |b: &mut GrammarBuilder, label: &'static str, item: ironoak_grammar::Symbol| {
+            let head = b.nonterminal(format!("{label}_head"), false);
+            let group = b.nonterminal(label, false);
+            b.production(head, [pp_if, item]);
+            b.production(head, [head, pp_elif, item]);
+            b.production(head, [pp_if, group]);
+            b.production(head, [head, pp_elif, group]);
+            b.production(group, [head, pp_endif]);
+            b.production(group, [head, pp_else, item, pp_endif]);
+            b.production(group, [head, pp_else, group, pp_endif]);
+            group
+        };
+    let pp_group = |b: &mut GrammarBuilder, label: &'static str, item: ironoak_grammar::Symbol| {
+        let head = b.nonterminal(format!("{label}_head"), false);
+        b.production(head, [pp_if, item]);
+        b.production(head, [head, pp_elif, item]);
+        let group = b.nonterminal(label, false);
+        b.production(group, [head, pp_endif]);
+        b.production(group, [head, pp_else, item, pp_endif]);
+        group
+    };
+    let pp_opt_group =
+        |b: &mut GrammarBuilder, label: &'static str, item_ne: ironoak_grammar::Symbol| {
+            let head = b.nonterminal(format!("{label}_head"), false);
+            b.production(head, [pp_if]);
+            b.production(head, [pp_if, item_ne]);
+            b.production(head, [head, pp_elif]);
+            b.production(head, [head, pp_elif, item_ne]);
+            let group = b.nonterminal(label, false);
+            b.production(group, [head, pp_endif]);
+            b.production(group, [head, pp_else, pp_endif]);
+            b.production(group, [head, pp_else, item_ne, pp_endif]);
+            group
+        };
+
     // Attributes: `[Attr]`, `[assembly: A, B()]`, `[return: NotNull]`, `[Theory,]`.
     let attr_target = nt_u(&mut b, "attr_target");
     b.production(attr_target, [id, colon]);
     b.production(attr_target, [k_return, colon]);
     b.production(attr_target, [k_event, colon]);
+    let pp_attr_sections = pp_group(&mut b, "pp_attribute_sections", attributes_ne);
     b.production(attributes, []);
     b.production(attributes, [attributes_ne]);
     b.production(attributes_ne, [attribute_section]);
+    b.production(attributes_ne, [pp_attr_sections]);
     b.production(attributes_ne, [attributes_ne, attribute_section]);
+    b.production(attributes_ne, [attributes_ne, pp_attr_sections]);
     b.production(attribute_section, [ls, attribute_items, rs]);
     b.production(attribute_section, [ls, attribute_items, comma, rs]);
     b.production(attribute_section, [ls, attr_target, attribute_items, rs]);
@@ -890,9 +953,15 @@ fn build() -> OwnedGrammar {
     let delegate_bare = nt_u(&mut b, "delegate_declaration_bare");
     let member_ty_decl = nt_u(&mut b, "member_type_declaration");
     let member_delegate_decl = nt_u(&mut b, "member_delegate_declaration");
+    let top_items_ne = nt_u(&mut b, "top_items_ne");
+    b.production(top_items_ne, [top_item]);
+    b.production(top_items_ne, [top_items_ne, top_item]);
+    let pp_top_items = pp_opt_group(&mut b, "pp_top_items", top_items_ne);
+    b.production(top_items_ne, [pp_top_items]);
+    b.production(top_items_ne, [top_items_ne, pp_top_items]);
     b.production(file, [top_items]);
     b.production(top_items, []);
-    b.production(top_items, [top_items, top_item]);
+    b.production(top_items, [top_items_ne]);
     b.production(top_item, [using_decl]);
     b.production(top_item, [extern_alias]);
     b.production(top_item, [ns]);
@@ -911,17 +980,35 @@ fn build() -> OwnedGrammar {
     b.production(using_decl, [k_global, k_using, id, assign, ty, semi]);
 
     // Namespace declarations (block-scoped and file-scoped `namespace A.B;`).
+    let ns_header = nt_u(&mut b, "namespace_header");
+    b.production(ns_header, [k_namespace, name]);
+    let pp_ns_header = pp_hdr_group(&mut b, "pp_namespace_header", ns_header);
+    let ns_items_ne = nt_u(&mut b, "namespace_members_ne");
+    let pp_ns_items = pp_opt_group(&mut b, "pp_namespace_members", ns_items_ne);
     b.production(ns, [k_namespace, name, lb, ns_items, rb]);
     b.production(ns, [k_namespace, name, semi]);
+    b.production(ns, [pp_ns_header, lb, ns_items, rb]);
+    b.production(ns, [pp_ns_header, semi]);
     b.production(ns_items, []);
-    b.production(ns_items, [ns_items, semi]);
-    b.production(ns_items, [ns_items, using_decl]);
-    b.production(ns_items, [ns_items, extern_alias]);
-    b.production(ns_items, [ns_items, ns]);
-    b.production(ns_items, [ns_items, ty_decl]);
-    b.production(ns_items, [ns_items, attributes_ne, ty_decl]);
-    b.production(ns_items, [ns_items, delegate_decl]);
-    b.production(ns_items, [ns_items, attributes_ne, delegate_decl]);
+    b.production(ns_items, [ns_items_ne]);
+    b.production(ns_items_ne, [pp_ns_items]);
+    b.production(ns_items_ne, [ns_items_ne, pp_ns_items]);
+    b.production(ns_items_ne, [semi]);
+    b.production(ns_items_ne, [ns_items_ne, semi]);
+    b.production(ns_items_ne, [using_decl]);
+    b.production(ns_items_ne, [ns_items_ne, using_decl]);
+    b.production(ns_items_ne, [extern_alias]);
+    b.production(ns_items_ne, [ns_items_ne, extern_alias]);
+    b.production(ns_items_ne, [ns]);
+    b.production(ns_items_ne, [ns_items_ne, ns]);
+    b.production(ns_items_ne, [ty_decl]);
+    b.production(ns_items_ne, [ns_items_ne, ty_decl]);
+    b.production(ns_items_ne, [attributes_ne, ty_decl]);
+    b.production(ns_items_ne, [ns_items_ne, attributes_ne, ty_decl]);
+    b.production(ns_items_ne, [delegate_decl]);
+    b.production(ns_items_ne, [ns_items_ne, delegate_decl]);
+    b.production(ns_items_ne, [attributes_ne, delegate_decl]);
+    b.production(ns_items_ne, [ns_items_ne, attributes_ne, delegate_decl]);
 
     // Type parameters & `where` constraints.
     b.production(opt_type_params, []);
@@ -979,7 +1066,19 @@ fn build() -> OwnedGrammar {
     b.production(type_body, [class_body]);
     b.production(type_body, [semi]);
 
+    let ty_decl_bare_hdr = nt_u(&mut b, "type_declaration_bare_header");
     for tk in [k_class, k_interface, k_struct] {
+        b.production(
+            ty_decl_bare_hdr,
+            [
+                tk,
+                id,
+                opt_type_params,
+                opt_primary_params,
+                bases,
+                where_clauses,
+            ],
+        );
         b.production(
             ty_decl_bare,
             [
@@ -994,6 +1093,17 @@ fn build() -> OwnedGrammar {
         );
     }
     b.production(
+        ty_decl_bare_hdr,
+        [
+            k_record,
+            id,
+            opt_type_params,
+            opt_primary_params,
+            bases,
+            where_clauses,
+        ],
+    );
+    b.production(
         ty_decl_bare,
         [
             k_record,
@@ -1006,6 +1116,18 @@ fn build() -> OwnedGrammar {
         ],
     );
     for rk in [k_class, k_struct] {
+        b.production(
+            ty_decl_bare_hdr,
+            [
+                k_record,
+                rk,
+                id,
+                opt_type_params,
+                opt_primary_params,
+                bases,
+                where_clauses,
+            ],
+        );
         b.production(
             ty_decl_bare,
             [
@@ -1103,13 +1225,26 @@ fn build() -> OwnedGrammar {
     );
     b.production(file_ty_decl_bare, [k_enum, id, opt_enum_base, semi]);
 
+    let ty_decl_hdr = nt_u(&mut b, "type_declaration_header");
+    b.production(ty_decl_hdr, [ty_decl_bare_hdr]);
+    b.production(ty_decl_hdr, [top_mods_ne, ty_decl_bare_hdr]);
+    let pp_ty_decl_hdr = pp_hdr_group(&mut b, "pp_type_declaration_header", ty_decl_hdr);
+    let member_ty_decl_hdr = nt_u(&mut b, "member_type_declaration_header");
+    b.production(member_ty_decl_hdr, [mods, ty_decl_bare_hdr]);
+    let pp_member_ty_decl_hdr = pp_hdr_group(
+        &mut b,
+        "pp_member_type_declaration_header",
+        member_ty_decl_hdr,
+    );
     b.production(ty_decl, [ty_decl_bare]);
     b.production(ty_decl, [top_mods_ne, ty_decl_bare]);
+    b.production(ty_decl, [pp_ty_decl_hdr, type_body]);
     b.production(ty_decl, [k_file, file_ty_decl_bare]);
     b.production(ty_decl, [k_file, file_mods_ne, ty_decl_bare]);
     b.production(ty_decl, [top_mods_ne, k_file, file_ty_decl_bare]);
     b.production(ty_decl, [top_mods_ne, k_file, file_mods_ne, ty_decl_bare]);
     b.production(member_ty_decl, [mods, ty_decl_bare]);
+    b.production(member_ty_decl, [pp_member_ty_decl_hdr, type_body]);
 
     // Delegate declarations.
     b.production(
@@ -1158,11 +1293,15 @@ fn build() -> OwnedGrammar {
     b.production(member_delegate_decl, [mods, delegate_bare]);
 
     // Class body & members (all members share `attributes` + `mods` cleanly).
+    let pp_members_opt = pp_opt_group(&mut b, "pp_members_opt", members);
     b.production(class_body, [lb, rb]);
     b.production(class_body, [lb, members, rb]);
     b.production(members, [member]);
+    b.production(members, [pp_members_opt]);
     b.production(members, [members, member]);
-    b.production(member, [attributes, member_core]);
+    b.production(members, [members, pp_members_opt]);
+    b.production(member, [member_core]);
+    b.production(member, [attributes_ne, member_core]);
     b.production(member, [semi]);
     let extension_decl = nt(&mut b, "extension_declaration");
     for mc in [
@@ -1183,24 +1322,36 @@ fn build() -> OwnedGrammar {
 
     // Method / constructor / destructor / operator bodies.
     let member_body = nt_u(&mut b, "member_body");
+    let pp_member_body = pp_group(&mut b, "pp_member_body", member_body);
     b.production(member_body, [stmt_block]);
     b.production(member_body, [arrow, expr, semi]);
     b.production(member_body, [arrow, k_ref, expr, semi]);
     b.production(member_body, [semi]);
+    b.production(member_body, [pp_member_body]);
 
     let ctor_init = nt_u(&mut b, "ctor_initializer");
     b.production(ctor_init, []);
     b.production(ctor_init, [colon, k_base, args]);
     b.production(ctor_init, [colon, k_this, args]);
+    let ctor_header = nt_u(&mut b, "constructor_header");
+    b.production(ctor_header, [mods, member_start_id, params, ctor_init]);
+    let pp_ctor_header = pp_hdr_group(&mut b, "pp_constructor_header", ctor_header);
     b.production(
         constructor,
         [mods, member_start_id, params, ctor_init, member_body],
     );
+    b.production(constructor, [pp_ctor_header, member_body]);
     b.production(destructor, [mods, tilde, id, lp, rp, member_body]);
 
     let member_name = nt_u(&mut b, "member_name");
     b.production(member_name, [name]);
     b.production(member_name, [gen_name]);
+    let method_header = nt_u(&mut b, "method_header");
+    b.production(
+        method_header,
+        [mods, member_ty, member_name, params, where_clauses],
+    );
+    let pp_method_header = pp_hdr_group(&mut b, "pp_method_header", method_header);
     b.production(
         method,
         [
@@ -1212,6 +1363,15 @@ fn build() -> OwnedGrammar {
             member_body,
         ],
     );
+    b.production(method, [pp_method_header, member_body]);
+    let method_arrow_hdr = nt_u(&mut b, "method_arrow_header");
+    b.production(
+        method_arrow_hdr,
+        [mods, member_ty, member_name, params, where_clauses, arrow],
+    );
+    let pp_method_arrow_hdr = pp_hdr_group(&mut b, "pp_method_arrow_header", method_arrow_hdr);
+    b.production(method, [pp_method_arrow_hdr, expr, semi]);
+    b.production(method, [pp_method_arrow_hdr, k_ref, expr, semi]);
 
     // Top-level / local functions (using `non_tuple_ty` + `tuple_lit_items` so `(a, b)` never conflicts with `tuple_ty`).
     b.production(
@@ -1314,6 +1474,9 @@ fn build() -> OwnedGrammar {
     let opt_prop_init = nt_u(&mut b, "opt_prop_init");
     b.production(opt_prop_init, []);
     b.production(opt_prop_init, [assign, expr, semi]);
+    let prop_header = nt_u(&mut b, "property_header");
+    b.production(prop_header, [mods, member_ty, member_name]);
+    let pp_prop_header = pp_hdr_group(&mut b, "pp_property_header", prop_header);
     b.production(
         property,
         [mods, member_ty, member_name, accessors, opt_prop_init],
@@ -1323,6 +1486,9 @@ fn build() -> OwnedGrammar {
         property,
         [mods, member_ty, member_name, arrow, k_ref, expr, semi],
     );
+    b.production(property, [pp_prop_header, accessors, opt_prop_init]);
+    b.production(property, [pp_prop_header, arrow, expr, semi]);
+    b.production(property, [pp_prop_header, arrow, k_ref, expr, semi]);
     b.production(
         indexer,
         [mods, member_ty, k_this, bracket_params, accessors],
@@ -1444,11 +1610,14 @@ fn build() -> OwnedGrammar {
     );
 
     // Statements.
+    let stmts_ne = nt_u(&mut b, "statements_nonempty");
+    let pp_stmts = pp_opt_group(&mut b, "pp_statements", stmts_ne);
     b.production(stmt_block, [lb, stmts, rb]);
     b.production(stmts, []);
-    b.production(stmts, [stmts, stmt]);
-    b.production(stmts, [stmts, attributes_ne, top_method]);
-    b.production(stmt, [closed_stmt]);
+    b.production(stmts, [stmts_ne]);
+    b.production(stmts_ne, [pp_stmts]);
+    b.production(stmts_ne, [stmts_ne, pp_stmts]);
+    let p_stmt_closed = b.production_id(stmt, [closed_stmt]);
     b.production(stmt, [open_stmt]);
     b.production(closed_stmt, [simple_stmt]);
     b.production(simple_stmt, [stmt_block]);
@@ -1521,7 +1690,6 @@ fn build() -> OwnedGrammar {
     let switch_sections = nt_u(&mut b, "switch_sections");
     let switch_section = nt_u(&mut b, "switch_section");
     let switch_label = nt_u(&mut b, "switch_label");
-    let stmts_ne = nt_u(&mut b, "statements_nonempty");
     b.production(stmts_ne, [stmt]);
     b.production(stmts_ne, [attributes_ne, top_method]);
     b.production(stmts_ne, [stmts_ne, stmt]);
@@ -1543,15 +1711,80 @@ fn build() -> OwnedGrammar {
     );
 
     // Dangling-else + compound header statements.
+    let if_header = nt_u(&mut b, "if_header");
+    b.production(if_header, [k_if, lp, condition, rp]);
+    let pp_if_header = pp_hdr_group(&mut b, "pp_if_header", if_header);
+    let pp_else_if_item = nt_u(&mut b, "pp_else_if_item");
+    b.production(pp_else_if_item, [k_else, if_header, closed_stmt]);
+    let pp_else_if_items = nt_u(&mut b, "pp_else_if_items");
+    b.production(pp_else_if_items, [pp_else_if_item]);
+    b.production(pp_else_if_items, [pp_else_if_items, pp_else_if_item]);
+    let pp_else_if_head = nt_u(&mut b, "pp_else_if_group_head");
+    let p_pp_ei_empty = b.production_id(pp_else_if_head, [pp_if]);
+    let p_pp_ei_items = b.production_id(pp_else_if_head, [pp_if, pp_else_if_items]);
+    b.production(pp_else_if_head, [pp_else_if_head, pp_elif]);
+    b.production(
+        pp_else_if_head,
+        [pp_else_if_head, pp_elif, pp_else_if_items],
+    );
+    let pp_else_if_group = nt_u(&mut b, "pp_else_if_group");
+    b.production(pp_else_if_group, [pp_else_if_head, pp_endif]);
+    b.production(pp_else_if_group, [pp_else_if_head, pp_else, pp_endif]);
+    b.production(
+        pp_else_if_group,
+        [pp_else_if_head, pp_else, pp_else_if_items, pp_endif],
+    );
+    let pp_else_if_chain = nt_u(&mut b, "pp_else_if_chain");
+    let p_pp_ei_chain_one = b.production_id(pp_else_if_chain, [pp_else_if_group]);
+    let p_pp_ei_chain_more =
+        b.production_id(pp_else_if_chain, [pp_else_if_chain, pp_else_if_group]);
     b.production(
         closed_if,
         [k_if, lp, condition, rp, closed_stmt, k_else, closed_stmt],
     );
+    b.production(
+        closed_if,
+        [
+            k_if,
+            lp,
+            condition,
+            rp,
+            closed_stmt,
+            pp_else_if_chain,
+            k_else,
+            closed_stmt,
+        ],
+    );
+    b.production(closed_if, [pp_if_header, closed_stmt, k_else, closed_stmt]);
     b.production(open_if, [k_if, lp, condition, rp, stmt]);
+    b.production(open_if, [pp_if_header, stmt]);
+    let p_open_if_ei = b.production_id(
+        open_if,
+        [k_if, lp, condition, rp, closed_stmt, pp_else_if_chain],
+    );
     b.production(
         open_if,
         [k_if, lp, condition, rp, closed_stmt, k_else, open_stmt],
     );
+    b.production(
+        open_if,
+        [
+            k_if,
+            lp,
+            condition,
+            rp,
+            closed_stmt,
+            pp_else_if_chain,
+            k_else,
+            open_stmt,
+        ],
+    );
+    b.production(open_if, [pp_if_header, closed_stmt, k_else, open_stmt]);
+    for p_ei in [p_pp_ei_empty, p_pp_ei_items] {
+        b.allow_conflict(p_stmt_closed, p_ei, pp_if);
+        b.allow_conflict(p_open_if_ei, p_ei, pp_if);
+    }
+    let _ = (p_pp_ei_chain_one, p_pp_ei_chain_more);
     b.production(closed_stmt, [closed_if]);
     b.production(open_stmt, [open_if]);
 
@@ -1927,9 +2160,16 @@ fn build() -> OwnedGrammar {
     b.production(shift_expr, [additive]);
     b.production(shift_expr, [shift_expr, shl, additive]);
 
+    let additive_tail = nt_u(&mut b, "additive_tail");
+    b.production(additive_tail, [plus, multiplicative]);
+    b.production(additive_tail, [minus, multiplicative]);
+    b.production(additive_tail, [additive_tail, plus, multiplicative]);
+    b.production(additive_tail, [additive_tail, minus, multiplicative]);
+    let pp_additive_tail = pp_opt_group(&mut b, "pp_additive_tail", additive_tail);
     b.production(additive, [multiplicative]);
     b.production(additive, [additive, plus, multiplicative]);
     b.production(additive, [additive, minus, multiplicative]);
+    b.production(additive, [additive, pp_additive_tail]);
 
     b.production(multiplicative, [switch_with]);
     b.production(multiplicative, [multiplicative, star, switch_with]);
@@ -2056,6 +2296,8 @@ fn build() -> OwnedGrammar {
     b.allow_conflict(p_postfix_record, p_id_with, k_with);
     b.allow_conflict(p_postfix_global, p_id_with, k_with);
     let p_postfix_with = b.production_id(postfix, [k_with]);
+    let p_postfix_not = b.production_id(postfix, [k_not]);
+    b.allow_conflict(p_postfix_not, p_id_with, k_with);
     let mut ctx_dot_rules = Vec::new();
     for ctx_dot in [k_scoped, k_partial] {
         ctx_dot_rules.push(b.production_id(postfix, [ctx_dot, dot, id]));
@@ -2249,11 +2491,15 @@ fn build() -> OwnedGrammar {
     b.production(primary, [k_refvalue, lp, expr, comma, ty, rp]);
 
     // Object / collection / anonymous initializers `{ ... }`.
+    let pp_init_entries = pp_opt_group(&mut b, "pp_init_entries", init_items);
+    b.production(init_items, [init_item, comma]);
+    b.production(init_items, [pp_init_entries]);
+    b.production(init_items, [init_items, init_item, comma]);
+    b.production(init_items, [init_items, pp_init_entries]);
     b.production(initializer, [lb, rb]);
+    b.production(initializer, [lb, init_item, rb]);
     b.production(initializer, [lb, init_items, rb]);
-    b.production(initializer, [lb, init_items, comma, rb]);
-    b.production(init_items, [init_item]);
-    b.production(init_items, [init_items, comma, init_item]);
+    b.production(initializer, [lb, init_items, init_item, rb]);
     b.production(init_item, [expr]);
     b.production(init_item, [initializer]);
     b.production(init_item, [unary, assign, initializer]);
@@ -2359,7 +2605,7 @@ fn build() -> OwnedGrammar {
 
     let opt_pat_id = nt_u(&mut b, "opt_pat_id");
     let p_opt_pat_id_empty = b.production_id(opt_pat_id, []);
-    let p_opt_pat_id_some = b.production_id(opt_pat_id, [pat_id]);
+    let p_opt_pat_id_some = b.production_id(opt_pat_id, [pat_desig_id]);
 
     let pat_ty = nt_u(&mut b, "pat_type");
     b.production(pat_ty, [stmt_type_name]);
@@ -2373,7 +2619,7 @@ fn build() -> OwnedGrammar {
 
     let p_pat_atom_ty = b.production_id(pat_atom, [pat_ty]);
     b.allow_conflict(p_pat_ty_q, p_pat_atom_ty, question);
-    let p_pat_atom_ty_id = b.production_id(pat_atom, [pat_ty, pat_id]);
+    let p_pat_atom_ty_id = b.production_id(pat_atom, [pat_ty, pat_desig_id]);
     b.production(pat_atom, [pat_ty, pos_pat, opt_pat_id]);
     b.production(pat_atom, [pat_ty, prop_pat, opt_pat_id]);
     b.production(pat_atom, [pat_ty, pos_pat, prop_pat, opt_pat_id]);

@@ -13,7 +13,7 @@
 use std::sync::OnceLock;
 
 use ironoak_abi::{
-    CAPTURE_VALIDATE_INDENT, Grammar, MODE_BEGIN, MODE_CLOSE, MODE_OPEN, MODE_POP, MODE_PUSH,
+    CAPTURE_STRIP_WHITESPACE, Grammar, MODE_BEGIN, MODE_CLOSE, MODE_OPEN, MODE_POP, MODE_PUSH,
     ModeAction, ModeGrammar,
 };
 use ironoak_grammar::{GrammarBuilder, LexerMode, OwnedGrammar, Regex};
@@ -382,19 +382,20 @@ fn build() -> OwnedGrammar {
     }
 
     // Dynamic heredoc delimiter capture (<<EOF and <<-EOF).
+    // HCL2 allows leading spaces or tabs before the closing marker for both forms.
     g.capture_delimiter(
         heredoc_cap_mode,
         heredoc_ident,
         heredoc_body_mode,
         heredoc_close,
-        0,
+        CAPTURE_STRIP_WHITESPACE,
     );
     g.capture_delimiter(
         heredoc_indent_cap_mode,
         heredoc_ident,
         heredoc_body_mode,
         heredoc_close,
-        CAPTURE_VALIDATE_INDENT,
+        CAPTURE_STRIP_WHITESPACE,
     );
     g.mode_action(
         heredoc_body_mode,
@@ -953,6 +954,40 @@ mod tests {
                 flags[index] & ironoak_abi::SYMBOL_NAMED,
                 0,
                 "unnamed {name}",
+            );
+        }
+    }
+
+    #[test]
+    fn heredoc_closing_markers_allow_leading_whitespace() {
+        let language = ironoak::Language::from_grammar(tables()).expect("valid HCL grammar");
+        let mut parser = ironoak::Parser::new(language);
+        for source in [
+            "x = <<EOF\nhello\n  EOF\n",
+            "x = <<EOF\nhello\n\tEOF\n",
+            "x = <<EOF\nEOF\n",
+            "x = <<-EOF\nhello\n  EOF\n",
+            "x = <<-EOF\n  a\n    b\n      EOF\n",
+            "x = <<-EOF\n    line\n  EOF\n",
+        ] {
+            let tree = parser.parse(source).expect("parse HCL");
+            assert!(
+                !tree.root().has_error(),
+                "expected valid HCL for {source:?}: {}",
+                tree.sexp()
+            );
+        }
+        for source in [
+            "x = <<EOF\nhello\n  EOFx\n",
+            "x = <<-EOF\nhello\n  EOFx\n",
+            "x = <<EOF\nhello\n",
+            "x = <<EOF\nhello\n  OTHER\n",
+        ] {
+            let tree = parser.parse(source).expect("parse malformed HCL");
+            assert!(
+                tree.root().has_error(),
+                "expected syntax error for {source:?}: {}",
+                tree.sexp()
             );
         }
     }
