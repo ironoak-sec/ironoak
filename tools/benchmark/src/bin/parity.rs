@@ -1,4 +1,4 @@
-use ironoak::{Language, Limits, Parser};
+use ironoak::{Language, Parser};
 use std::{
     collections::HashSet,
     env, fs,
@@ -64,17 +64,20 @@ fn reference(language: &str, path: &Path) -> Option<Reference> {
             name: "php",
             version: "0.25.1",
         },
-        "typescript" if variant == Some("tsx") || (variant.is_none() && ext == "tsx") => Reference {
-            grammar: tree_sitter_typescript::LANGUAGE_TSX.into(),
-            name: "tsx",
-            version: "0.23.2",
-        },
-        "typescript"
-            if variant == Some("typescript") || (variant.is_none() && ext != "tsx") => Reference {
-            grammar: tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            name: "typescript",
-            version: "0.23.2",
-        },
+        "typescript" if variant == Some("tsx") || (variant.is_none() && ext == "tsx") => {
+            Reference {
+                grammar: tree_sitter_typescript::LANGUAGE_TSX.into(),
+                name: "tsx",
+                version: "0.23.2",
+            }
+        }
+        "typescript" if variant == Some("typescript") || (variant.is_none() && ext != "tsx") => {
+            Reference {
+                grammar: tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                name: "typescript",
+                version: "0.23.2",
+            }
+        }
         "javascript" | "js" => Reference {
             grammar: tree_sitter_javascript::LANGUAGE.into(),
             name: "javascript",
@@ -302,15 +305,7 @@ fn process_source(lang: &str, path: &Path, bytes: &[u8]) -> FileResult {
         let Some(language) = Language::by_name(asast_lang) else {
             return Ok(None);
         };
-        let mut parser = Parser::with_limits(
-            language,
-            Limits {
-                nodes: u32::try_from(bytes.len().saturating_mul(8).max(65_536)).unwrap_or(u32::MAX),
-                stack: 32_768,
-                tokens: u32::try_from(bytes.len().saturating_mul(4).max(65_536))
-                    .unwrap_or(u32::MAX),
-            },
-        );
+        let mut parser = Parser::new(language);
         let tree = parser.parse(source).map_err(|error| error.to_string())?;
         check_asast_tree(&tree)?;
         Ok::<_, String>(Some(tree))
@@ -365,10 +360,11 @@ fn run() -> Result<ExitCode, String> {
     let mut operational_failed = false;
     let first_reference = reference(&lang, Path::new(&files[0].0));
     println!(
-        "# language={lang}\tasast_grammar={}\ttree_sitter_grammar={}\ttree_sitter_version={}",
-        "Language::by_name",
+        "# language={lang}\tasast_grammar=Language::by_name\ttree_sitter_grammar={}\ttree_sitter_version={}",
         first_reference.as_ref().map_or("unsupported", |r| r.name),
-        first_reference.as_ref().map_or("unsupported", |r| r.version)
+        first_reference
+            .as_ref()
+            .map_or("unsupported", |r| r.version)
     );
     println!(
         "path\tbytes\tasast_status\tasast_errors\tasast_first_error\tasast_nodes\ttree_sitter_status\ttree_sitter_first_error\ttree_sitter_errors\ttree_sitter_missing\ttree_sitter_nodes\ttree_sitter_grammar\ttree_sitter_version"
@@ -518,19 +514,23 @@ mod tests {
         let tsx = reference("typescript", Path::new("x.tsx")).unwrap();
         let mut parser = TsParser::new();
         parser.set_language(&tsx.grammar).unwrap();
-        assert!(!parser
-            .parse("const el = <Component />;", None)
-            .unwrap()
-            .root_node()
-            .has_error());
+        assert!(
+            !parser
+                .parse("const el = <Component />;", None)
+                .unwrap()
+                .root_node()
+                .has_error()
+        );
 
         let typescript = reference("typescript", Path::new("x.ts")).unwrap();
         parser.set_language(&typescript.grammar).unwrap();
-        assert!(parser
-            .parse("const el = <Component />;", None)
-            .unwrap()
-            .root_node()
-            .has_error());
+        assert!(
+            parser
+                .parse("const el = <Component />;", None)
+                .unwrap()
+                .root_node()
+                .has_error()
+        );
     }
 
     #[test]
@@ -566,5 +566,18 @@ mod tests {
         assert_eq!(rows[1].ts_status, "clean");
         assert!(!rows[1].failed);
         assert_eq!(invalid.len() + valid.len(), 10);
+    }
+
+    #[test]
+    fn ambiguous_syntax_error_falls_back_to_rejected_not_runtime_error() {
+        let mut src = String::from("void f(int a, int b) {\n");
+        for i in 0..36 {
+            src.push_str(&format!("  int v{i} = (a) + b;\n"));
+        }
+        src.push_str("  int broken = ;\n}\n");
+        let row = process_source("cpp", Path::new("broken.cpp"), src.as_bytes());
+        assert_eq!(row.as_status, "rejected");
+        assert!(!row.failed);
+        assert!(row.as_errors > 0);
     }
 }

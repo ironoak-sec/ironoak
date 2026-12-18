@@ -60,26 +60,41 @@ name = "ironoak"
 version = "0.1.0"
 dependencies = [
  "ironoak-abi",
+ "ironoak-asm",
  "ironoak-bash",
  "ironoak-c",
  "ironoak-cpp",
  "ironoak-csharp",
+ "ironoak-dockerfile",
  "ironoak-go",
  "ironoak-grammar",
+ "ironoak-hcl",
  "ironoak-html",
  "ironoak-java",
  "ironoak-json",
+ "ironoak-kotlin",
  "ironoak-php",
  "ironoak-python",
+ "ironoak-ruby",
  "ironoak-rust",
  "ironoak-sql",
+ "ironoak-swift",
  "ironoak-toml",
  "ironoak-typescript",
+ "ironoak-yaml",
 ]
 
 [[package]]
 name = "ironoak-abi"
 version = "0.1.0"
+
+[[package]]
+name = "ironoak-asm"
+version = "0.1.0"
+dependencies = [
+ "ironoak-abi",
+ "ironoak-grammar",
+]
 
 [[package]]
 name = "ironoak-bash"
@@ -135,6 +150,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironoak-dockerfile"
+version = "0.1.0"
+dependencies = [
+ "ironoak-abi",
+ "ironoak-grammar",
+]
+
+[[package]]
 name = "ironoak-go"
 version = "0.1.0"
 dependencies = [
@@ -148,6 +171,14 @@ name = "ironoak-grammar"
 version = "0.1.0"
 dependencies = [
  "ironoak-abi",
+]
+
+[[package]]
+name = "ironoak-hcl"
+version = "0.1.0"
+dependencies = [
+ "ironoak-abi",
+ "ironoak-grammar",
 ]
 
 [[package]]
@@ -175,6 +206,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironoak-kotlin"
+version = "0.1.0"
+dependencies = [
+ "ironoak-abi",
+ "ironoak-grammar",
+]
+
+[[package]]
 name = "ironoak-php"
 version = "0.1.0"
 dependencies = [
@@ -184,6 +223,14 @@ dependencies = [
 
 [[package]]
 name = "ironoak-python"
+version = "0.1.0"
+dependencies = [
+ "ironoak-abi",
+ "ironoak-grammar",
+]
+
+[[package]]
+name = "ironoak-ruby"
 version = "0.1.0"
 dependencies = [
  "ironoak-abi",
@@ -207,6 +254,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironoak-swift"
+version = "0.1.0"
+dependencies = [
+ "ironoak-abi",
+ "ironoak-grammar",
+]
+
+[[package]]
 name = "ironoak-toml"
 version = "0.1.0"
 dependencies = [
@@ -216,6 +271,14 @@ dependencies = [
 
 [[package]]
 name = "ironoak-typescript"
+version = "0.1.0"
+dependencies = [
+ "ironoak-abi",
+ "ironoak-grammar",
+]
+
+[[package]]
+name = "ironoak-yaml"
 version = "0.1.0"
 dependencies = [
  "ironoak-abi",
