@@ -118,11 +118,11 @@ const ROLE_TABLES: &[(SyntaxRole, &str)] = &[
     ),
     (
         Switch,
-        "switch_statement switch_expression match_statement match_expression select_statement",
+        "switch_statement unmatched_switch_statement switch_expression match_statement match_expression select_statement",
     ),
     (
         SwitchArm,
-        "switch_clause switch_group switch_section switch_case switch_arm case_clause case_labeled_statement case_arm case_final_arm match_arm block_match_arm type_switch_clause communication_clause",
+        "switch_clause switch_group switch_section switch_case switch_arm case_clause case_labeled_statement unmatched_case_statement terminal_case_label case_arm case_final_arm match_arm block_match_arm type_switch_clause communication_clause",
     ),
     (
         Loop,

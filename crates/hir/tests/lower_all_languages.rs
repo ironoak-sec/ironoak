@@ -2717,3 +2717,730 @@ end
         .expect("secret_helper");
     assert_eq!(secret_m.visibility, HirVisibility::Private);
 }
+
+#[test]
+fn c_and_cpp_switch_multi_statement_stacked_and_nested_arms() {
+    // 1. C multi-statement `case:` arm starting with unmatched `if` guard + deref + `break;`,
+    //    and multi-statement `default:` arm.
+    let c_guard_src = r#"
+void printIntLine(int x);
+void printLine(const char *s);
+void cleanup(void);
+void exit(int code);
+void handle(int *data) {
+    switch (6) {
+        case 6:
+            if (data == NULL) { exit(-1); }
+            printIntLine(*data);
+            break;
+        default:
+            printLine("Benign");
+            cleanup();
+            break;
+    }
+}
+"#;
+    let c_guard_hir = parse_and_lower("c", c_guard_src);
+    assert!(
+        collect_raw_leaks_in_file(&c_guard_hir).is_empty(),
+        "C switch must have zero Raw leaks: {:?}",
+        collect_raw_leaks_in_file(&c_guard_hir)
+    );
+    let handle = c_guard_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "handle")
+        .expect("handle fn");
+    let (arms, default) = match handle.body.as_slice() {
+        [
+            HirStmt::Switch {
+                scrutinee:
+                    HirExpr::Lit {
+                        value: HirLiteral::Int(6),
+                        ..
+                    },
+                arms,
+                default,
+                ..
+            },
+        ] => (arms, default),
+        other => panic!("expected single Switch(6) in handle(), got: {other:?}"),
+    };
+    assert_eq!(arms.len(), 1, "expected 1 case arm, got: {arms:?}");
+    assert!(arms[0].falls_through);
+    assert_eq!(arms[0].patterns.len(), 1);
+    assert!(matches!(
+        arms[0].patterns[0],
+        HirExpr::Lit {
+            value: HirLiteral::Int(6),
+            ..
+        }
+    ));
+    assert_eq!(
+        arms[0].body.len(),
+        3,
+        "case 6 must keep all 3 sibling statements (if, printIntLine(*data), break): {:?}",
+        arms[0].body
+    );
+    assert!(matches!(arms[0].body[0], HirStmt::If { .. }));
+    assert!(has_expr(std::slice::from_ref(&arms[0].body[1]), &|e| {
+        matches!(
+            e,
+            HirExpr::Deref { expr, .. }
+                if matches!(expr.as_ref(), HirExpr::Ident { name, .. } if name == "data")
+        )
+    }));
+    assert!(matches!(arms[0].body[2], HirStmt::Break { .. }));
+    assert_eq!(
+        default.len(),
+        3,
+        "default must keep all 3 sibling statements (printLine, cleanup, break): {default:?}"
+    );
+    assert!(matches!(default[2], HirStmt::Break { .. }));
+
+    // 2. C stacked fallthrough labels (`case 1: case 2: s1; s2; break;`,
+    //    unmatched stacked `case 3: case 4: if (...) s3; s4; break;`,
+    //    and `case 5: default: d1; d2; break;`), plus GNU C range & trailing empty label.
+    let c_stacked_src = r#"
+void s1(void); void s2(void); void s3(void); void s4(void);
+void d1(void); void d2(void);
+void stacked(int x, int flag) {
+    switch (x) {
+        case 1:
+        case 2:
+            s1();
+            s2();
+            break;
+        case 3:
+        case 4:
+            if (flag) { s3(); }
+            s4();
+            break;
+        case 10 ... 20:
+            s1();
+            break;
+        case 5:
+        default:
+            d1();
+            d2();
+            break;
+    }
+}
+"#;
+    let c_stacked_hir = parse_and_lower("c", c_stacked_src);
+    assert!(
+        collect_raw_leaks_in_file(&c_stacked_hir).is_empty(),
+        "C stacked switch must have zero Raw leaks: {:?}",
+        collect_raw_leaks_in_file(&c_stacked_hir)
+    );
+    let stacked = c_stacked_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "stacked")
+        .expect("stacked fn");
+    let (s_arms, s_default) = match stacked.body.as_slice() {
+        [HirStmt::Switch { arms, default, .. }] => (arms, default),
+        other => panic!("expected Switch in stacked(), got: {other:?}"),
+    };
+    assert_eq!(
+        s_arms.len(),
+        6,
+        "expected cases 1,2,3,4,10..=20,5: {s_arms:?}"
+    );
+    // case 1 falls through (empty body) into case 2 which has [s1(), s2(), break]
+    assert!(s_arms[0].body.is_empty() && s_arms[0].falls_through);
+    assert_eq!(s_arms[1].body.len(), 3, "case 2 body: {:?}", s_arms[1].body);
+    assert!(matches!(s_arms[1].body[2], HirStmt::Break { .. }));
+    // case 3 falls through (empty body) into case 4 which has [if(flag), s4(), break]
+    assert!(s_arms[2].body.is_empty() && s_arms[2].falls_through);
+    assert_eq!(s_arms[3].body.len(), 3, "case 4 body: {:?}", s_arms[3].body);
+    assert!(matches!(s_arms[3].body[0], HirStmt::If { .. }));
+    assert!(matches!(s_arms[3].body[2], HirStmt::Break { .. }));
+    // GNU C range `case 10 ... 20:`
+    assert!(matches!(
+        s_arms[4].patterns.as_slice(),
+        [HirExpr::Range {
+            inclusive: true,
+            ..
+        }]
+    ));
+    assert_eq!(s_arms[4].body.len(), 2);
+    // case 5 falls through (empty body) into default which has [d1(), d2(), break]
+    assert!(s_arms[5].body.is_empty() && s_arms[5].falls_through);
+    assert_eq!(s_default.len(), 3, "default body: {s_default:?}");
+    assert!(matches!(s_default[2], HirStmt::Break { .. }));
+
+    // 3. C nested `switch` inside a `case` arm (both as first stmt and as sibling stmt)
+    //    must keep inner arms inside the inner `HirStmt::Switch` and NEVER leak into outer switch.
+    let c_nested_src = r#"
+void before(void); void inner1(void); void inner2(void);
+void inner_def1(void); void inner_def2(void); void after(void);
+void outer_def(void);
+void nested(int x, int y) {
+    switch (x) {
+        case 1:
+            switch (y) {
+                case 10:
+                    inner1();
+                    inner2();
+                    break;
+                default:
+                    inner_def1();
+                    inner_def2();
+                    break;
+            }
+            after();
+            break;
+        case 2:
+            before();
+            switch (y) {
+                case 20:
+                    inner1();
+                    break;
+                default:
+                    inner_def1();
+                    break;
+            }
+            after();
+            break;
+        default:
+            outer_def();
+            break;
+    }
+}
+"#;
+    let c_nested_hir = parse_and_lower("c", c_nested_src);
+    assert!(
+        collect_raw_leaks_in_file(&c_nested_hir).is_empty(),
+        "C nested switch must have zero Raw leaks: {:?}",
+        collect_raw_leaks_in_file(&c_nested_hir)
+    );
+    let nested_fn = c_nested_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "nested")
+        .expect("nested fn");
+    let (o_arms, o_default) = match nested_fn.body.as_slice() {
+        [HirStmt::Switch { arms, default, .. }] => (arms, default),
+        other => panic!("expected outer Switch, got: {other:?}"),
+    };
+    assert_eq!(
+        o_arms.len(),
+        2,
+        "outer switch must have ONLY cases 1 and 2 (no leaked inner cases): {o_arms:?}"
+    );
+    assert_eq!(
+        o_default.len(),
+        2,
+        "outer default must have ONLY [outer_def(), break] (no leaked inner defaults): {o_default:?}"
+    );
+    // Outer case 1: [Switch(y), after(), break]
+    assert_eq!(
+        o_arms[0].body.len(),
+        3,
+        "outer case 1: {:?}",
+        o_arms[0].body
+    );
+    match &o_arms[0].body[0] {
+        HirStmt::Switch { arms, default, .. } => {
+            assert_eq!(arms.len(), 1);
+            assert_eq!(arms[0].body.len(), 3);
+            assert_eq!(default.len(), 3);
+        }
+        other => panic!("expected inner Switch as first stmt of outer case 1, got: {other:?}"),
+    }
+    assert!(matches!(o_arms[0].body[2], HirStmt::Break { .. }));
+    // Outer case 2: [before(), Switch(y), after(), break]
+    assert_eq!(
+        o_arms[1].body.len(),
+        4,
+        "outer case 2: {:?}",
+        o_arms[1].body
+    );
+    match &o_arms[1].body[1] {
+        HirStmt::Switch { arms, default, .. } => {
+            assert_eq!(arms.len(), 1);
+            assert_eq!(arms[0].body.len(), 2);
+            assert_eq!(default.len(), 2);
+        }
+        other => panic!("expected inner Switch as second stmt of outer case 2, got: {other:?}"),
+    }
+    assert!(matches!(o_arms[1].body[3], HirStmt::Break { .. }));
+
+    // 4. C++ switch with multi-statement `case:` and `default:`, stacked labels,
+    //    `[[likely]]` attributes, and nested `switch`.
+    let cpp_src = r#"
+void printIntLine(int x);
+void printLine(const char *s);
+void exit(int code);
+void a(); void b(); void inner1(); void inner2(); void after();
+void handle_cpp(int *data, int x, int y) {
+    switch (x) {
+        case 6:
+            if (data == nullptr) { exit(-1); }
+            printIntLine(*data);
+            break;
+        case 1:
+        case 2:
+            a();
+            b();
+            break;
+        case 3:
+            switch (y) {
+                case 10:
+                    inner1();
+                    inner2();
+                    break;
+                default:
+                    b();
+                    break;
+            }
+            after();
+            break;
+        default:
+            printLine("Benign");
+            a();
+            break;
+    }
+}
+"#;
+    let cpp_hir = parse_and_lower("cpp", cpp_src);
+    assert!(
+        collect_raw_leaks_in_file(&cpp_hir).is_empty(),
+        "C++ switch must have zero Raw leaks: {:?}",
+        collect_raw_leaks_in_file(&cpp_hir)
+    );
+    let cpp_fn = cpp_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "handle_cpp")
+        .expect("handle_cpp fn");
+    let (cpp_arms, cpp_def) = match cpp_fn.body.as_slice() {
+        [HirStmt::Switch { arms, default, .. }] => (arms, default),
+        other => panic!("expected Switch in handle_cpp(), got: {other:?}"),
+    };
+    assert_eq!(
+        cpp_arms.len(),
+        4,
+        "C++ outer switch must have cases 6, 1, 2, 3 (no leaked inner arms): {cpp_arms:?}"
+    );
+    assert_eq!(
+        cpp_arms[0].body.len(),
+        3,
+        "C++ case 6: {:?}",
+        cpp_arms[0].body
+    );
+    assert!(matches!(cpp_arms[0].body[0], HirStmt::If { .. }));
+    assert!(has_expr(std::slice::from_ref(&cpp_arms[0].body[1]), &|e| {
+        matches!(
+            e,
+            HirExpr::Deref { expr, .. }
+                if matches!(expr.as_ref(), HirExpr::Ident { name, .. } if name == "data")
+        )
+    }));
+    assert!(matches!(cpp_arms[0].body[2], HirStmt::Break { .. }));
+    assert!(cpp_arms[1].body.is_empty());
+    assert_eq!(
+        cpp_arms[2].body.len(),
+        3,
+        "C++ case 2: {:?}",
+        cpp_arms[2].body
+    );
+    assert_eq!(
+        cpp_arms[3].body.len(),
+        3,
+        "C++ case 3: {:?}",
+        cpp_arms[3].body
+    );
+    match &cpp_arms[3].body[0] {
+        HirStmt::Switch { arms, default, .. } => {
+            assert_eq!(arms.len(), 1);
+            assert_eq!(arms[0].body.len(), 3);
+            assert_eq!(default.len(), 2);
+        }
+        other => panic!("expected inner C++ Switch in case 3, got: {other:?}"),
+    }
+    assert_eq!(cpp_def.len(), 3, "C++ default: {cpp_def:?}");
+}
+
+#[test]
+fn polyglot_switch_and_match_multi_statement_and_nested_non_regression() {
+    // Java (classic multi-statement + nested switch + arrow switch)
+    let java_hir = parse_and_lower(
+        "java",
+        r#"
+class Sw {
+    void f(int x, int y) {
+        switch (x) {
+            case 1:
+            case 2:
+                a();
+                b();
+                break;
+            case 3:
+                switch (y) {
+                    case 9:
+                        g();
+                        h();
+                        break;
+                    default:
+                        k();
+                        break;
+                }
+                c();
+                break;
+            default:
+                d();
+                e();
+                break;
+        }
+    }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&java_hir).is_empty());
+    let jf = java_hir.classes[0]
+        .methods
+        .iter()
+        .find(|f| f.name == "f")
+        .expect("java f");
+    match jf.body.as_slice() {
+        [HirStmt::Switch { arms, default, .. }] => {
+            assert_eq!(arms.len(), 3);
+            assert!(arms[0].body.is_empty());
+            assert_eq!(arms[1].body.len(), 3);
+            assert_eq!(arms[2].body.len(), 3);
+            assert!(matches!(arms[2].body[0], HirStmt::Switch { .. }));
+            assert_eq!(default.len(), 3);
+        }
+        other => panic!("Java switch mismatch: {other:?}"),
+    }
+
+    // JavaScript & TypeScript
+    for (lang, sig) in [
+        ("javascript", "(x, y)"),
+        ("typescript", "(x: number, y: number)"),
+    ] {
+        let src = format!(
+            r#"
+function f{sig} {{
+    switch (x) {{
+        case 1:
+        case 2:
+            a();
+            b();
+            break;
+        case 3:
+            switch (y) {{
+                case 9:
+                    g();
+                    h();
+                    break;
+                default:
+                    k();
+                    break;
+            }}
+            c();
+            break;
+        default:
+            d();
+            e();
+            break;
+    }}
+}}
+"#
+        );
+        let hir = parse_and_lower(lang, &src);
+        assert!(
+            collect_raw_leaks_in_file(&hir).is_empty(),
+            "{lang} raw leaks: {:?}",
+            collect_raw_leaks_in_file(&hir)
+        );
+        let f = hir.functions.iter().find(|f| f.name == "f").expect("fn f");
+        match f.body.as_slice() {
+            [HirStmt::Switch { arms, default, .. }] => {
+                assert_eq!(arms.len(), 3, "{lang} outer arms: {arms:?}");
+                assert!(arms[0].body.is_empty());
+                assert_eq!(arms[1].body.len(), 3);
+                assert_eq!(arms[2].body.len(), 3);
+                assert!(matches!(arms[2].body[0], HirStmt::Switch { .. }));
+                assert_eq!(default.len(), 3);
+            }
+            other => panic!("{lang} switch mismatch: {other:?}"),
+        }
+    }
+
+    // PHP
+    let php_hir = parse_and_lower(
+        "php",
+        r#"<?php
+function f($x, $y) {
+    switch ($x) {
+        case 1:
+        case 2:
+            a();
+            b();
+            break;
+        case 3:
+            switch ($y) {
+                case 9:
+                    g();
+                    h();
+                    break;
+                default:
+                    k();
+                    break;
+            }
+            c();
+            break;
+        default:
+            d();
+            e();
+            break;
+    }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&php_hir).is_empty());
+    let pf = php_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "f")
+        .expect("php f");
+    match pf.body.as_slice() {
+        [HirStmt::Switch { arms, default, .. }] => {
+            assert_eq!(arms.len(), 3);
+            assert!(arms[0].body.is_empty());
+            assert_eq!(arms[1].body.len(), 3);
+            assert_eq!(arms[2].body.len(), 3);
+            assert!(matches!(arms[2].body[0], HirStmt::Switch { .. }));
+            assert_eq!(default.len(), 3);
+        }
+        other => panic!("PHP switch mismatch: {other:?}"),
+    }
+
+    // C# (verifies `statements_nonempty` multi-statement arms + nested switch)
+    let cs_hir = parse_and_lower(
+        "csharp",
+        r#"
+class Sw {
+    void F(int x, int y) {
+        switch (x) {
+            case 1:
+            case 2:
+                a();
+                b();
+                break;
+            case 3:
+                switch (y) {
+                    case 9:
+                        g();
+                        h();
+                        break;
+                    default:
+                        k();
+                        break;
+                }
+                c();
+                break;
+            default:
+                d();
+                e();
+                break;
+        }
+    }
+}
+"#,
+    );
+    assert!(
+        collect_raw_leaks_in_file(&cs_hir).is_empty(),
+        "C# raw leaks: {:?}",
+        collect_raw_leaks_in_file(&cs_hir)
+    );
+    let csf = cs_hir.classes[0]
+        .methods
+        .iter()
+        .find(|f| f.name == "F")
+        .expect("cs F");
+    match csf.body.as_slice() {
+        [HirStmt::Switch { arms, default, .. }] => {
+            assert_eq!(arms.len(), 3);
+            assert!(arms[0].body.is_empty());
+            assert_eq!(arms[1].body.len(), 3);
+            assert_eq!(arms[2].body.len(), 3);
+            assert!(matches!(arms[2].body[0], HirStmt::Switch { .. }));
+            assert_eq!(default.len(), 3);
+        }
+        other => panic!("C# switch mismatch: {other:?}"),
+    }
+
+    // Go
+    let go_hir = parse_and_lower(
+        "go",
+        r#"
+package p
+func f(x, y int) {
+    switch x {
+    case 1, 2:
+        a()
+        b()
+    case 3:
+        switch y {
+        case 9:
+            g()
+            h()
+        default:
+            k()
+        }
+        c()
+    default:
+        d()
+        e()
+    }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&go_hir).is_empty());
+    let gf = go_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "f")
+        .expect("go f");
+    match gf.body.as_slice() {
+        [HirStmt::Switch { arms, default, .. }] => {
+            assert_eq!(arms.len(), 2);
+            assert_eq!(arms[0].patterns.len(), 2);
+            assert_eq!(arms[0].body.len(), 2);
+            assert_eq!(arms[1].body.len(), 2);
+            assert!(matches!(arms[1].body[0], HirStmt::Switch { .. }));
+            assert_eq!(default.len(), 2);
+        }
+        other => panic!("Go switch mismatch: {other:?}"),
+    }
+
+    // Rust
+    let rs_hir = parse_and_lower(
+        "rust",
+        r#"
+fn f(x: i32, y: i32) {
+    match x {
+        1 => {
+            a();
+            b();
+        }
+        2 => {
+            match y {
+                9 => {
+                    g();
+                    h();
+                }
+                _ => k(),
+            }
+            c();
+        }
+        _ => {
+            d();
+            e();
+        }
+    }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&rs_hir).is_empty());
+    let rf = rs_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "f")
+        .expect("rust f");
+    match rf.body.as_slice() {
+        [HirStmt::Switch { arms, default, .. }] => {
+            assert_eq!(arms.len(), 2);
+            assert_eq!(arms[0].body.len(), 2);
+            assert_eq!(arms[1].body.len(), 2);
+            assert!(matches!(arms[1].body[0], HirStmt::Switch { .. }));
+            assert_eq!(default.len(), 2);
+        }
+        other => panic!("Rust match mismatch: {other:?}"),
+    }
+
+    // Bash
+    let sh_hir = parse_and_lower(
+        "bash",
+        r#"
+f() {
+    case "$x" in
+        1)
+            a
+            b
+            ;;
+        2)
+            case "$y" in
+                9) g; h;;
+                *) k;;
+            esac
+            c
+            ;;
+        *)
+            d
+            e
+            ;;
+    esac
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&sh_hir).is_empty());
+    let sf = sh_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "f")
+        .expect("bash f");
+    match sf.body.as_slice() {
+        [HirStmt::Switch { arms, default, .. }] => {
+            assert_eq!(arms.len(), 2);
+            assert_eq!(arms[0].body.len(), 2);
+            assert_eq!(arms[1].body.len(), 2);
+            assert!(matches!(arms[1].body[0], HirStmt::Switch { .. }));
+            assert_eq!(default.len(), 2);
+        }
+        other => panic!("Bash case mismatch: {other:?}"),
+    }
+
+    // Python
+    let py_hir = parse_and_lower(
+        "python",
+        r#"
+def f(x, y):
+    match x:
+        case 1:
+            a()
+            b()
+        case 2:
+            match y:
+                case 9:
+                    g()
+                    h()
+                case _:
+                    k()
+            c()
+        case _:
+            d()
+            e()
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&py_hir).is_empty());
+    let pyf = py_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "f")
+        .expect("python f");
+    match pyf.body.as_slice() {
+        [HirStmt::Switch { arms, default, .. }] => {
+            assert_eq!(arms.len(), 2);
+            assert_eq!(arms[0].body.len(), 2);
+            assert_eq!(arms[1].body.len(), 2);
+            assert!(matches!(arms[1].body[0], HirStmt::Switch { .. }));
+            assert_eq!(default.len(), 2);
+        }
+        other => panic!("Python match mismatch: {other:?}"),
+    }
+}

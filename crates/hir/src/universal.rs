@@ -27,7 +27,7 @@ const TRIVIA: &str = "NEWLINE INDENT DEDENT newline_semicolon optional_asi state
 const BASH_TRIVIA: &str = "linebreak spacing optional_spacing horizontal_space newline separator";
 const SKIP_SCOPE_K: &str =
     "package_clause package_declaration module_declaration preproc_pragma access_specifier";
-const STMT_WRAP: &str = "statement matched_statement closed_statement open_statement simple_statement statement_node non_if_statement non_control_statement jump_statement control_statement control_matched_statement unmatched_statement matched_if_statement short_echo_statement";
+const STMT_WRAP: &str = "statement matched_statement closed_statement open_statement simple_statement statement_node non_if_statement non_control_statement jump_statement loop_control_statement control_statement control_matched_statement unmatched_statement matched_if_statement short_echo_statement";
 const EXPR_STMT: &str = "expression_statement statement_expression top_level_expression_statement coroutine_expression_statement stmt_star_exprs starred_expressions expression top_expression bare_match_expression";
 const STMT_KW: &str = "if for foreach while do try switch match return throw raise break continue goto import from echo assert del pass defer go using with yield lock synchronized fixed global nonlocal print exec <?=";
 const FN_SIG_FLAT: &str = "function_tail fn_sig_tail fn_method_tail scoped_function_definition function_header function_declarator parenthesized_function_declarator parenthesized_definition_header parenthesized_function_header old_style_function_header";
@@ -1740,44 +1740,95 @@ fn if_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
     }
 }
 
-fn switch_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
-    let (sp, c, mut scrut) = (cx.span(n), cx.dn(), None);
-    for x in cx.ne(n) {
-        let t = cx.trim(x);
-        if in_words(") { : in", t) {
+const SWITCH_BLOCK_FLAT: &str = "block_items terminal_labels terminal_label conditional_compound conditional_if_compound conditional_plain_compound statements statement_sequence";
+
+enum ActiveSwitchArm {
+    None,
+    Arm(usize),
+    Default,
+}
+
+fn unwrap_switch_item<'t, 'g>(cx: Ctx<'_>, mut n: N<'t, 'g>) -> N<'t, 'g> {
+    for _ in 0..96 {
+        let k = n.kind();
+        if matches!(k, "attributed_statement" | "unmatched_attributed_statement") {
+            if let Some(inner) = cx
+                .ne(n)
+                .into_iter()
+                .find(|x| cx.role(*x) != SyntaxRole::Decorator && x.kind() != "c23_attribute")
+            {
+                n = inner;
+                continue;
+            }
             break;
         }
-        if !in_words("switch match case select (", t)
-            && scrut.is_none()
-            && !matches!(cx.role(x), SyntaxRole::Block | SyntaxRole::SwitchArm)
-        {
-            // C# wraps `switch (expr)` scrutinee in `(arguments (argument (expression ...)))`
-            // which is excluded from generic single-child unwrapping (`UNWRAP_EXCL`).
-            let unwrapped = if x.kind() == "arguments" {
-                let args = cx.flat(vec![x], ARG_FLAT);
-                args.into_iter()
-                    .find(|a| !in_words("( ) ,", cx.trim(*a)))
-                    .unwrap_or(x)
-            } else {
-                x
-            };
-            scrut = Some(expr(c, unwrapped));
+        if cx.role(n) != SyntaxRole::Transparent {
+            break;
+        }
+        let kids = cx.ne(n);
+        if kids.len() == 1 {
+            n = kids[0];
+        } else {
+            break;
         }
     }
-    let ft = in_words("c cpp java javascript typescript php php_only", cx.lang);
-    let (mut arms, mut default) = (Vec::new(), Vec::new());
-    for arm in collect_matching(n, |x| cx.role(x) == SyntaxRole::SwitchArm) {
+    n
+}
+
+fn collect_direct_switch_arms<'t, 'g>(cx: Ctx<'_>, roots: &[N<'t, 'g>]) -> Vec<N<'t, 'g>> {
+    let mut out = Vec::new();
+    let mut st: Vec<N<'t, 'g>> = roots.iter().copied().rev().collect();
+    while let Some(node) = st.pop() {
+        match cx.role(node) {
+            SyntaxRole::SwitchArm => out.push(node),
+            SyntaxRole::Switch => {}
+            _ => st.extend(rev(node.children().collect())),
+        }
+    }
+    out
+}
+
+fn lower_switch_arm(
+    cx: Ctx<'_>,
+    c: Ctx<'_>,
+    initial_arm: N<'_, '_>,
+    ft: bool,
+    arms: &mut Vec<HirSwitchArm>,
+    default: &mut Vec<HirStmt>,
+    active: &mut ActiveSwitchArm,
+) {
+    let mut cur = Some(initial_arm);
+    while let Some(arm) = cur.take() {
         let at = cx.trim(arm);
+        let arm_kids = cx.ne(arm);
         let is_def = at.starts_with("default")
             || at.starts_with("case _")
             || at.starts_with("_ =>")
-            || at.starts_with("*)");
-        let (mut pats, mut body, mut sep) = (Vec::new(), Vec::new(), false);
-        for x in cx.ne(arm) {
+            || at.starts_with("*)")
+            || (cx.lang == "cpp"
+                && arm_kids
+                    .iter()
+                    .take_while(|x| cx.trim(**x) != ":")
+                    .any(|x| cx.trim(*x) == "default"));
+        let mut skip_cpp_attr =
+            cx.lang == "cpp" && arm_kids.first().is_some_and(|x| cx.trim(*x) == "[");
+        let (mut pats, mut body, mut sep, mut saw_ellipsis) =
+            (Vec::new(), Vec::new(), false, false);
+        let mut next_arm = None;
+        for x in arm_kids {
             let (ck, ct) = (x.kind(), cx.trim(x));
+            if skip_cpp_attr {
+                if matches!(ct, "case" | "default") {
+                    skip_cpp_attr = false;
+                }
+                continue;
+            }
             match (ck, ct) {
-                (_, "case" | "default" | ";;" | ";" | ",") => {}
-                (_, ":" | "=>" | ")") if !sep => sep = true,
+                (_, "case" | "default" | ";;" | ",") => {}
+                (_, ";") if !sep && cx.is_php() => sep = true,
+                (_, ";") => {}
+                (_, ":" | "=>" | "->" | ")") if !sep => sep = true,
+                (_, "...") if !sep => saw_ellipsis = true,
                 ("switch_labels", _) => {
                     for lbl in collect_matching(x, |y| y.kind() == "switch_label") {
                         let pt = cx
@@ -1807,18 +1858,42 @@ fn switch_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
                             }
                         }
                     } else if !matches!(ct, "_" | "*") {
-                        pats.push(expr(c, x));
+                        let e = expr(c, x);
+                        if saw_ellipsis && let Some(start) = pats.pop() {
+                            let range_sp = Span::new(start.span().start, e.span().end);
+                            pats.push(HirExpr::Range {
+                                start: Some(Box::new(start)),
+                                end: Some(Box::new(e)),
+                                inclusive: true,
+                                span: range_sp,
+                            });
+                            saw_ellipsis = false;
+                        } else {
+                            pats.push(e);
+                        }
                     }
                 }
                 _ => {
+                    if matches!(ck, "case_pragma_block" | "pragma_line" | "conditional_line") {
+                        continue;
+                    }
+                    let ux = unwrap_switch_item(cx, x);
+                    if cx.role(ux) == SyntaxRole::SwitchArm {
+                        next_arm = Some(ux);
+                        break;
+                    }
                     if matches!(
                         ck,
                         "statements"
                             | "statement_list"
+                            | "statements_nonempty"
                             | "block_items"
                             | "statements_open"
                             | "statements_body"
                             | "switch_block_statements"
+                            | "switch_statement_list"
+                            | "switch_statement_sequence"
+                            | "contents"
                     ) {
                         body.extend(block(c, x));
                     } else {
@@ -1829,6 +1904,7 @@ fn switch_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
         }
         if is_def {
             default.extend(body);
+            *active = ActiveSwitchArm::Default;
         } else {
             arms.push(HirSwitchArm {
                 patterns: pats,
@@ -1836,6 +1912,100 @@ fn switch_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
                 falls_through: ft,
                 span: cx.span(arm),
             });
+            *active = ActiveSwitchArm::Arm(arms.len() - 1);
+        }
+        cur = next_arm;
+    }
+}
+
+fn switch_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
+    let (sp, c, mut scrut) = (cx.span(n), cx.dn(), None);
+    if cx.d >= MAX_DEPTH {
+        return HirStmt::Switch {
+            scrutinee: lit_e(HirLiteral::Null, sp),
+            arms: Vec::new(),
+            default: Vec::new(),
+            span: sp,
+        };
+    }
+    let kids = cx.ne(n);
+    let mut body_start = None;
+    for (i, &x) in kids.iter().enumerate() {
+        let t = cx.trim(x);
+        if in_words(") { : in", t) {
+            body_start = Some(i + 1);
+            break;
+        }
+        if matches!(cx.role(x), SyntaxRole::Block | SyntaxRole::SwitchArm)
+            || matches!(x.kind(), "switch_body" | "switch_expr_body")
+        {
+            body_start = Some(i);
+            break;
+        }
+        if !in_words("switch match case select (", t) && scrut.is_none() {
+            // C# wraps `switch (expr)` scrutinee in `(arguments (argument (expression ...)))`
+            // which is excluded from generic single-child unwrapping (`UNWRAP_EXCL`).
+            let unwrapped = if x.kind() == "arguments" {
+                let args = cx.flat(vec![x], ARG_FLAT);
+                args.into_iter()
+                    .find(|a| !in_words("( ) ,", cx.trim(*a)))
+                    .unwrap_or(x)
+            } else {
+                x
+            };
+            scrut = Some(expr(c, unwrapped));
+        }
+    }
+    let body_nodes = body_start.map(|i| &kids[i..]).unwrap_or(&[]);
+    let ft = in_words("c cpp java javascript typescript php php_only", cx.lang);
+    let (mut arms, mut default) = (Vec::new(), Vec::new());
+    let mut active = ActiveSwitchArm::None;
+
+    let flat_body = if body_nodes.len() == 1 {
+        let u = unwrap_switch_item(cx, body_nodes[0]);
+        if cx.role(u) == SyntaxRole::Block {
+            Some(cx.flat(cx.ne(u), SWITCH_BLOCK_FLAT))
+        } else if cx.role(u) == SyntaxRole::SwitchArm {
+            Some(vec![u])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(items) = flat_body {
+        for item in items {
+            let (ik, it) = (item.kind(), cx.trim(item));
+            if it.is_empty()
+                || is_trivia(cx.lang, ik)
+                || in_words("; { } :", it)
+                || in_words(SKIP_SCOPE_K, ik)
+                || matches!(
+                    ik,
+                    "preprocessor_line" | "case_pragma_block" | "pragma_line" | "conditional_line"
+                )
+            {
+                continue;
+            }
+            let u = unwrap_switch_item(cx, item);
+            if cx.role(u) == SyntaxRole::SwitchArm {
+                lower_switch_arm(cx, c, u, ft, &mut arms, &mut default, &mut active);
+            } else if cx.role(u) != SyntaxRole::ClassDecl && cx.role(u) != SyntaxRole::Decorator {
+                let ss = stmt(c, item);
+                match active {
+                    ActiveSwitchArm::Arm(idx) => {
+                        arms[idx].body.extend(ss);
+                        arms[idx].span.end = arms[idx].span.end.max(cx.span(item).end);
+                    }
+                    ActiveSwitchArm::Default => default.extend(ss),
+                    ActiveSwitchArm::None => {}
+                }
+            }
+        }
+    } else {
+        for arm in collect_direct_switch_arms(cx, body_nodes) {
+            lower_switch_arm(cx, c, arm, ft, &mut arms, &mut default, &mut active);
         }
     }
     HirStmt::Switch {
