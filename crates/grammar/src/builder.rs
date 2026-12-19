@@ -1,6 +1,6 @@
 //! Build-time grammar DSL (`GrammarBuilder`) orchestrating lexer DFA and LR(1) compilation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ironoak_abi::{ModeAction, PrefixAlternative, Production, ReductionAction};
 
@@ -543,13 +543,7 @@ impl GrammarBuilder {
         let (lexer, mode_starts) = if self.modes.len() == 1 {
             (lexer::compile(&tokens, &self.limits)?, Vec::new())
         } else {
-            compile_mode_lexers(
-                &self.modes,
-                &order,
-                &self.declarations,
-                &symbol_ids,
-                &self.limits,
-            )?
+            compile_mode_lexers(&self.modes, &self.declarations, &symbol_ids, &self.limits)?
         };
         let mode_actions = if self.modes.len() == 1 {
             None
@@ -622,6 +616,7 @@ impl GrammarBuilder {
         }
         let mut shift_commitments = Vec::with_capacity(self.shift_commitments.len());
         let mut commitment_seen = BTreeSet::new();
+        let mut shift_rhs_sets: HashMap<usize, HashSet<Symbol>> = HashMap::new();
         for &(reduction, shift, lookahead) in &self.shift_commitments {
             let Some(shift_rule) = self.rules.get(shift.0) else {
                 return Err(invalid(
@@ -631,16 +626,32 @@ impl GrammarBuilder {
             let Some(token) = self.declarations.get(lookahead.0) else {
                 return Err(invalid("shift commitment lookahead is undeclared".into()));
             };
+            let rhs_has_lookahead = shift_rhs_sets
+                .entry(shift.0)
+                .or_insert_with(|| shift_rule.rhs.iter().copied().collect())
+                .contains(&lookahead);
             if self.rules.get(reduction.0).is_none()
                 || !matches!(&token.kind, Kind::Terminal(_))
                 || token.flags & ironoak_abi::SYMBOL_SKIP != 0
-                || !shift_rule.rhs.contains(&lookahead)
+                || !rhs_has_lookahead
                 || !commitment_seen.insert((reduction.0, shift.0, lookahead.0))
             {
                 return Err(invalid("invalid or duplicate shift commitment".into()));
             }
             shift_commitments.push((reduction.0, shift.0, symbol_ids[lookahead.0]));
         }
+        let rules_by_lhs = if !self.name_bindings.is_empty()
+            || !self.scope_pops.is_empty()
+            || !self.scope_shifts.is_empty()
+        {
+            let mut index = vec![Vec::new(); self.declarations.len()];
+            for (rule_idx, rule) in self.rules.iter().enumerate() {
+                index[rule.lhs.0].push(rule_idx);
+            }
+            index
+        } else {
+            Vec::new()
+        };
         let mut reductions = vec![ReductionAction::default(); rules.len()];
         let mut bound_lhs = BTreeSet::new();
         for &(lhs, child_index, target) in &self.name_bindings {
@@ -658,10 +669,12 @@ impl GrammarBuilder {
                     "name binding target must be a non-skip terminal".into(),
                 ));
             }
-            let mut found = false;
-            for (index, rule) in self.rules.iter().enumerate().filter(|(_, r)| r.lhs == lhs) {
-                found = true;
-                if child_index >= rule.rhs.len() {
+            let indices = &rules_by_lhs[lhs.0];
+            if indices.is_empty() {
+                return Err(invalid("name binding LHS has no production".into()));
+            }
+            for &index in indices {
+                if child_index >= self.rules[index].rhs.len() {
                     return Err(invalid(format!(
                         "name binding child index is out of range for production {index}"
                     )));
@@ -673,18 +686,17 @@ impl GrammarBuilder {
                     count: 0,
                 };
             }
-            if !found {
-                return Err(invalid("name binding LHS has no production".into()));
-            }
         }
         let mut popped_lhs = BTreeSet::new();
         for &(lhs, count) in &self.scope_pops {
             if !is_nonterminal(lhs) || count == 0 || !popped_lhs.insert(lhs.0) {
                 return Err(invalid("invalid or duplicate scope pop annotation".into()));
             }
-            let mut found = false;
-            for (index, _) in self.rules.iter().enumerate().filter(|(_, r)| r.lhs == lhs) {
-                found = true;
+            let indices = &rules_by_lhs[lhs.0];
+            if indices.is_empty() {
+                return Err(invalid("scope pop LHS has no production".into()));
+            }
+            for &index in indices {
                 if reductions[index].operation != ironoak_abi::REDUCE_NONE {
                     return Err(invalid(
                         "production has incompatible reduction annotations".into(),
@@ -697,25 +709,34 @@ impl GrammarBuilder {
                     count: count as u32,
                 };
             }
-            if !found {
-                return Err(invalid("scope pop LHS has no production".into()));
-            }
         }
         check_limit(classifiers.len(), u32::MAX as usize, "name classifiers")?;
         let mut scope_events = Vec::new();
         let mut seen_scope = BTreeSet::new();
+        let mut lhs_rhs_terminals: HashMap<usize, HashSet<Symbol>> = HashMap::new();
         for &(lhs, terminal, pop, push) in &self.scope_shifts {
             let Some(decl) = self.declarations.get(terminal.0) else {
                 return Err(invalid("scope shift terminal is undeclared".into()));
+            };
+            let lhs_has_terminal = if is_nonterminal(lhs) {
+                lhs_rhs_terminals
+                    .entry(lhs.0)
+                    .or_insert_with(|| {
+                        let mut set = HashSet::new();
+                        for &rule_idx in &rules_by_lhs[lhs.0] {
+                            set.extend(self.rules[rule_idx].rhs.iter().copied());
+                        }
+                        set
+                    })
+                    .contains(&terminal)
+            } else {
+                false
             };
             if !is_nonterminal(lhs)
                 || !matches!(&decl.kind, Kind::Terminal(_))
                 || decl.flags & ironoak_abi::SYMBOL_SKIP != 0
                 || !seen_scope.insert((lhs.0, terminal.0))
-                || !self
-                    .rules
-                    .iter()
-                    .any(|r| r.lhs == lhs && r.rhs.contains(&terminal))
+                || !lhs_has_terminal
             {
                 return Err(invalid(
                     "invalid or duplicate scope shift annotation".into(),
@@ -862,33 +883,26 @@ impl GrammarBuilder {
 
 fn compile_mode_lexers(
     modes: &[ModeDeclaration],
-    order: &[usize],
     declarations: &[Declaration],
     symbol_ids: &[u32],
     limits: &Limits,
 ) -> Result<(lexer::Tables, Vec<u32>), CompileError> {
-    let terminal_count = order
-        .iter()
-        .take_while(|&&index| !matches!(declarations[index].kind, Kind::Nonterminal))
-        .count();
     let mut transitions = Vec::new();
     let mut accepts = Vec::new();
     let mut starts = Vec::with_capacity(modes.len());
     for mode in modes {
-        let tokens: Vec<_> = order[..terminal_count]
+        // `mode.active` is a BTreeSet of declaration indices, and `order[..terminal_count]`
+        // is strictly ascending by declaration index, so direct iteration preserves order.
+        let tokens: Vec<_> = mode
+            .active
             .iter()
-            .filter_map(|&index| {
-                if !mode.active.contains(&index) {
-                    return None;
-                }
-                match &declarations[index].kind {
-                    Kind::Terminal(pattern) => Some((
-                        symbol_ids[index],
-                        declarations[index].name.as_str(),
-                        pattern,
-                    )),
-                    _ => None,
-                }
+            .filter_map(|&index| match &declarations[index].kind {
+                Kind::Terminal(pattern) => Some((
+                    symbol_ids[index],
+                    declarations[index].name.as_str(),
+                    pattern,
+                )),
+                _ => None,
             })
             .collect();
         let tables = lexer::compile(&tokens, limits)?;

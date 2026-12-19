@@ -3,7 +3,7 @@
 //! Zero `unsafe` blocks: bulk slice conversions (`as_chunks::<4>()`) auto-vectorize to
 //! `memcpy` on little-endian hosts while preserving full bounds and ABI invariant validation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use ironoak_abi::{ConflictCell, ModeAction, PrefixAlternative, Production, ReductionAction};
 
@@ -1071,10 +1071,7 @@ impl OwnedGrammar {
             }
         }
 
-        // O(1)-extra-memory validation of ABI4/ABI5 conflict_lookup:
-        // Checking `lookup[slot_i] == i + 1` for every conflict guarantees pairwise distinct
-        // slots (each `i + 1` is unique), and verifying `non_zero == conflicts.len()` proves
-        // every other entry in `lookup` is zero — without allocating a duplicate lookup table.
+        // O(1)-extra-memory validation of ABI4/ABI5 conflict_lookup via shared validator.
         if ambiguity_enabled {
             let (Some(_), Some(_), Some(_), Some(lookup), Some(conflicts), Some(choices)) = (
                 &classifiers,
@@ -1086,56 +1083,18 @@ impl OwnedGrammar {
             ) else {
                 return Err(invalid("missing ABI4 metadata"));
             };
-            let mut valid = !conflicts.is_empty()
-                || (abi_version == ironoak_abi::PREFIX_ABI_VERSION && choices.is_empty());
-            for (index, cell) in conflicts.iter().enumerate() {
-                let slot = (cell.state as usize)
-                    .checked_mul(terms_usize)
-                    .and_then(|row| row.checked_add(cell.terminal as usize));
-                let Some(slot) =
-                    slot.filter(|_| cell.state < state_count && cell.terminal < terminal_count)
-                else {
-                    valid = false;
-                    break;
-                };
-                let Some(end) =
-                    (cell.first_choice as usize).checked_add(cell.choice_count as usize)
-                else {
-                    valid = false;
-                    break;
-                };
-                let Some(expected_val) = u32::try_from(index).ok().and_then(|i| i.checked_add(1))
-                else {
-                    valid = false;
-                    break;
-                };
-                if cell.choice_count < 2 || end > choices.len() || lookup[slot] != expected_val {
-                    valid = false;
-                    break;
-                }
-                let alternatives = &choices[cell.first_choice as usize..end];
-                if alternatives[0] != parse_actions[slot]
-                    || alternatives
-                        .iter()
-                        .enumerate()
-                        .any(|(choice_index, &action)| {
-                            alternatives[..choice_index].contains(&action)
-                                || action == 0
-                                || action == ironoak_abi::ACCEPT
-                                || (action > 0
-                                    && (action as u32 > state_count
-                                        || cell.terminal == ironoak_abi::EOF))
-                                || (action < 0
-                                    && (-i64::from(action) - 1) >= production_count as i64)
-                        })
-                {
-                    valid = false;
-                    break;
-                }
-            }
-            if !valid || lookup.iter().filter(|&&v| v != 0).count() != conflicts.len() {
-                return Err(invalid("invalid or unsupported ABI4 ambiguity metadata"));
-            }
+            let non_zero_lookup = lookup.iter().filter(|&&v| v != 0).count();
+            validate_ambiguity_cells(
+                abi_version,
+                state_count,
+                terminal_count,
+                production_count,
+                &parse_actions,
+                lookup,
+                non_zero_lookup,
+                conflicts,
+                choices,
+            )?;
         }
 
         if let Some(alternatives) = &prefix_alternatives {
@@ -1793,6 +1752,7 @@ fn validate_ambiguity_cells(
     let terms_usize = terminal_count as usize;
     let mut valid = !conflicts.is_empty()
         || (abi_version == ironoak_abi::PREFIX_ABI_VERSION && choices.is_empty());
+    let mut seen_actions = HashSet::new();
     for (index, cell) in conflicts.iter().enumerate() {
         let slot = (cell.state as usize)
             .checked_mul(terms_usize)
@@ -1816,12 +1776,21 @@ fn validate_ambiguity_cells(
             break;
         }
         let alternatives = &choices[cell.first_choice as usize..end];
+        let use_set = alternatives.len() > 32;
+        if use_set {
+            seen_actions.clear();
+        }
         if alternatives[0] != parse_actions[slot]
             || alternatives
                 .iter()
                 .enumerate()
                 .any(|(choice_index, &action)| {
-                    alternatives[..choice_index].contains(&action)
+                    let duplicate = if use_set {
+                        !seen_actions.insert(action)
+                    } else {
+                        alternatives[..choice_index].contains(&action)
+                    };
+                    duplicate
                         || action == 0
                         || action == ironoak_abi::ACCEPT
                         || (action > 0

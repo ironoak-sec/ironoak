@@ -1482,3 +1482,306 @@ fn prefix_images_preserve_legacy_context_bytes_and_zero_conflict_rules() {
     bad_lookup[lookup_offset..lookup_offset + 4].copy_from_slice(&1u32.to_le_bytes());
     assert!(OwnedGrammar::from_bytes(&bad_lookup).is_err());
 }
+
+#[test]
+fn builder_annotation_indexes_preserve_validation_and_scale() {
+    let mut builder = GrammarBuilder::new();
+    let count = 64usize;
+    let mut toks = Vec::with_capacity(count);
+    for i in 0..count {
+        let label = format!("t{i:03}");
+        toks.push(builder.terminal(label.clone(), Regex::literal(label), false));
+    }
+    let root = builder.nonterminal("root", true);
+    let mut nts = Vec::with_capacity(count);
+    let mut prods = Vec::with_capacity(count);
+    for i in 0..count {
+        let nt = builder.nonterminal(format!("n{i:03}"), true);
+        let p = builder.production_id(nt, [toks[i], toks[(i + 1) % count]]);
+        nts.push(nt);
+        prods.push(p);
+        builder.production(root, [nt]);
+    }
+    // Single rule containing all terminals in RHS, referenced by many shift commitments.
+    let long_guard = builder.terminal("long_guard", Regex::literal("long"), false);
+    let long_rhs_nt = builder.nonterminal("long_rhs", true);
+    let mut long_rhs = Vec::with_capacity(count + 1);
+    long_rhs.push(long_guard);
+    long_rhs.extend(toks.iter().copied());
+    let long_prod = builder.production_id(long_rhs_nt, long_rhs);
+    builder.production(root, [long_rhs_nt]);
+    builder.start(root);
+    for (i, &tok) in toks.iter().enumerate() {
+        if i % 2 == 0 {
+            builder.bind_name(nts[i], 0, toks[i]);
+        } else {
+            builder.pop_scope_on_reduce(nts[i], 1);
+        }
+        builder.scope_on_shift(nts[i], tok, 0, 1);
+        builder.commit_shift(prods[i], long_prod, tok);
+    }
+    let compiled = builder.compile().expect("indexed annotations compile");
+    let reductions = compiled.reduction_actions().unwrap();
+    let bind_count = reductions
+        .iter()
+        .filter(|r| r.operation == ironoak_abi::REDUCE_BIND)
+        .count();
+    let pop_count = reductions
+        .iter()
+        .filter(|r| r.operation == ironoak_abi::REDUCE_POP)
+        .count();
+    assert_eq!(bind_count, count / 2);
+    assert_eq!(pop_count, count / 2);
+
+    // Negative check: out-of-range child index still names the exact production index.
+    let mut bad_bind = GrammarBuilder::new();
+    let a = bad_bind.terminal("a", Regex::byte(b'a'), false);
+    let r = bad_bind.nonterminal("r", true);
+    bad_bind.production(r, [a]);
+    bad_bind.production(r, [a, a]);
+    bad_bind.bind_name(r, 1, a);
+    bad_bind.start(r);
+    let err = bad_bind.compile().err().unwrap().to_string();
+    assert!(err.contains("production 0"), "unexpected error: {err}");
+
+    // Negative check: scope_shift terminal absent from LHS RHS.
+    let mut bad_shift = GrammarBuilder::new();
+    let a = bad_shift.terminal("a", Regex::byte(b'a'), false);
+    let b = bad_shift.terminal("b", Regex::byte(b'b'), false);
+    let r = bad_shift.nonterminal("r", true);
+    bad_shift.production(r, [a]);
+    bad_shift.scope_on_shift(r, b, 0, 1);
+    bad_shift.start(r);
+    assert!(matches!(
+        bad_shift.compile(),
+        Err(CompileError::InvalidGrammar(_))
+    ));
+}
+
+#[test]
+fn parser_long_nullable_rhs_and_many_nullable_edges() {
+    let mut builder = GrammarBuilder::new();
+    let count = 32usize;
+    let end = builder.terminal("end", Regex::byte(b'!'), false);
+    let mut nulls = Vec::with_capacity(count);
+    let mut null_eps_prods = Vec::with_capacity(count);
+    for i in 0..count {
+        let nt = builder.nonterminal(format!("opt{i:02}"), false);
+        null_eps_prods.push(builder.production_id(nt, []));
+        nulls.push(nt);
+    }
+    let hub = builder.nonterminal("hub", false);
+    for (i, &nt) in nulls.iter().enumerate() {
+        let lead = builder.nonterminal(format!("lead{i:02}"), false);
+        let lit = format!("l{i:02}");
+        let ltok = builder.terminal(lit.clone(), Regex::literal(lit), false);
+        let klit = format!("k{i:02}");
+        let ktok = builder.terminal(klit.clone(), Regex::literal(klit), false);
+        builder.production(lead, [ltok]);
+        builder.production(nt, [ktok]);
+        // Both rules start with `lead` and have a nullable tail, exercising duplicate
+        // `nullable_nt_edges[hub]` suppression with an explicitly authorized conflict.
+        let p_short = builder.production_id(hub, [lead]);
+        builder.production(hub, [lead, nt]);
+        builder.allow_conflict(p_short, null_eps_prods[i], end);
+    }
+    let root = builder.nonterminal("root", true);
+    // Distinct prefix guards make the grammar deterministic while keeping a long nullable tail.
+    let mut guard_toks = Vec::with_capacity(count);
+    for i in 0..count {
+        let label = format!("g{i:02}");
+        guard_toks.push(builder.terminal(label.clone(), Regex::literal(label), false));
+    }
+    for (i, &g) in guard_toks.iter().enumerate() {
+        let mut rhs = vec![g];
+        rhs.extend(nulls[i..].iter().copied());
+        rhs.push(end);
+        builder.production(root, rhs);
+    }
+    let h = builder.terminal("h", Regex::byte(b'h'), false);
+    builder.production(root, [h, hub, end]);
+    builder.start(root);
+    let compiled = builder.compile().expect("nullable grammar compiles");
+    let ir1 = compiled.to_bytes();
+    let ir2 = compiled.to_compressed_bytes();
+    assert_eq!(OwnedGrammar::from_bytes(&ir1).unwrap().to_bytes(), ir1);
+    assert_eq!(OwnedGrammar::from_bytes(&ir2).unwrap().to_bytes(), ir1);
+}
+
+#[test]
+fn parser_scope_events_group_per_state_and_detect_conflicts() {
+    // Matching scope events on shared shift succeed.
+    let mut ok = GrammarBuilder::new();
+    let open = ok.terminal("open", Regex::byte(b'{'), false);
+    let a = ok.terminal("a", Regex::byte(b'a'), false);
+    let b = ok.terminal("b", Regex::byte(b'b'), false);
+    let p1 = ok.nonterminal("p1", true);
+    let p2 = ok.nonterminal("p2", true);
+    let root = ok.nonterminal("root", true);
+    ok.production(p1, [open, a]);
+    ok.production(p2, [open, b]);
+    ok.production(root, [p1]);
+    ok.production(root, [p2]);
+    ok.scope_on_shift(p1, open, 0, 1);
+    ok.scope_on_shift(p2, open, 0, 1);
+    ok.start(root);
+    let compiled = ok.compile().expect("matching scope events compile");
+    let open_id = compiled.symbol_id(open).unwrap() as usize;
+    let terms = compiled.as_abi().terminal_count as usize;
+    assert_eq!(compiled.scope_actions().unwrap()[open_id], 1u32 << 16);
+    assert!(terms > open_id);
+
+    // Conflicting scope events on shared shift are rejected with the terminal name.
+    let mut bad = GrammarBuilder::new();
+    let open = bad.terminal("open", Regex::byte(b'{'), false);
+    let a = bad.terminal("a", Regex::byte(b'a'), false);
+    let b = bad.terminal("b", Regex::byte(b'b'), false);
+    let p1 = bad.nonterminal("p1", true);
+    let p2 = bad.nonterminal("p2", true);
+    let root = bad.nonterminal("root", true);
+    bad.production(p1, [open, a]);
+    bad.production(p2, [open, b]);
+    bad.production(root, [p1]);
+    bad.production(root, [p2]);
+    bad.scope_on_shift(p1, open, 0, 1);
+    bad.scope_on_shift(p2, open, 0, 2);
+    bad.start(root);
+    let err = bad.compile().err().unwrap().to_string();
+    assert!(err.contains("conflicting scope events"), "{err}");
+    assert!(err.contains("open"), "{err}");
+}
+
+#[test]
+fn parser_ambiguity_index_and_name_terminals_preserve_semantics() {
+    // Reduce-reduce conflict authorized in reversed pair order still compiles cleanly.
+    let mut builder = GrammarBuilder::new();
+    let id = builder.terminal("id", Regex::byte(b'x'), true);
+    let kw = builder.terminal("kw", Regex::choice([]), true);
+    let semi = builder.terminal("semi", Regex::byte(b';'), false);
+    let a = builder.nonterminal("a", true);
+    let b = builder.nonterminal("b", true);
+    let root = builder.nonterminal("root", true);
+    let pa = builder.production_id(a, [id]);
+    let pb = builder.production_id(b, [id]);
+    builder.production(root, [a, semi]);
+    builder.production(root, [b, semi]);
+    builder.production(root, [kw, semi]);
+    builder.classify_names(id);
+    builder.bind_name(root, 0, kw);
+    builder.allow_conflict(pb, pa, semi);
+    builder.start(root);
+    let compiled = builder.compile().expect("reversed ambiguity pair compiles");
+    // Original conflict on `semi` plus propagated conflict entries on `id` and `kw`.
+    assert_eq!(compiled.conflict_count(), 3);
+    let ir1 = compiled.to_bytes();
+    let ir2 = compiled.to_compressed_bytes();
+    assert_eq!(OwnedGrammar::from_bytes(&ir1).unwrap().to_bytes(), ir1);
+    assert_eq!(OwnedGrammar::from_bytes(&ir2).unwrap().to_bytes(), ir1);
+
+    // Pure reduction state propagates reduction into name_terminals.
+    let id_sym = compiled.symbol_id(id).unwrap() as usize;
+    let kw_sym = compiled.symbol_id(kw).unwrap() as usize;
+    let semi_sym = compiled.symbol_id(semi).unwrap() as usize;
+    let terms = compiled.as_abi().terminal_count as usize;
+    let found_propagated = compiled.parse_actions().chunks_exact(terms).any(|row| {
+        row[semi_sym] < 0 && row[id_sym] == row[semi_sym] && row[kw_sym] == row[semi_sym]
+    });
+    assert!(found_propagated);
+}
+
+#[test]
+fn codec_large_conflict_cell_validates_linearly_and_rejects_duplicates() {
+    let choice_len = 256usize;
+    let mut builder = GrammarBuilder::new();
+    let a = builder.terminal("a", Regex::byte(b'a'), false);
+    let b = builder.terminal("b", Regex::byte(b'b'), false);
+    let lhs_a = builder.nonterminal("lhs_a", true);
+    let lhs_b = builder.nonterminal("lhs_b", true);
+    let root = builder.nonterminal("root", true);
+    let pa = builder.production_id(lhs_a, [a]);
+    let pb = builder.production_id(lhs_b, [a]);
+    builder.production(root, [lhs_a, b]);
+    builder.production(root, [lhs_b, b]);
+    // Pad extra productions so 256 distinct valid reduce actions exist.
+    for i in 0..choice_len {
+        let label = format!("p{i:03}");
+        let tok = builder.terminal(label.clone(), Regex::literal(label), false);
+        builder.production(root, [tok]);
+    }
+    builder.allow_conflict(pa, pb, b);
+    builder.start(root);
+    let mut grammar = builder.compile().unwrap();
+    assert_eq!(grammar.conflict_count(), 1);
+    let slot = {
+        let cell = grammar._conflicts[0];
+        cell.state as usize * grammar.as_abi().terminal_count as usize + cell.terminal as usize
+    };
+    let first = grammar._parse_actions[slot];
+    let mut big_choices = Vec::with_capacity(choice_len);
+    big_choices.push(first);
+    let mut cand = -1i32;
+    while big_choices.len() < choice_len {
+        if cand != first {
+            big_choices.push(cand);
+        }
+        cand -= 1;
+    }
+    grammar._conflicts[0].first_choice = 0;
+    grammar._conflicts[0].choice_count = big_choices.len() as u32;
+    grammar._choices = big_choices.into_boxed_slice();
+    grammar.ambiguity_abi.as_mut().unwrap().choice_count = grammar._choices.len() as u32;
+
+    let ir1 = grammar.to_bytes();
+    let ir2 = grammar.to_compressed_bytes();
+    assert_eq!(OwnedGrammar::from_bytes(&ir1).unwrap().to_bytes(), ir1);
+    assert_eq!(OwnedGrammar::from_bytes(&ir2).unwrap().to_bytes(), ir1);
+
+    // Duplicate at the very end must be rejected by both IR1 and IR2 decoders.
+    let last_idx = grammar._choices.len() - 1;
+    grammar._choices[last_idx] = first;
+    let bad_ir1 = grammar.to_bytes();
+    let bad_ir2 = grammar.to_compressed_bytes();
+    assert!(matches!(
+        OwnedGrammar::from_bytes(&bad_ir1),
+        Err(CompileError::InvalidGrammar(_))
+    ));
+    assert!(matches!(
+        OwnedGrammar::from_bytes(&bad_ir2),
+        Err(CompileError::InvalidGrammar(_))
+    ));
+}
+
+#[test]
+fn validate_prefix_alternatives_caches_mode_actions() {
+    let mut builder = GrammarBuilder::new();
+    let replacement = builder.terminal("gt", Regex::byte(b'>'), true);
+    let root = builder.nonterminal("root", true);
+    builder.production(root, [replacement]);
+    let mut raws = Vec::new();
+    for i in 0..8usize {
+        let lit = format!(">{}", (b'a' + i as u8) as char);
+        let raw = builder.terminal(format!("raw{i}"), Regex::literal(lit), true);
+        builder.production(root, [raw]);
+        builder.prefix_alternative(raw, replacement, 1);
+        raws.push(raw);
+    }
+    let m1 = builder.lexer_mode("m1");
+    let m2 = builder.lexer_mode("m2");
+    builder.copy_lexer_mode(LexerMode::DEFAULT, m1);
+    builder.copy_lexer_mode(LexerMode::DEFAULT, m2);
+    builder.start(root);
+    let mut grammar = builder.compile().expect("shared replacement compiles");
+    let rep_id = grammar.symbol_id(replacement).unwrap() as usize;
+    let terms = grammar.as_abi().terminal_count as usize;
+    // Setting a mode action on the shared replacement in mode m2 must reject.
+    grammar._mode_actions.as_mut().unwrap()[2 * terms + rep_id] = ModeAction {
+        operation: ironoak_abi::MODE_POP,
+        target: 0,
+    };
+    let bad_bytes = grammar.to_bytes();
+    assert!(matches!(
+        OwnedGrammar::from_bytes(&bad_bytes),
+        Err(CompileError::InvalidGrammar(_))
+    ));
+    let _ = raws;
+}

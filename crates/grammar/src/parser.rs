@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::types::{CompileError, Limits, check_limit, check_table};
 
@@ -377,36 +377,43 @@ pub(crate) fn compile(
     }
 
     let mut dot_meta = Vec::with_capacity(rules.len());
+    let mut running_first = vec![0u64; words];
     for rule in &rules {
-        let mut row = Vec::with_capacity(rule.rhs.len());
-        for (dot, &symbol) in rule.rhs.iter().enumerate() {
-            if (symbol as usize) < terminal_count {
-                row.push(None);
-                continue;
+        let rhs_len = rule.rhs.len();
+        let mut row: Vec<Option<DotMeta>> = (0..rhs_len).map(|_| None).collect();
+        running_first.fill(0);
+        let mut running_nullable = true;
+        for (dot, &symbol) in rule.rhs.iter().enumerate().rev() {
+            let sym = symbol as usize;
+            if sym >= terminal_count {
+                row[dot] = Some(DotMeta {
+                    target_nt: sym - terminal_count,
+                    tail_first: running_first.clone(),
+                    nullable_tail: running_nullable,
+                });
             }
-            let mut tail_first = vec![0u64; words];
-            let mut nullable_tail = true;
-            for &next in &rule.rhs[dot + 1..] {
-                for (d, &s) in tail_first.iter_mut().zip(&first[next as usize]) {
+            if nullable[sym] {
+                for (d, &s) in running_first.iter_mut().zip(&first[sym]) {
                     *d |= s;
                 }
-                if !nullable[next as usize] {
-                    nullable_tail = false;
-                    break;
-                }
+            } else {
+                running_first.copy_from_slice(&first[sym]);
+                running_nullable = false;
             }
-            row.push(Some(DotMeta {
-                target_nt: symbol as usize - terminal_count,
-                tail_first,
-                nullable_tail,
-            }));
         }
         dot_meta.push(row);
     }
 
     let mut initial_nt_adds = vec![Vec::<(usize, Vec<u64>)>::new(); nt_count];
     let mut nullable_nt_edges = vec![Vec::<usize>::new(); nt_count];
+    let mut seen_nullable = vec![0u32; nt_count];
+    let mut nullable_epoch = 0u32;
     for nt in 0..nt_count {
+        nullable_epoch = nullable_epoch.wrapping_add(1);
+        if nullable_epoch == 0 {
+            seen_nullable.fill(0);
+            nullable_epoch = 1;
+        }
         let mut init_map: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
         for &rule_idx in &by_lhs[terminal_count + nt] {
             if let Some(Some(meta)) = dot_meta[rule_idx].first() {
@@ -418,7 +425,8 @@ pub(crate) fn compile(
                         *d |= s;
                     }
                 }
-                if meta.nullable_tail && !nullable_nt_edges[nt].contains(&meta.target_nt) {
+                if meta.nullable_tail && seen_nullable[meta.target_nt] != nullable_epoch {
+                    seen_nullable[meta.target_nt] = nullable_epoch;
                     nullable_nt_edges[nt].push(meta.target_nt);
                 }
             }
@@ -549,33 +557,50 @@ pub(crate) fn compile(
     } else {
         vec![0; check_table(states.len(), terminal_count, limits)?]
     };
+    let commitment_set: HashSet<(usize, usize, u32)> = shift_commitments.iter().copied().collect();
+    let ambiguity_index = AmbiguityIndex::new(ambiguities);
     let mut conflict_choices = BTreeMap::<(usize, u32), Vec<i32>>::new();
     let scope_events: BTreeMap<_, _> = scope_events
         .iter()
         .map(|&(lhs, terminal, pop, push)| ((lhs, terminal), (pop as u32) | ((push as u32) << 16)))
         .collect();
+    let mut state_scope_events: HashMap<u32, Option<u32>> = HashMap::new();
     for (state, items) in states.iter().enumerate() {
+        if !scope_events.is_empty() {
+            state_scope_events.clear();
+            for item in items {
+                if let Some(&symbol) = rules[item.rule].rhs.get(item.dot)
+                    && (symbol as usize) < terminal_count
+                {
+                    let next = scope_events
+                        .get(&(rules[item.rule].lhs, symbol))
+                        .copied()
+                        .unwrap_or(0);
+                    state_scope_events
+                        .entry(symbol)
+                        .and_modify(|slot| {
+                            if *slot != Some(next) {
+                                *slot = None;
+                            }
+                        })
+                        .or_insert(Some(next));
+                }
+            }
+        }
         for &(symbol, target) in &transitions[state] {
             if (symbol as usize) < terminal_count {
                 if !scope_events.is_empty() {
-                    let mut event = None;
-                    for item in items
-                        .iter()
-                        .filter(|item| rules[item.rule].rhs.get(item.dot).copied() == Some(symbol))
-                    {
-                        let next = scope_events
-                            .get(&(rules[item.rule].lhs, symbol))
-                            .copied()
-                            .unwrap_or(0);
-                        if event.is_some_and(|previous| previous != next) {
+                    let event = match state_scope_events.get(&symbol).copied() {
+                        Some(None) => {
                             return Err(CompileError::InvalidGrammar(format!(
                                 "conflicting scope events for shift in state {state} on {:?}",
                                 names[symbol as usize]
                             )));
                         }
-                        event = Some(next);
-                    }
-                    scope_actions[state * terminal_count + symbol as usize] = event.unwrap_or(0);
+                        Some(Some(event)) => event,
+                        None => 0,
+                    };
+                    scope_actions[state * terminal_count + symbol as usize] = event;
                 }
                 set_action(
                     &mut actions,
@@ -586,8 +611,8 @@ pub(crate) fn compile(
                     names,
                     items,
                     &rules,
-                    ambiguities,
-                    shift_commitments,
+                    &ambiguity_index,
+                    &commitment_set,
                     &mut conflict_choices,
                 )?;
             } else {
@@ -610,15 +635,15 @@ pub(crate) fn compile(
                     names,
                     items,
                     &rules,
-                    ambiguities,
-                    shift_commitments,
+                    &ambiguity_index,
+                    &commitment_set,
                     &mut conflict_choices,
                 )?;
             }
         }
     }
     let had_conflicts = !conflict_choices.is_empty();
-    if !shift_commitments.is_empty() {
+    if !commitment_set.is_empty() {
         // Validate every conflict pair before removing committed reductions.
         for (&(state, terminal), alternatives) in &mut conflict_choices {
             let Some(shift) = alternatives
@@ -635,7 +660,7 @@ pub(crate) fn compile(
             alternatives.retain(|&action| {
                 action >= 0
                     || !owners.iter().all(|&owner| {
-                        shift_commitments.contains(&(
+                        commitment_set.contains(&(
                             (-i64::from(action) - 1) as usize,
                             owner,
                             terminal,
@@ -663,17 +688,18 @@ pub(crate) fn compile(
             if !eligible {
                 continue;
             }
+            let mut cached_alternatives: Option<Option<Vec<i32>>> = None;
             for &terminal in name_terminals {
                 let slot = &mut row[terminal as usize];
                 if *slot == 0 {
                     *slot = action;
-                    let alternatives = conflict_choices
-                        .iter()
-                        .find(|((conflict_state, _), choices)| {
-                            *conflict_state == state && choices.first() == Some(&action)
-                        })
-                        .map(|(_, choices)| choices.clone());
-                    if let Some(alternatives) = alternatives {
+                    let alternatives = cached_alternatives.get_or_insert_with(|| {
+                        conflict_choices
+                            .range((state, 0)..=(state, u32::MAX))
+                            .find(|(_, choices)| choices.first() == Some(&action))
+                            .map(|(_, choices)| choices.clone())
+                    });
+                    if let Some(alternatives) = alternatives.clone() {
                         conflict_choices.insert((state, terminal), alternatives);
                     }
                 }
@@ -720,6 +746,51 @@ pub(crate) fn compile(
     })
 }
 
+struct AmbiguityEntry {
+    list: Vec<(usize, usize)>,
+    pairs: HashSet<(usize, usize)>,
+}
+
+struct AmbiguityIndex {
+    by_lookahead: HashMap<u32, AmbiguityEntry>,
+}
+
+impl AmbiguityIndex {
+    fn new(ambiguities: &[(usize, usize, u32)]) -> Self {
+        let mut by_lookahead: HashMap<u32, AmbiguityEntry> = HashMap::new();
+        for &(first, second, lookahead) in ambiguities {
+            let entry = by_lookahead
+                .entry(lookahead)
+                .or_insert_with(|| AmbiguityEntry {
+                    list: Vec::new(),
+                    pairs: HashSet::new(),
+                });
+            entry.list.push((first, second));
+            entry.pairs.insert((first, second));
+            entry.pairs.insert((second, first));
+        }
+        Self { by_lookahead }
+    }
+
+    fn allows(&self, lookahead: u32, incoming: &[usize], existing: &[usize]) -> bool {
+        let Some(entry) = self.by_lookahead.get(&lookahead) else {
+            return false;
+        };
+        let product = incoming.len().saturating_mul(existing.len());
+        if product <= entry.list.len() {
+            incoming
+                .iter()
+                .any(|&a| existing.iter().any(|&b| entry.pairs.contains(&(a, b))))
+        } else {
+            entry.list.iter().any(|&(first, second)| {
+                (incoming.binary_search(&first).is_ok() && existing.binary_search(&second).is_ok())
+                    || (incoming.binary_search(&second).is_ok()
+                        && existing.binary_search(&first).is_ok())
+            })
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn set_action(
     actions: &mut [i32],
@@ -730,8 +801,8 @@ fn set_action(
     names: &[&str],
     items: &[Item],
     rules: &[Rule],
-    ambiguities: &[(usize, usize, u32)],
-    shift_commitments: &[(usize, usize, u32)],
+    ambiguities: &AmbiguityIndex,
+    commitment_set: &HashSet<(usize, usize, u32)>,
     conflict_choices: &mut BTreeMap<(usize, u32), Vec<i32>>,
 ) -> Result<(), CompileError> {
     let slot = &mut actions[state * terminal_count + symbol as usize];
@@ -753,21 +824,16 @@ fn set_action(
                 let committed = shifts
                     .iter()
                     .filter(|&&shift| {
-                        reductions.iter().any(|&reduction| {
-                            shift_commitments.contains(&(reduction, shift, symbol))
-                        })
+                        reductions
+                            .iter()
+                            .any(|&reduction| commitment_set.contains(&(reduction, shift, symbol)))
                     })
                     .count();
                 if committed != 0 {
                     return committed == shifts.len();
                 }
             }
-            ambiguities.iter().any(|&(first, second, lookahead)| {
-                lookahead == symbol
-                    && ((incoming_origins.contains(&first) && existing_origins.contains(&second))
-                        || (incoming_origins.contains(&second)
-                            && existing_origins.contains(&first)))
-            })
+            ambiguities.allows(symbol, &incoming_origins, &existing_origins)
         });
         if every_pair_allowed {
             if !choices.contains(&action) {

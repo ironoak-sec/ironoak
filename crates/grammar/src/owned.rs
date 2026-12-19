@@ -332,6 +332,23 @@ pub(crate) fn validate_prefix_alternatives(
             && symbol_flags[id] & !ironoak_abi::SYMBOL_NAMED == 0
             && !name_terminals.contains(&(id as u32))
     };
+    let mut checked_mode_action = vec![0u8; mode_actions.map_or(0, |_| terminal_count)];
+    let mut has_mode_action = |sym: usize| -> bool {
+        let Some(actions) = mode_actions else {
+            return false;
+        };
+        match checked_mode_action[sym] {
+            1 => false,
+            2 => true,
+            _ => {
+                let present = actions
+                    .chunks_exact(terminal_count)
+                    .any(|row| row[sym] != ModeAction::default());
+                checked_mode_action[sym] = if present { 2 } else { 1 };
+                present
+            }
+        }
+    };
     let mut enabled = false;
     for (raw, alternative) in alternatives.iter().enumerate() {
         if *alternative == PrefixAlternative::default() {
@@ -345,11 +362,8 @@ pub(crate) fn validate_prefix_alternatives(
             || alternative.prefix_bytes == 0
             || alternative.prefix_bytes == u32::MAX
             || alternatives[replacement] != PrefixAlternative::default()
-            || mode_actions.is_some_and(|actions| {
-                actions.chunks_exact(terminal_count).any(|row| {
-                    row[raw] != ModeAction::default() || row[replacement] != ModeAction::default()
-                })
-            })
+            || has_mode_action(raw)
+            || has_mode_action(replacement)
         {
             return Err(invalid("invalid or unsupported prefix alternative"));
         }
