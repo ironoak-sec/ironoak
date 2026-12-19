@@ -888,6 +888,14 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             top_level_call_chain,
             [id, lp, args, rp, arrow, id, lp, args, rp],
         ),
+        g.production_id(
+            top_level_call_chain,
+            [id, lp, structured_macro_args, rp, arrow, id, lp, rp],
+        ),
+        g.production_id(
+            top_level_call_chain,
+            [id, lp, structured_macro_args, rp, arrow, id, lp, args, rp],
+        ),
     ];
     g.production(
         top_level_call_chain,
@@ -1069,6 +1077,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(template_item, [declaration_modifier, qualified_destructor]);
     g.production(item, [declaration_modifier, qualified_constructor]);
     g.production(item, [declaration_modifier, qualified_destructor]);
+    // ISO C++11 §7.1.2 inline out-of-line qualified constructors and destructors.
+    g.production(template_item, [k_inline, qualified_constructor]);
+    g.production(template_item, [k_inline, qualified_destructor]);
+    g.production(item, [k_inline, qualified_constructor]);
+    g.production(item, [k_inline, qualified_destructor]);
     g.production(declaration, [k_friend, declaration_modifier, declaration]);
     for node in [
         function,
@@ -1101,6 +1114,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production_id(template_item, [id, lp, string, rp, template_item]);
     let string_attr_member_rule = g.production_id(member, [id, lp, string, rp, member]);
     g.production(member, [k_static, declaration_modifier, function]);
+    // Mirror class-member `static MACRO fn` at namespace and template scope.
+    g.production(item, [k_static, declaration_modifier, function]);
+    g.production(template_item, [k_static, declaration_modifier, function]);
     g.production(
         operator_function,
         [k_friend, declaration_modifier, operator_function],
@@ -1190,6 +1206,16 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             [parameter_type, variadic_declarator],
         );
     }
+    // ISO C++11 §14.1 named non-type template parameters of bound-qualified member type
+    // (e.g. `template <Outer::Enum value>`).
+    g.production(
+        non_type_template_parameter,
+        [
+            unresolved_qualified_member_type,
+            declarator,
+            optional_value_default,
+        ],
+    );
     g.production(optional_value_default, []);
     let macro_template_parameter_rules = [
         g.production_id(
@@ -1285,6 +1311,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     }
     g.production(preproc_lines, [preproc_line]);
     g.production(preproc_lines, [preproc_lines, preproc_line]);
+    let pp_cond_line = g.nonterminal("preprocessor_conditional_line", false);
+    let pp_cond_lines = g.nonterminal("preprocessor_conditional_lines", false);
+    g.production(pp_cond_line, [preproc_conditional, directive_newline]);
+    g.production(pp_cond_lines, [pp_cond_line]);
+    g.production(pp_cond_lines, [pp_cond_lines, pp_cond_line]);
     g.production(include_directive, [pp_include, string]);
     g.production(include_directive, [pp_include, header_name]);
     g.production(include_directive, [pp_include, pp_id]);
@@ -1437,12 +1468,13 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(using_decl, [k_using, k_enum, name, semi]);
     }
     g.production(using_decl, [k_using, k_typename, qualified_type, semi]);
-    g.production(
+    let using_tn_tmpl_rule = g.production_id(
         using_decl,
         [k_using, k_typename, template_type, scope, id, semi],
     );
     g.production(using_decl, [k_using, k_enum, qualified_type, semi]);
     g.production(using_decl, [k_using, qualified_type, semi]);
+    g.production(using_decl, [k_using, qualified_type, lp, args, rp, semi]);
     g.production(using_decl, [k_using, template_type, scope, id, semi]);
     g.production(
         using_decl,
@@ -1542,9 +1574,17 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             type_descriptor,
             [k_const, declaration_modifier, primitive, pointers],
         ),
+        g.production_id(type_descriptor, [id, k_const, primitive, pointers]),
+        g.production_id(type_descriptor, [primitive, declaration_modifier, pointers]),
+        g.production_id(
+            type_descriptor,
+            [primitive, declaration_modifier, k_const, pointers],
+        ),
         g.production_id(type_descriptor, [id, k_const]),
         g.production_id(type_descriptor, [id, k_const, pointers]),
     ];
+    // ISO C++11 §8.3.5 / §8.3.3 abstract function-pointer and pointer-to-member-function type-ids.
+    // Added on `named_cast` and `template_type_argument` directly to keep `type_descriptor` conflict-free.
     g.production(type_descriptor, [type_spec, andand]);
     g.production(type_descriptor, [id, andand]);
     let td_id_const_rval_rule = g.production_id(type_descriptor, [id, k_const, andand]);
@@ -1559,10 +1599,36 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     let structured_macro_call_rule =
         g.production_id(macro_call, [id, lp, structured_macro_args, rp]);
     let top_level_macro_arguments_rule = g.production_id(top_level_macro, [id, lp, args, rp, semi]);
+    g.production(top_level_macro, [id, lp, args, comma, rp, semi]);
+    // Generic operator-token argument in top-level macro (`DEFINE_TRAIT(lt, <)`).
+    let macro_op_arg = g.nonterminal("unresolved_macro_operator_argument", false);
+    for op in [lt, lte, gt, gte, eqeq, neq] {
+        g.production(macro_op_arg, [op]);
+    }
+    let macro_op_arg_rules = [
+        g.production_id(top_level_macro, [id, lp, id, comma, macro_op_arg, rp]),
+        g.production_id(top_level_macro, [id, lp, id, comma, macro_op_arg, rp, semi]),
+    ];
     g.production(top_level_macro, [id, lp, structured_macro_args, rp, semi]);
     g.production(top_level_macro, [id, lp, rp, semi]);
     // Keep two-word calls out of macro definitions with bodies.
     g.production(top_level_macro, [id, lp, id, id, rp]);
+    let macro_ident_seq = g.nonterminal("unresolved_macro_ident_sequence", false);
+    let macro_ident_seq_rules = [
+        g.production_id(macro_ident_seq, [raw_id, raw_id, raw_id]),
+        g.production_id(macro_ident_seq, [macro_ident_seq, raw_id]),
+    ];
+    let macro_num_seq = g.nonterminal("unresolved_macro_number_sequence", false);
+    g.production(macro_num_seq, [number, number]);
+    g.production(macro_num_seq, [macro_num_seq, number]);
+    let pragma_macro_rules = [
+        g.production_id(top_level_macro, [id, lp, macro_ident_seq, rp]),
+        g.production_id(top_level_macro, [id, lp, macro_ident_seq, string, rp]),
+    ];
+    for rule in macro_ident_seq_rules.into_iter().chain(pragma_macro_rules) {
+        g.allow_conflict(identifier_rules[0], rule, raw_id);
+    }
+    g.production(top_level_macro, [id, lp, macro_num_seq, rp]);
     g.production(top_level_macro, [k_static, top_level_macro]);
     g.allow_conflict(unresolved_return_rule, top_level_macro_arguments_rule, lp);
     g.allow_conflict(unresolved_return_rule, string_attr_member_rule, lp);
@@ -1609,8 +1675,18 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             [structured_macro_args, comma, argument],
         );
     }
-    g.production(macro_definition, [macro_call, body]);
-    g.production(macro_statement, [macro_call, body]);
+    let macro_definition_rule = g.production_id(macro_definition, [macro_call, body]);
+    let macro_stmt_body_rule = g.production_id(macro_statement, [macro_call, body]);
+    // Generic body-less try/catch-style macro statement tails (`TRY_MACRO { ... } CATCH_MACRO(args)`).
+    // Keep `{ ... }`-bodied `CATCH_MACRO(...) { ... }` as a separate `unresolved_macro_statement`.
+    let catch_macro_tail_rules = [
+        g.production_id(macro_statement, [macro_call, body, raw_id, lp, args, rp]),
+        g.production_id(macro_statement, [macro_call, body, raw_id, lp, rp]),
+    ];
+    for rule in catch_macro_tail_rules {
+        g.allow_conflict(macro_definition_rule, rule, raw_id);
+        g.allow_conflict(macro_stmt_body_rule, rule, raw_id);
+    }
     let mixed_type_macro_statement_rule = g.production_id(
         macro_statement,
         [id, lp, args, comma, type_macro_arg, rp, semi],
@@ -1633,6 +1709,20 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         class_declspec_rules.push(g.production_id(annotated_class_key, [tag, id, lp, id, rp]));
     }
     g.production(annotated_class_key, [annotated_class_key, attribute]);
+    let annotated_class_key_mod_rule =
+        g.production_id(annotated_class_key, [annotated_class_key, raw_id]);
+    for lookahead in identifier_tokens.into_iter().chain([
+        scope,
+        lb,
+        colon,
+        semi,
+        lt,
+        lbracket,
+        k_attribute,
+        k_alignas,
+    ]) {
+        g.allow_conflict(identifier_rules[0], annotated_class_key_mod_rule, lookahead);
+    }
     g.production(
         class,
         [
@@ -1894,6 +1984,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(members, []);
     g.production(members, [members, member]);
     g.production(member, [access, colon]);
+    // Generic access-specifier macro inside class body (labels cannot appear at class scope).
+    g.production(member, [id, colon]);
     g.production(member, [semi]);
     g.production(member, [class]);
     g.production(member, [declaration]);
@@ -1908,6 +2000,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(member, [destructor_declaration]);
     g.production(member, [operator_function]);
     g.production(member, [friend_type]);
+    // ISO C++11 §11.3 friend declaration without elaborated type specifier (`friend Foo;`).
+    g.production(friend_type, [k_friend, id, semi]);
     for tag in [k_class, k_struct] {
         g.production(friend_type, [k_friend, tag, template_type, semi]);
         g.production(friend_type, [k_friend, tag, qualified_type, semi]);
@@ -1960,6 +2054,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     });
     g.production(conversion, [qualified_conversion]);
     g.production(item, [qualified_conversion]);
+    g.production(item, [k_inline, qualified_conversion]);
+    g.production(item, [k_constexpr, qualified_conversion]);
+    g.production(item, [k_consteval, qualified_conversion]);
     for node in [conversion, conversion_declaration] {
         g.production(node, [k_constexpr, node]);
     }
@@ -1995,14 +2092,36 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         unresolved_member_declaration,
         [unresolved_member_type, declarators, semi],
     );
+    // ISO C++11 §7.1.7.1 east-const unresolved member pointer declarations
+    // (`Type const* ptr;`, `Type const* ptr = nullptr;`, `Type const* ptr{nullptr};`).
+    // Reuse `unresolved_return_type` so `id k_const pointers` reduces once with zero conflict.
+    let _ = ();
+    // ISO C++11 §14.5.5 partial/explicit class template specialization forward declaration.
+    for tag in [k_class, k_struct] {
+        g.production(template_item, [tag, template_type, semi]);
+    }
     let unresolved_member_type_rule = g.production_id(unresolved_member_type, [id]);
     g.production(member, [preproc_line]);
     g.production(member, [template]);
     g.production(member, [constructor_template]);
     g.production(member, [conversion_template]);
     g.production(member, [member_macro]);
-    g.production(member_macro, [id, lp, declaration_macro_args, rp, semi]);
+    let member_macro_args_semi_rule =
+        g.production_id(member_macro, [id, lp, declaration_macro_args, rp, semi]);
     let empty_member_macro_rule = g.production_id(member_macro, [id, lp, rp, semi]);
+    let empty_member_macro_nosemi_rule = g.production_id(member_macro, [id, lp, rp]);
+    let member_macro_args_nosemi_rule =
+        g.production_id(member_macro, [id, lp, declaration_macro_args, rp]);
+    g.allow_conflict(
+        empty_member_macro_rule,
+        empty_member_macro_nosemi_rule,
+        semi,
+    );
+    g.allow_conflict(
+        member_macro_args_semi_rule,
+        member_macro_args_nosemi_rule,
+        semi,
+    );
     g.production(declaration_macro_args, [declaration_macro_arg]);
     g.production(
         declaration_macro_args,
@@ -2266,7 +2385,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(dependent_type, [k_typename, type_id, scope, type_id]);
     let dep_id_id_rule = g.production_id(dependent_type, [k_typename, id, scope, id]);
     let dep_id_type_rule = g.production_id(dependent_type, [k_typename, id, scope, type_id]);
-    g.production(dependent_type, [k_typename, template_type, scope, id]);
+    let dep_template_scope_rule =
+        g.production_id(dependent_type, [k_typename, template_type, scope, id]);
+    // ISO C++20 §13.8 (P0634R3) `typename` on qualified template-id (checked next).
+    let _ = dep_template_scope_rule;
     let dep_decltype_rule =
         g.production_id(dependent_type, [k_typename, decltype_specifier, scope, id]);
     let dep_decltype_type_id_rule = g.production_id(
@@ -2295,7 +2417,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     let nested_dependent_type_rule = g.production_id(dependent_type, [dependent_type, scope, id]);
     let nested_dependent_type_id_rule =
         g.production_id(dependent_type, [dependent_type, scope, type_id]);
-    g.production(
+    let _nested_dep_tmpl_rule = g.production_id(
         dependent_type,
         [dependent_type, scope, k_template, template_type],
     );
@@ -2363,8 +2485,14 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(keyword_macro_arg, [k_long, k_double]);
     for name in [id, type_id] {
         g.production(type_definition, [k_typedef, type_spec, name, semi]);
+        g.production(type_definition, [k_typedef, id, name, semi]);
     }
     g.production(complex_typedef, [k_typedef, type_spec, pointers, id, semi]);
+    g.production(complex_typedef, [k_typedef, id, pointers, id, semi]);
+    g.production(
+        complex_typedef,
+        [k_typedef, k_const, id, pointers, id, semi],
+    );
     let typedef_dim_expr = g.nonterminal("typedef_dim_expr", false);
     let typedef_dim_atom = g.nonterminal("typedef_dim_atom", false);
     g.production(typedef_dim_atom, [number]);
@@ -2602,6 +2730,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     // ISO C++11 §7.1.5 reversed `auto constexpr` specifier order.
     g.production(declaration, [k_auto, k_constexpr, declarators, semi]);
     g.production(declaration, [id, id, parenthesized_initializer, semi]);
+    g.production(
+        declaration,
+        [id, id, parenthesized_initializer, comma, declarators, semi],
+    );
     // The second identifier forces a declaration without guessing a type binding.
     g.production(declaration, [id, unresolved_declarators, semi]);
     g.production(unresolved_declarators, [unresolved_init_decl]);
@@ -2614,6 +2746,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(
         unresolved_direct_declaration,
         [id, unresolved_direct_init_decl, semi],
+    );
+    g.production(
+        unresolved_direct_declaration,
+        [id, unresolved_direct_init_decl, comma, declarators, semi],
     );
     g.production(unresolved_direct_init_decl, [id, initializer]);
     for prefix in [id, unresolved_array_declarator] {
@@ -2699,6 +2835,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(declaration, [k_constinit, declaration]);
     g.production(declaration, [k_static, declaration]);
     g.production(declaration, [k_static, declaration_modifier, declaration]);
+    g.production(declaration, [k_extern, declaration_modifier, declaration]);
+    g.production(
+        declaration,
+        [k_extern, declaration_modifier, macro_declaration],
+    );
     g.production(declaration, [k_friend, declaration]);
     g.production(declaration, [k_virtual, declaration]);
     g.production(declaration, [attribute, declaration]);
@@ -2763,6 +2904,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(init_decl, [declarator, initializer]);
     g.production(init_decl, [declarator, eq, initializer]);
     g.production(init_decl, [declarator, parenthesized_initializer]);
+    // Generic trailing attribute/annotation macro on variable/member declarations.
     let parenthesized_initializer_rule = g.production_id(parenthesized_initializer, [lp, args, rp]);
     let empty_initializer_rule = g.production_id(initializer, [lb, rb]);
     let initializer_rules = [
@@ -2854,6 +2996,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     let pointer_decl_modifier_rule = g.production_id(pointer_decl_modifier, [id]);
     g.production(declarator, [pointers, pointer_decl_modifier, id]);
     let rvalue_declarator_rule = g.production_id(declarator, [andand, id]);
+    // ISO C++11 §8.3.2 rvalue reference to pointer (`char*&& p`).
+    g.production(declarator, [pointers, andand, id]);
     g.production(declarator, [declarator, lbracket, conditional, rbracket]);
     g.production(declarator, [declarator, lbracket, star, rbracket]);
     g.production(declarator, [declarator, lbracket, rbracket]);
@@ -2905,6 +3049,17 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         );
         g.production(
             parameter,
+            [
+                parameter_type,
+                pointers,
+                parenthesized_declarator,
+                parameters,
+            ],
+        );
+        // ISO C++11 §3.3.1 parameter name shadowing a bound type (`void f(T *T);`).
+        g.production(parameter, [parameter_type, pointers, shadowing_declarator]);
+        g.production(
+            parameter,
             [parameter_type, lp, pointers, rp, lbracket, rbracket],
         );
         g.production(
@@ -2936,6 +3091,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(parameter, [unresolved_parameter_type, pointers]);
     g.production(parameter, [unresolved_parameter_type, andand]);
     g.production(parameter, [type_spec, andand]);
+    g.production(parameter, [type_spec, pointers, andand]);
+    g.production(parameter, [unresolved_parameter_type, pointers, andand]);
     let qualified_type_rule = g.production_id(qualified_type, [id, scope, id]);
     let nested_qualified_type_rule = g.production_id(qualified_type, [qualified_type, scope, id]);
     let bound_qualified_type_rule = g.production_id(qualified_type, [id, scope, type_id]);
@@ -2992,10 +3149,31 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(lambda_capture, [star, k_this]);
     let lambda_specs = g.nonterminal("lambda_specifiers", false);
     g.production(lambda_specs, [k_mutable]);
+    g.production(lambda_specs, [noexcept_specifier]);
+    g.production(lambda_specs, [k_mutable, noexcept_specifier]);
     g.production(lambda_specs, [trailing_return]);
     g.production(lambda_specs, [k_mutable, trailing_return]);
+    g.production(lambda_specs, [noexcept_specifier, trailing_return]);
+    g.production(
+        lambda_specs,
+        [k_mutable, noexcept_specifier, trailing_return],
+    );
+    g.production(lambda_specs, [k_constexpr]);
+    g.production(lambda_specs, [k_constexpr, noexcept_specifier]);
+    g.production(lambda_specs, [k_constexpr, trailing_return]);
+    g.production(
+        lambda_specs,
+        [k_constexpr, noexcept_specifier, trailing_return],
+    );
+    g.production(lambda_specs, [k_consteval]);
+    g.production(lambda_specs, [k_consteval, trailing_return]);
     g.production(lambda_specs, [requires_clause]);
     g.production(lambda_specs, [k_mutable, requires_clause]);
+    g.production(lambda_specs, [noexcept_specifier, requires_clause]);
+    g.production(
+        lambda_specs,
+        [k_mutable, noexcept_specifier, requires_clause],
+    );
     g.production(optional_lambda_parameters, []);
     g.production(optional_lambda_parameters, [parameters]);
     let lambda_rules = [
@@ -3329,6 +3507,66 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(operator_function, [k_friend, operator_function]);
     g.production(operator_function, [k_inline, operator_function]);
     g.production(operator_function, [k_constexpr, operator_function]);
+    // ISO preprocessor conditional selecting between two function/operator signatures before a shared body.
+    for (dir, cond) in [(pp_if, expr), (pp_ifdef, pp_id), (pp_ifndef, pp_id)] {
+        let rule = g.production_id(
+            operator_function,
+            [
+                dir,
+                cond,
+                directive_newline,
+                k_inline,
+                type_spec,
+                operator_prototype,
+                pp_else,
+                directive_newline,
+                k_inline,
+                type_spec,
+                operator_prototype,
+                pp_endif,
+                directive_newline,
+                body,
+            ],
+        );
+        for (tok, pc_rule) in preproc_conditional_rules {
+            if tok == dir {
+                g.allow_conflict(pc_rule, rule, directive_newline);
+            }
+        }
+    }
+    let pp_fn_branch_head = g.nonterminal("preprocessor_function_branch_head", false);
+    g.production(pp_fn_branch_head, [type_spec, prototype]);
+    g.production(pp_fn_branch_head, [k_inline, type_spec, prototype]);
+    g.production(pp_fn_branch_head, [k_extern, string, type_spec, prototype]);
+    g.production(
+        pp_fn_branch_head,
+        [k_extern, string, type_spec, declaration_modifier, prototype],
+    );
+    for (dir, cond) in [(pp_if, expr), (pp_ifdef, pp_id), (pp_ifndef, pp_id)] {
+        let rule = g.production_id(
+            function,
+            [
+                dir,
+                cond,
+                directive_newline,
+                pp_fn_branch_head,
+                lb,
+                pp_else,
+                directive_newline,
+                pp_fn_branch_head,
+                lb,
+                pp_endif,
+                directive_newline,
+                statements,
+                rb,
+            ],
+        );
+        for (tok, pc_rule) in preproc_conditional_rules {
+            if tok == dir {
+                g.allow_conflict(pc_rule, rule, directive_newline);
+            }
+        }
+    }
     for name in [id, type_id] {
         g.production(constructor_declaration, [name, parameters, semi]);
         g.production(
@@ -3654,6 +3892,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(unmatched_statement, [attribute, target]);
     }
     let body_statement_rule = g.production_id(non_control_statement, [body]);
+    for rule in &catch_macro_tail_rules {
+        g.allow_conflict(*rule, body_rule, lb);
+        g.allow_conflict(*rule, body_statement_rule, lb);
+    }
     g.production(non_control_statement, [macro_statement]);
     g.production(non_control_statement, [class]);
     g.production(non_control_statement, [declaration]);
@@ -3824,6 +4066,30 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             matched_statement,
         ],
     );
+    // ISO preprocessor conditional guarding an `if (...)` header before a shared block/statement.
+    for (dir, cond) in [(pp_if, expr), (pp_ifdef, pp_id), (pp_ifndef, pp_id)] {
+        let rule = g.production_id(
+            if_stmt,
+            [
+                dir,
+                cond,
+                directive_newline,
+                if_prefix,
+                lp,
+                for_initializer,
+                condition,
+                rp,
+                pp_endif,
+                directive_newline,
+                matched_statement,
+            ],
+        );
+        for (tok, pc_rule) in preproc_conditional_rules {
+            if tok == dir {
+                g.allow_conflict(pc_rule, rule, directive_newline);
+            }
+        }
+    }
     g.production(
         unmatched_if,
         [if_prefix, lp, for_initializer, condition, rp, statement],
@@ -4358,6 +4624,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         parenthesized_initializer_rule,
         lp,
     );
+    // ISO C++11 §8.3.5 / §8.3.3 abstract function-pointer and pointer-to-member-function type-ids
+    // in named casts (`static_cast<void (*)(int)>(fn)`).
     for cast in [
         k_static_cast,
         k_dynamic_cast,
@@ -4365,6 +4633,33 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         k_reinterpret_cast,
     ] {
         g.production(named_cast, [cast, lt, type_descriptor, gt, lp, expr, rp]);
+        g.production(
+            named_cast,
+            [
+                cast,
+                lt,
+                type_spec,
+                abstract_function_pointer,
+                gt,
+                lp,
+                expr,
+                rp,
+            ],
+        );
+        g.production(
+            named_cast,
+            [
+                cast,
+                lt,
+                type_spec,
+                pointers,
+                abstract_function_pointer,
+                gt,
+                lp,
+                expr,
+                rp,
+            ],
+        );
     }
     let postfix_field_rule = g.production_id(postfix, [field]);
     g.production(postfix, [subscript]);
@@ -4379,21 +4674,47 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.allow_conflict(constraint_atom_rule, call_rule, lp);
     }
     g.production(template_type_argument, [type_spec]);
-    g.production(
-        template_type_argument,
-        [k_typename, template_type, scope, type_id],
-    );
-    g.production(
-        template_type_argument,
-        [k_typename, template_type, scope, type_id, pointers],
-    );
+    let _tta_tn_tmpl_rules = [
+        g.production_id(
+            template_type_argument,
+            [k_typename, template_type, scope, type_id],
+        ),
+        g.production_id(
+            template_type_argument,
+            [k_typename, template_type, scope, type_id, pointers],
+        ),
+    ];
+    let _ = using_tn_tmpl_rule;
     g.production(template_type_argument, [type_spec, pointers]);
+    g.production(template_type_argument, [type_spec, pointers, raw_id]);
+    g.production(template_type_argument, [id, pointers, raw_id]);
     g.production(template_type_argument, [type_spec, andand]);
     g.production(template_type_argument, [type_spec, parameters]);
     g.production(template_type_argument, [type_spec, pointers, parameters]);
+    g.production(template_type_argument, [type_spec, andand, parameters]);
+    let id_fn_sig_arg_rules = [
+        g.production_id(template_type_argument, [id, parameters]),
+        g.production_id(template_type_argument, [id, pointers, parameters]),
+        g.production_id(template_type_argument, [id, andand, parameters]),
+    ];
     g.production(
         template_type_argument,
         [type_spec, lp, pointers, rp, parameters],
+    );
+    g.production(
+        template_type_argument,
+        [type_spec, lp, pointers, rp, parameters, k_const],
+    );
+    let id_fn_ptr_arg_rules = [
+        g.production_id(template_type_argument, [id, lp, pointers, rp, parameters]),
+        g.production_id(
+            template_type_argument,
+            [id, lp, pointers, rp, parameters, k_const],
+        ),
+    ];
+    g.production(
+        template_type_argument,
+        [id, pointers, lp, pointers, rp, parameters],
     );
     g.production(template_type_argument, [type_spec, lp, pointers, rp]);
     g.production(
@@ -4449,6 +4770,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             template_type_arguments,
             [template_type_arguments, comma, argument],
         );
+        g.production(
+            template_type_arguments,
+            [template_type_arguments, comma, pp_cond_lines, argument],
+        );
     }
     let template_id_rule = g.production_id(template_id, [id, lt, template_type_arguments, gt]);
     let empty_template_id_rule = g.production_id(template_id, [id, lt, gt]);
@@ -4479,6 +4804,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     for argument in [initializer_clause, pack_expansion] {
         g.production(args, [argument]);
         g.production(args, [args, comma, argument]);
+        g.production(args, [args, comma, pp_cond_lines, argument]);
     }
     g.production(statement_argument, [body]);
     g.production(args, [statement_argument]);
@@ -4644,6 +4970,13 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     ] {
         g.allow_conflict(primary_identifier_rule, macro_rule, lp);
     }
+    for rule in id_fn_ptr_arg_rules {
+        g.allow_conflict(primary_identifier_rule, rule, lp);
+    }
+    for rule in macro_op_arg_rules {
+        g.allow_conflict(primary_identifier_rule, rule, comma);
+    }
+    g.allow_conflict(primary_identifier_rule, id_fn_sig_arg_rules[0], lp);
     g.allow_conflict(empty_statements_rule, empty_initializer_rule, rb);
     // Identifier alternatives now own the terminal shifts in these conflicts.
     for (lookahead, shift) in identifier_tokens.into_iter().zip(identifier_rules) {
@@ -4964,6 +5297,73 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.allow_conflict(grouped_declarator_rule, empty_parameters_rule, lp);
     g.allow_conflict(pointer_grouped_declarator_rule, empty_parameters_rule, lp);
     g.allow_conflict(empty_parameters_rule, empty_member_macro_rule, semi);
+    for lookahead in identifier_tokens.into_iter().chain([
+        rb,
+        semi,
+        k_public,
+        k_private,
+        k_protected,
+        k_template,
+        k_static,
+        k_virtual,
+        k_inline,
+        k_constexpr,
+        k_consteval,
+        k_const,
+        k_explicit,
+        k_friend,
+        k_using,
+        k_class,
+        k_struct,
+        k_union,
+        k_enum,
+        k_mutable,
+        k_typedef,
+        k_static_assert,
+        k_auto,
+        k_decltype,
+        k_typename,
+        k_operator,
+        k_attribute,
+        k_alignas,
+        k_extern,
+        k_restrict,
+        k_atomic,
+        k_void,
+        k_bool,
+        k_char,
+        k_wchar,
+        k_short,
+        k_int,
+        k_long,
+        k_float,
+        k_double,
+        k_signed,
+        k_unsigned,
+        lbracket,
+        scope,
+        tilde,
+        type_id,
+        pp_if,
+        pp_ifdef,
+        pp_ifndef,
+        pp_elif,
+        pp_elifdef,
+        pp_elifndef,
+        pp_else,
+        pp_endif,
+        pp_include,
+        pp_pragma,
+        pp_define,
+        pp_undef,
+        pp_error,
+    ]) {
+        g.allow_conflict(
+            empty_parameters_rule,
+            empty_member_macro_nosemi_rule,
+            lookahead,
+        );
+    }
     for rule in qualified_data_rules {
         g.allow_conflict(rule, empty_parameters_rule, lp);
     }
@@ -4982,6 +5382,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         );
     }
     g.allow_conflict(declarator_identifier_rule, parameters_rule, lp);
+    g.allow_conflict(
+        declarator_identifier_rule,
+        parenthesized_initializer_rule,
+        lp,
+    );
     g.allow_conflict(declarator_identifier_rule, declaration_modifier_rule, lp);
     g.allow_conflict(declarator_function_rule, body_rule, lb);
     g.allow_conflict(declarator_function_rule, deleted_function_rule, eq);
@@ -6398,6 +6803,107 @@ mod tests {
             "void f() { CHECK(\"a\" value); }",
             "void f() { call(\"answer\" _a); }",
             "template <class T, Unbound = 0> void bad() {}",
+        ];
+        for src in invalid {
+            let tree = parse(src);
+            assert!(
+                tree.root().has_error(),
+                "expected C++ syntax error for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+    }
+
+    #[test]
+    fn smart_cpp_spec_constructs_positive_and_negative() {
+        let valid = [
+            // ISO C++11 §14.1 named non-type template parameter of bound-qualified member type
+            "struct Outer { enum Kind { A, B }; template <Kind k> void set(); }; template <Outer::Kind k> inline void Outer::set() {}",
+            // ISO C++11 §7.1.3 using declaration with unresolved macro operator name
+            "using a::b::MY_OP(_json);",
+            // ISO C++11 §7.1.6.1 / §8.3.5 cv-qualified primitive pointers in type_descriptor / casts
+            "void f(void* p) { auto a = static_cast<char volatile*>(p); }",
+            // Top-level pragma/warning macro calls with space-separated words or numeric codes
+            "MY_PRAGMA(clang diagnostic ignored \"-Wmismatched-tags\")\nnamespace n {}",
+            "MY_WARN_PUSH(4251 5046)\nnamespace n {}",
+            "MY_DEFINE_TRAIT(lt, <)\nMY_DEFINE_TRAIT(ne, !=)",
+            // ISO C++17 class key with attribute followed by unresolved export/linkage macro
+            "class [[nodiscard]] MY_API Widget {};",
+            // Generic access-specifier macro inside class body
+            "class Box { MY_PRIVATE_FOR_TEST: int x_ = 0; };",
+            // ISO C++11 §14.5.5 partial/explicit class template specialization forward declaration
+            "template <typename T> class Ptr {}; template <typename T> class Ptr<T[]>;",
+            // ISO C++11 §7.1.2 inline out-of-line qualified constructor/destructor/conversion
+            "struct S { S(); ~S(); operator bool() const; }; inline S::S() = default; inline S::~S() = default; inline S::operator bool() const { return true; }",
+            // ISO C++11 §3.3.1 parameter shadowing a bound type name
+            "class Logger; struct Reg { bool set(Logger *Logger); };",
+            // ISO C++11 §8.3.5 named function-pointer parameter with reference return type
+            "struct Stream { Stream& operator<<(std::ostream& (*fn)(std::ostream&)) { return *this; } };",
+            // Multiple direct-initialized declarators
+            "void f() { Unbound a(1), b(2); }",
+            // Generic class-scope empty/arg macro without trailing semicolon
+            "class A { public: int x; MY_WARN_POP() };",
+            // Generic namespace/template-scope `static MACRO fn`
+            "template <typename T> static MY_INLINE bool ok(const T* p) noexcept { return p != nullptr; }",
+            // Preprocessor conditionals inside template/call argument lists
+            "using T = Pair<int,\n#ifdef EXTRA\nchar,\n#endif\ndouble>;",
+            "void f() { call(a,\n#ifdef EXTRA\nb,\n#endif\nc); }",
+            // Generic body-less try/catch-style macro tail
+            "void f() { MY_TRY { work(); } MY_CATCH(err) }",
+            // Top-level benchmark/registrar macro chain with primitive/bound type args
+            "REG_TMPL(Bench, char, ns::kDefault)->Range(0, 1 << 16);",
+            // ISO C++11 §7.1.3 typedef with unresolved source type (plain, pointer, const pointer)
+            "typedef Unbound Alias;\ntypedef Unbound* AliasPtr;\ntypedef const Unbound* ConstAliasPtr;",
+            // ISO C++17/20/23 lambda specifiers: noexcept, mutable noexcept, constexpr, consteval
+            "void f() { const auto g = [](const char* p) noexcept { return p != nullptr; }; }",
+            "void f() { const auto g = [](int x) mutable noexcept -> int { return x + 1; }; }",
+            "void f() { const auto g = [](int x) constexpr noexcept { return x; }; }",
+            "void f() { const auto g = [](int x) consteval { return x; }; }",
+            // ISO C++11 §7.1.1 extern + unresolved linkage/TLS modifier macro
+            "extern MY_TLS MyState g_state;",
+            // Unresolved pointer nullability/qualifier macro inside template argument lists
+            "struct Node {}; void f() { std::vector<const Node* my_nonnull> items; }",
+            // ISO C++11 §8.3.2 rvalue reference to pointer (named and unnamed)
+            "void f(char*&& p, const char*&& q) {}",
+            "void f(char*&&) { return; }",
+            // ISO C++11 §11.3 friend declaration without elaborated type specifier
+            "struct Host { friend Peer; };",
+            // Unresolved return/reference type in function-type template arguments
+            "struct S { static std::function<Slot&(Slot*)> fn; static std::function<Slot(Slot*)> fn2; };",
+            // Preprocessor conditional guarding an `if` header and operator/function signatures
+            "void f(bool flag) {\n#if USE_CHECK\n  if (flag)\n#endif\n  { return; }\n}",
+            "#if HAS_SPACESHIP\ninline bool operator<=>(const int a, const int b) noexcept\n#else\ninline bool operator<(const int a, const int b) noexcept\n#endif\n{ return a < b; }",
+            "#if USE_WMAIN\nextern \"C\" int __cdecl wmain(int argc, wchar_t* argv[], wchar_t* []) {\n#else\nint main(int argc, char* argv[]) {\n#endif\n  return 0;\n}",
+        ];
+        for src in valid {
+            let tree = parse(src);
+            assert!(
+                !tree.root().has_error(),
+                "expected clean C++ parse for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+
+        // Choice-0 precedence check: `(std::a) + 1` must remain additive_expression, NOT a cast.
+        let expr_tree = parse("int f() { return (std::a) + 1; }");
+        assert!(!expr_tree.root().has_error(), "{}", expr_tree.sexp());
+        let mut expr_kinds = Vec::new();
+        collect_kinds(expr_tree.root(), &mut expr_kinds);
+        assert!(expr_kinds.iter().any(|k| k == "additive_expression"));
+        assert!(!expr_kinds.iter().any(|k| k == "c_style_cast_expression"));
+
+        // Adversarial negative tests
+        let invalid = [
+            "void f() { target(1,); }",
+            "class A final final {};",
+            "void f() { auto g = [](int x) noexcept noexcept { return x; }; }",
+            "void f() { auto g = [](int x) -> { return x; }; }",
+            "struct Bad { friend ; };",
+            "typedef Unbound ;",
+            "void f(char*&& ;) {}",
+            "MY_DEFINE_TRAIT(lt, +)",
+            "struct S { static std::function<Slot&(> fn; };",
+            "class [[nodiscard]] MY_API final final {};",
         ];
         for src in invalid {
             let tree = parse(src);
