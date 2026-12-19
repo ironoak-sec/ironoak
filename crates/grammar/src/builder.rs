@@ -9,7 +9,7 @@ use crate::owned::{GrammarParts, OwnedGrammar, validate_prefix_alternatives};
 use crate::parser;
 use crate::regex::Regex;
 use crate::types::{
-    CompileError, LexerMode, Limits, ProductionId, Symbol, check_limit, check_table,
+    CompileError, LexerMode, Limits, MAX_DFA_STATES, ProductionId, Symbol, check_limit, check_table,
 };
 
 struct Declaration {
@@ -906,10 +906,25 @@ fn compile_mode_lexers(
             })
             .collect();
         let tables = lexer::compile(&tokens, limits)?;
+        let max_dfa_states = limits.max_dfa_states.min(MAX_DFA_STATES);
         let offset = u32::try_from(accepts.len()).map_err(|_| CompileError::LimitExceeded {
             resource: "DFA states",
-            limit: limits.max_dfa_states,
+            limit: max_dfa_states,
         })?;
+        let next_states =
+            accepts
+                .len()
+                .checked_add(tables.accepts.len())
+                .ok_or(CompileError::LimitExceeded {
+                    resource: "DFA states",
+                    limit: max_dfa_states,
+                })?;
+        check_limit(
+            next_states,
+            max_dfa_states.min(u32::MAX as usize),
+            "DFA states",
+        )?;
+        check_table(next_states, 256, limits)?;
         starts.push(offset);
         transitions.reserve(tables.transitions.len());
         for transition in tables.transitions {
@@ -920,17 +935,11 @@ fn compile_mode_lexers(
                     .checked_add(offset)
                     .ok_or(CompileError::LimitExceeded {
                         resource: "DFA states",
-                        limit: limits.max_dfa_states,
+                        limit: max_dfa_states,
                     })?
             });
         }
         accepts.extend(tables.accepts);
-        check_limit(
-            accepts.len(),
-            limits.max_dfa_states.min(u32::MAX as usize),
-            "DFA states",
-        )?;
-        check_table(accepts.len(), 256, limits)?;
     }
     Ok((
         lexer::Tables {

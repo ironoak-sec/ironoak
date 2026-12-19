@@ -1169,8 +1169,14 @@ struct Ir2Stream<'a> {
 impl<'a> Ir2Stream<'a> {
     fn new(bytes: &'a [u8]) -> Result<Self, CompileError> {
         const MAX_IR2_RAW_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_IR2_EXPANSION: usize = 1024;
+        const IR2_EXPANSION_FLOOR: usize = 1024 * 1024;
         let raw_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-        if raw_len > MAX_IR2_RAW_BYTES {
+        let max_allowed = bytes
+            .len()
+            .saturating_mul(MAX_IR2_EXPANSION)
+            .max(IR2_EXPANSION_FLOOR);
+        if raw_len > MAX_IR2_RAW_BYTES || raw_len > max_allowed {
             return Err(CompileError::InvalidGrammar(
                 "compressed grammar image exceeds size limit".into(),
             ));
@@ -1292,6 +1298,9 @@ impl<'a> Ir2Stream<'a> {
             }
             if self.seg_words_rem == 0 && self.words_decoded == self.word_target {
                 let tail_len = self.raw_len % 4;
+                if tail_len == 0 || dst.len() > tail_len {
+                    return Err(invalid("unexpected EOF in precompiled grammar"));
+                }
                 let tail_end = self
                     .pos
                     .checked_add(tail_len)
@@ -1350,7 +1359,6 @@ impl<'a> Ir2Stream<'a> {
     }
 
     fn read_i32_vec(&mut self, count: usize) -> Result<Vec<i32>, CompileError> {
-        let mut out = Vec::with_capacity(count);
         let need_bytes = count
             .checked_mul(4)
             .ok_or_else(|| CompileError::InvalidGrammar("table size overflow".into()))?;
@@ -1359,6 +1367,7 @@ impl<'a> Ir2Stream<'a> {
                 "unexpected EOF in precompiled grammar".into(),
             ));
         }
+        let mut out = Vec::with_capacity(count);
         if self.is_aligned() {
             let mut rem = count;
             while rem > 0 {
@@ -1607,6 +1616,42 @@ impl<'a> Ir2Stream<'a> {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_ir2_stream_bounds_and_eof() -> Result<(), CompileError> {
+    let mut bomb = Vec::new();
+    bomb.extend_from_slice(b"IRONOAK2");
+    bomb.extend_from_slice(&48u32.to_le_bytes());
+    let mut s = Ir2Stream::new(&bomb)?;
+    // Huge counts must fail bounds checks BEFORE pre-allocating.
+    assert!(matches!(
+        s.read_i32_vec(usize::MAX / 2),
+        Err(CompileError::InvalidGrammar(_))
+    ));
+    assert!(matches!(
+        s.read_i32_vec(1_000_000),
+        Err(CompileError::InvalidGrammar(_))
+    ));
+    assert!(matches!(
+        s.read_sparse_u32_vec(1_000_000, |_, _, _| Ok(())),
+        Err(CompileError::InvalidGrammar(_))
+    ));
+    assert!(matches!(
+        s.read_sparse_i32_vec(1_000_000, |_, _, _| Ok(())),
+        Err(CompileError::InvalidGrammar(_))
+    ));
+    // Simulate exhausted stream with `tail_len == 0` (raw_len % 4 == 0): must error, never spin.
+    s.words_decoded = s.word_target;
+    s.seg_words_rem = 0;
+    s.carry_pos = 0;
+    s.carry_len = 0;
+    let mut dst = [0u8; 4];
+    assert!(matches!(
+        s.read_exact(&mut dst),
+        Err(CompileError::InvalidGrammar(_))
+    ));
+    Ok(())
 }
 
 fn validate_symbol_flags(symbol_flags: &[u32], terms_usize: usize) -> Result<(), CompileError> {

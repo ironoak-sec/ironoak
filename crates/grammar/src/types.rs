@@ -34,6 +34,19 @@ impl Symbol {
     pub const ERROR: Self = Self(1);
 }
 
+/// Hard compile-time ceiling on regex AST recursion depth.
+pub(crate) const MAX_REGEX_DEPTH: usize = 1_024;
+/// Hard compile-time ceiling on bounded regex repetition counts (`min` or `max`).
+pub(crate) const MAX_REGEX_REPEAT: usize = 65_536;
+/// Hard compile-time ceiling on Thompson NFA states (2x largest built-in grammar limit).
+pub(crate) const MAX_NFA_STATES: usize = 262_144;
+/// Hard compile-time ceiling on lexer DFA states (2x largest built-in grammar limit).
+pub(crate) const MAX_DFA_STATES: usize = 65_536;
+/// Hard compile-time ceiling on LR(1) parser states (2x largest built-in grammar limit).
+pub(crate) const MAX_LR_STATES: usize = 131_072;
+/// Hard compile-time ceiling on total LR(1) items across all states (2x largest built-in grammar limit).
+pub(crate) const MAX_LR_ITEMS: usize = 64_000_000;
+
 /// Bounds compiler memory and table growth. Limits also apply to intermediate states.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {

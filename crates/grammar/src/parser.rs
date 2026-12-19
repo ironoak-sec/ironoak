@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use crate::types::{CompileError, Limits, check_limit, check_table};
+use crate::types::{CompileError, Limits, MAX_LR_ITEMS, MAX_LR_STATES, check_limit, check_table};
 
 pub(crate) struct Rule {
     pub lhs: u32,
@@ -82,8 +82,9 @@ impl Context<'_> {
                 .and_then(|row| row.get(item.dot))
                 .is_some_and(Option::is_some)
         });
+        let max_lr_items = self.limits.max_lr_items.min(MAX_LR_ITEMS);
         if !has_nt_seed {
-            check_limit(seeds.len(), self.limits.max_lr_items, "LR items")?;
+            check_limit(seeds.len(), max_lr_items, "LR items")?;
             return Ok(seeds.to_vec());
         }
 
@@ -177,7 +178,7 @@ impl Context<'_> {
                     None => {
                         limit_err = Some(CompileError::LimitExceeded {
                             resource: "LR items",
-                            limit: self.limits.max_lr_items,
+                            limit: max_lr_items,
                         });
                         break;
                     }
@@ -185,7 +186,7 @@ impl Context<'_> {
             }
         }
         if limit_err.is_none()
-            && let Err(e) = check_limit(total_items, self.limits.max_lr_items, "LR items")
+            && let Err(e) = check_limit(total_items, max_lr_items, "LR items")
         {
             limit_err = Some(e);
         }
@@ -340,7 +341,17 @@ pub(crate) fn compile(
     for (terminal, set) in first[..terminal_count].iter_mut().enumerate() {
         set[terminal / 64] |= 1u64 << (terminal % 64);
     }
+    let max_first_iters = nt_count
+        .saturating_mul(terminal_count.saturating_add(1))
+        .max(1);
+    let mut first_iters = 0usize;
     loop {
+        if first_iters >= max_first_iters {
+            return Err(CompileError::InvalidGrammar(
+                "FIRST/nullable fixed-point iteration limit exceeded".into(),
+            ));
+        }
+        first_iters += 1;
         let mut changed = false;
         for rule in &rules {
             let lhs = rule.lhs as usize;
@@ -455,7 +466,12 @@ pub(crate) fn compile(
         }],
         &mut closure_scratch,
     )?;
-    check_limit(1, limits.max_lr_states, "LR states")?;
+    let max_lr_states = limits
+        .max_lr_states
+        .min(MAX_LR_STATES)
+        .min(i32::MAX as usize - 1);
+    let max_lr_items = limits.max_lr_items.min(MAX_LR_ITEMS);
+    check_limit(1, max_lr_states, "LR states")?;
     check_table(1, symbol_count, limits)?;
     let mut item_count = initial.len();
     let core = |items: &[Item]| {
@@ -506,10 +522,10 @@ pub(crate) fn compile(
                     item_count = item_count.checked_add(items.len() - previous).ok_or(
                         CompileError::LimitExceeded {
                             resource: "LR items",
-                            limit: limits.max_lr_items,
+                            limit: max_lr_items,
                         },
                     )?;
-                    check_limit(item_count, limits.max_lr_items, "LR items")?;
+                    check_limit(item_count, max_lr_items, "LR items")?;
                     states[id as usize] = items;
                     if !queued[id as usize] {
                         queue.push_back(id as usize);
@@ -520,20 +536,16 @@ pub(crate) fn compile(
             } else if let Some(&id) = ids.get(&next) {
                 id
             } else {
-                check_limit(
-                    states.len() + 1,
-                    limits.max_lr_states.min(i32::MAX as usize - 1),
-                    "LR states",
-                )?;
+                check_limit(states.len() + 1, max_lr_states, "LR states")?;
                 check_table(states.len() + 1, symbol_count, limits)?;
                 item_count =
                     item_count
                         .checked_add(next.len())
                         .ok_or(CompileError::LimitExceeded {
                             resource: "LR items",
-                            limit: limits.max_lr_items,
+                            limit: max_lr_items,
                         })?;
-                check_limit(item_count, limits.max_lr_items, "LR items")?;
+                check_limit(item_count, max_lr_items, "LR items")?;
                 let id = states.len() as u32;
                 if let Some(key) = key {
                     core_ids.entry(key).or_default().push(id);

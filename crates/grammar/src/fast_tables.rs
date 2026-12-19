@@ -503,6 +503,7 @@ fn pack_comb(
             .then_with(|| a.1[0].0.cmp(&b.1[0].0))
     });
 
+    const MAX_COMB_LEN: usize = 64 * 1024 * 1024;
     let mut used: Vec<u64> = vec![0u64; 128];
     let mut comb: Vec<u32> = Vec::new();
     let mut first_free_word = 0usize;
@@ -534,23 +535,35 @@ fn pack_comb(
         };
 
         let placed_base = loop {
+            if search_p > MAX_COMB_LEN {
+                return None;
+            }
             let mut w = search_p >> 6;
             let bit_start = search_p & 63;
-            let needed_words = w + span.div_ceil(64) + 2;
+            let needed_words = w.checked_add(span.div_ceil(64))?.checked_add(2)?;
+            if needed_words > MAX_COMB_LEN / 64 + 4 {
+                return None;
+            }
             if needed_words > used.len() {
-                used.resize(needed_words.next_power_of_two(), 0);
+                used.resize(needed_words.checked_next_power_of_two()?, 0);
             }
             let mut avail = (!used[w]) & (u64::MAX << bit_start);
             while avail == 0 {
-                w += 1;
-                let need = w + span.div_ceil(64) + 2;
+                w = w.checked_add(1)?;
+                let need = w.checked_add(span.div_ceil(64))?.checked_add(2)?;
+                if need > MAX_COMB_LEN / 64 + 4 {
+                    return None;
+                }
                 if need > used.len() {
-                    used.resize(need.next_power_of_two(), 0);
+                    used.resize(need.checked_next_power_of_two()?, 0);
                 }
                 avail = !used[w];
             }
             let bit = avail.trailing_zeros() as usize;
             let cand_p = (w << 6) | bit;
+            if cand_p > MAX_COMB_LEN {
+                return None;
+            }
             let base = cand_p - min_c;
 
             let fits = if use_word_mask {
@@ -785,13 +798,24 @@ fn validate_comb_tables(
     true
 }
 
+#[cfg(test)]
+pub(crate) fn test_decode_comb_blob_is_none(bytes: &[u8]) -> bool {
+    decode_comb_blob(bytes).is_none()
+}
+
 fn decode_comb_blob(bytes: &[u8]) -> Option<CombTables> {
     const MAX_FT_WORDS: usize = 32 * 1024 * 1024; // 128 MiB max decompressed blob
+    const MAX_FT_EXPANSION_WORDS_PER_BYTE: usize = 256; // 1024x byte expansion (built-in max is 4.2x)
+    const FT_EXPANSION_FLOOR_WORDS: usize = 16 * 1024; // 64 KiB floor for tiny blobs
     if bytes.len() < 12 || &bytes[..8] != FT_MAGIC {
         return None;
     }
     let total_words = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
-    if total_words > MAX_FT_WORDS {
+    let max_allowed = bytes
+        .len()
+        .saturating_mul(MAX_FT_EXPANSION_WORDS_PER_BYTE)
+        .max(FT_EXPANSION_FLOOR_WORDS);
+    if total_words > MAX_FT_WORDS || total_words > max_allowed {
         return None;
     }
     // Cap initial pre-allocation so a tiny crafted header cannot force a 128 MiB OOM.

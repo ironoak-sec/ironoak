@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
 use crate::regex::Regex;
-use crate::types::{CompileError, Limits, check_limit, check_table};
+use crate::types::{
+    CompileError, Limits, MAX_DFA_STATES, MAX_NFA_STATES, MAX_REGEX_DEPTH, MAX_REGEX_REPEAT,
+    check_limit, check_table,
+};
 
 pub(crate) struct Tables {
     pub transitions: Vec<u32>,
@@ -22,11 +25,16 @@ struct Nfa<'a> {
 
 impl Nfa<'_> {
     fn state(&mut self) -> Result<usize, CompileError> {
-        check_limit(
-            self.states.len() + 1,
-            self.limits.max_nfa_states,
-            "NFA states",
-        )?;
+        let max_nfa_states = self.limits.max_nfa_states.min(MAX_NFA_STATES);
+        let next_len = self
+            .states
+            .len()
+            .checked_add(1)
+            .ok_or(CompileError::LimitExceeded {
+                resource: "NFA states",
+                limit: max_nfa_states,
+            })?;
+        check_limit(next_len, max_nfa_states, "NFA states")?;
         let index = self.states.len();
         self.states.push(State::default());
         Ok(index)
@@ -38,7 +46,11 @@ impl Nfa<'_> {
         token: &str,
         depth: usize,
     ) -> Result<(usize, usize), CompileError> {
-        check_limit(depth, self.limits.max_regex_depth, "pattern depth")?;
+        check_limit(
+            depth,
+            self.limits.max_regex_depth.min(MAX_REGEX_DEPTH),
+            "pattern depth",
+        )?;
         let start = self.state()?;
         let end = self.state()?;
         let invalid = |reason: &str| CompileError::InvalidRegex {
@@ -91,6 +103,10 @@ impl Nfa<'_> {
             Regex::Repeat { pattern, min, max } => {
                 if max.is_some_and(|max| max < *min) {
                     return Err(invalid("the repeat maximum is smaller than its minimum"));
+                }
+                check_limit(*min, MAX_REGEX_REPEAT, "regex repetition")?;
+                if let Some(max) = max {
+                    check_limit(*max, MAX_REGEX_REPEAT, "regex repetition")?;
                 }
                 let mut previous = start;
                 for _ in 0..*min {
@@ -179,10 +195,20 @@ pub(crate) fn compile(
         nfa.states[end].accept = Some(symbol);
     }
 
-    check_limit(1, limits.max_dfa_states, "DFA states")?;
+    let max_dfa_states = limits
+        .max_dfa_states
+        .min(MAX_DFA_STATES)
+        .min(u32::MAX as usize - 1);
+    check_limit(1, max_dfa_states, "DFA states")?;
     check_table(1, 256, limits)?;
     let nfa_count = nfa.states.len();
     let words = nfa_count.div_ceil(64).max(1);
+    let _ = nfa_count
+        .checked_mul(words)
+        .ok_or(CompileError::LimitExceeded {
+            resource: "NFA states",
+            limit: limits.max_nfa_states.min(MAX_NFA_STATES),
+        })?;
     if mark.len() < nfa_count {
         mark.resize(nfa_count, 0);
     }
@@ -206,7 +232,13 @@ pub(crate) fn compile(
     let mut accepts = Vec::new();
 
     // Reusable per-DFA-state scratch: only bytes touched by active edges are cleared & hashed.
-    let mut targets = vec![0u64; 256 * words];
+    let target_words = 256usize
+        .checked_mul(words)
+        .ok_or(CompileError::LimitExceeded {
+            resource: "NFA states",
+            limit: limits.max_nfa_states.min(MAX_NFA_STATES),
+        })?;
+    let mut targets = vec![0u64; target_words];
     let mut byte_touched = [false; 256];
     let mut touched_bytes: Vec<usize> = Vec::with_capacity(256);
 
@@ -253,11 +285,7 @@ pub(crate) fn compile(
             let target = if let Some(&id) = ids.get(slice) {
                 id
             } else {
-                check_limit(
-                    subsets.len() + 1,
-                    limits.max_dfa_states.min(u32::MAX as usize - 1),
-                    "DFA states",
-                )?;
+                check_limit(subsets.len() + 1, max_dfa_states, "DFA states")?;
                 check_table(subsets.len() + 1, 256, limits)?;
                 let id = subsets.len() as u32;
                 let subset = slice.to_vec();

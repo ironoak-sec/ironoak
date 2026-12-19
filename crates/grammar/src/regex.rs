@@ -19,7 +19,7 @@ impl Regex {
         &self,
         max_depth: usize,
     ) -> Result<Option<usize>, crate::types::CompileError> {
-        self.minimum_len_inner(0, max_depth)
+        self.minimum_len_inner(0, max_depth.min(crate::types::MAX_REGEX_DEPTH))
     }
 
     fn minimum_len_inner(

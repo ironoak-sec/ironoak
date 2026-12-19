@@ -1785,3 +1785,199 @@ fn validate_prefix_alternatives_caches_mode_actions() {
     ));
     let _ = raws;
 }
+
+#[test]
+fn codec_rejects_huge_counts_and_truncated_ir1_ir2_headers() {
+    let huge = u32::MAX / 2;
+    for magic in [b"IRONOAK1", b"ASASTG01"] {
+        // Huge core header fields in IR1
+        let mut ir1 = Vec::new();
+        ir1.extend_from_slice(magic);
+        for field in [
+            ironoak_abi::ABI_VERSION,
+            huge, // symbol_count
+            2,    // terminal_count
+            huge - 2,
+            huge, // state_count
+            huge, // production_count
+            huge, // lexer_state_count
+            2,    // start_symbol
+            0,    // mode_count
+            huge, // symbol_ids_len
+        ] {
+            ir1.extend_from_slice(&field.to_le_bytes());
+        }
+        assert!(matches!(
+            OwnedGrammar::from_bytes(&ir1),
+            Err(CompileError::InvalidGrammar(_))
+        ));
+
+        // Truncated IR1 header
+        assert!(matches!(
+            OwnedGrammar::from_bytes(&ir1[..20]),
+            Err(CompileError::InvalidGrammar(_))
+        ));
+    }
+
+    // Build a valid minimal ABI1 IR1 and wrap it in IR2 with truncated payloads.
+    let mut b = GrammarBuilder::new();
+    let a = b.terminal("a", Regex::byte(b'a'), true);
+    let r = b.nonterminal("r", true);
+    b.production(r, [a]);
+    b.start(r);
+    let g = b.compile().unwrap();
+    let ir2 = g.to_compressed_bytes();
+    for cut in [12usize, 16, 20, ir2.len() / 2, ir2.len() - 1] {
+        assert!(
+            matches!(
+                OwnedGrammar::from_bytes(&ir2[..cut]),
+                Err(CompileError::InvalidGrammar(_))
+            ),
+            "truncated IR2 at {cut} bytes must fail"
+        );
+    }
+
+    // Corrupt IR1 section counts inside valid-sized header to trigger overflow/truncation guards.
+    let mut ir1 = g.to_bytes();
+    // Corrupt production_count (offset 8 + 5*4 = 28)
+    ir1[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        OwnedGrammar::from_bytes(&ir1),
+        Err(CompileError::InvalidGrammar(_))
+    ));
+}
+
+#[test]
+fn codec_rejects_ir2_rle_bombs_and_guards_stream_bounds_and_eof() {
+    // raw_len > MAX_IR2_RAW_BYTES (both u32::MAX and 256 MiB)
+    for raw_len in [u32::MAX, 256 * 1024 * 1024] {
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(b"IRONOAK2");
+        bomb.extend_from_slice(&raw_len.to_le_bytes());
+        bomb.extend_from_slice(&[0u8; 16]);
+        assert!(matches!(
+            OwnedGrammar::from_bytes(&bomb),
+            Err(CompileError::InvalidGrammar(_))
+        ));
+    }
+
+    // Under 128 MiB raw cap, but extreme RLE expansion ratio (28 bytes -> 64 MiB).
+    let mut ratio_bomb = Vec::new();
+    ratio_bomb.extend_from_slice(b"IRONOAK2");
+    ratio_bomb.extend_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
+    ratio_bomb.extend_from_slice(&(0x8000_0000u32 | (16u32 * 1024 * 1024)).to_le_bytes());
+    ratio_bomb.extend_from_slice(&0u32.to_le_bytes());
+    ratio_bomb.extend_from_slice(&[0u8; 8]);
+    assert!(matches!(
+        OwnedGrammar::from_bytes(&ratio_bomb),
+        Err(CompileError::InvalidGrammar(_))
+    ));
+
+    // Direct Ir2Stream tests: read_i32_vec / read_sparse_* pre-alloc bounds and tail_len == 0 EOF.
+    crate::codec::test_ir2_stream_bounds_and_eof().unwrap();
+}
+
+#[test]
+fn fast_tables_rejects_rle_bomb_comb_blob() {
+    for total_words in [u32::MAX, 32 * 1024 * 1024, 16 * 1024 * 1024] {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(b"IRONFT01");
+        blob.extend_from_slice(&total_words.to_le_bytes());
+        blob.extend_from_slice(&(0x8000_0000u32 | total_words.min(0x7fff_ffff)).to_le_bytes());
+        blob.extend_from_slice(&0u32.to_le_bytes());
+        assert!(crate::fast_tables::test_decode_comb_blob_is_none(&blob));
+    }
+}
+
+#[test]
+fn regex_and_lexer_reject_pathological_repeat_depth_and_subset_explosion() {
+    let huge_limits = Limits {
+        max_nfa_states: usize::MAX,
+        max_dfa_states: usize::MAX,
+        max_lr_states: usize::MAX,
+        max_lr_items: usize::MAX,
+        max_table_entries: usize::MAX,
+        max_regex_depth: usize::MAX,
+        ..Limits::default()
+    };
+
+    // Bounded repetition bomb `a{1000000}` and `a{0,1000000}` must fail even with huge limits.
+    for pat in [
+        Regex::byte(b'a').repeat(1_000_000, Some(1_000_000)),
+        Regex::byte(b'a').repeat(0, Some(1_000_000)),
+        Regex::byte(b'a').repeat(1_000_000, None),
+    ] {
+        let mut b = GrammarBuilder::new();
+        b.limits(huge_limits);
+        let tok = b.terminal("tok", pat, true);
+        let root = b.nonterminal("root", true);
+        b.production(root, [tok]);
+        b.start(root);
+        assert!(matches!(
+            b.compile(),
+            Err(CompileError::LimitExceeded {
+                resource: "regex repetition",
+                ..
+            })
+        ));
+    }
+
+    // Excessive regex AST nesting depth must fail even with huge limits.
+    let mut deep = Regex::byte(b'a');
+    for _ in 0..1_100 {
+        deep = Regex::sequence([deep]);
+    }
+    let mut b = GrammarBuilder::new();
+    b.limits(huge_limits);
+    let tok = b.terminal("deep", deep, true);
+    let root = b.nonterminal("root", true);
+    b.production(root, [tok]);
+    b.start(root);
+    assert!(matches!(
+        b.compile(),
+        Err(CompileError::LimitExceeded {
+            resource: "pattern depth",
+            ..
+        })
+    ));
+
+    // Exponential subset explosion `(a|b)*a(a|b){20}` must fail cleanly under default limits.
+    let ab = Regex::choice([Regex::byte(b'a'), Regex::byte(b'b')]);
+    let exp = Regex::sequence([
+        ab.clone().zero_or_more(),
+        Regex::byte(b'a'),
+        ab.repeat(20, Some(20)),
+    ]);
+    let mut b = GrammarBuilder::new();
+    let tok = b.terminal("exp", exp.clone(), true);
+    let root = b.nonterminal("root", true);
+    b.production(root, [tok]);
+    b.start(root);
+    assert!(matches!(
+        b.compile(),
+        Err(CompileError::LimitExceeded {
+            resource: "DFA states" | "NFA states",
+            ..
+        })
+    ));
+
+    // Even with MAX limits, hard MAX_DFA_STATES ceiling stops `(a|b)*a(a|b){18}` (2^19 states).
+    let exp_huge = Regex::sequence([
+        Regex::choice([Regex::byte(b'a'), Regex::byte(b'b')]).zero_or_more(),
+        Regex::byte(b'a'),
+        Regex::choice([Regex::byte(b'a'), Regex::byte(b'b')]).repeat(18, Some(18)),
+    ]);
+    let mut b = GrammarBuilder::new();
+    b.limits(huge_limits);
+    let tok = b.terminal("exp", exp_huge, true);
+    let root = b.nonterminal("root", true);
+    b.production(root, [tok]);
+    b.start(root);
+    assert!(matches!(
+        b.compile(),
+        Err(CompileError::LimitExceeded {
+            resource: "DFA states",
+            ..
+        })
+    ));
+}
