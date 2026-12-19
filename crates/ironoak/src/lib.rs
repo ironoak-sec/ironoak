@@ -704,6 +704,7 @@ impl<'g> Language<'g> {
         let mode_actions =
             unsafe { table(modes.mode_actions, modes.mode_count, common.terminal_count)? };
         let mut enabled = false;
+        let mut disallowed: Option<Vec<bool>> = None;
         for (raw, alternative) in alternatives.iter().enumerate() {
             if (alternative.symbol == abi::NONE) != (alternative.prefix_bytes == 0)
                 || alternative.prefix_bytes == u32::MAX
@@ -722,16 +723,34 @@ impl<'g> Language<'g> {
             if alternatives[alternative.symbol as usize] != abi::PrefixAlternative::default() {
                 return Err(Error("ABI5 prefix entries must be one-step".into()));
             }
+            let blocked = disallowed.get_or_insert_with(|| {
+                let term_count = common.terminal_count as usize;
+                let mut table = vec![false; term_count];
+                for (sym, slot) in table.iter_mut().enumerate() {
+                    if flags[sym] & !abi::SYMBOL_NAMED != 0 {
+                        *slot = true;
+                    }
+                }
+                for &sym in classifiers {
+                    table[sym as usize] = true;
+                }
+                for action in reductions {
+                    if action.operation == abi::REDUCE_BIND {
+                        table[action.symbol as usize] = true;
+                    }
+                }
+                let default_action = abi::ModeAction::default();
+                for row in mode_actions.chunks_exact(term_count) {
+                    for (sym, &action) in row.iter().enumerate() {
+                        if action != default_action {
+                            table[sym] = true;
+                        }
+                    }
+                }
+                table
+            });
             for symbol in [raw as u32, alternative.symbol] {
-                if flags[symbol as usize] & !abi::SYMBOL_NAMED != 0
-                    || classifiers.contains(&symbol)
-                    || reductions.iter().any(|action| {
-                        action.operation == abi::REDUCE_BIND && action.symbol == symbol
-                    })
-                    || mode_actions
-                        .chunks_exact(common.terminal_count as usize)
-                        .any(|row| row[symbol as usize] != abi::ModeAction::default())
-                {
+                if blocked[symbol as usize] {
                     return Err(Error(
                         "ABI5 prefix terminals must have no lexer or name effects".into(),
                     ));
@@ -782,6 +801,7 @@ impl<'g> Language<'g> {
             return Err(Error("invalid ABI5 empty conflict dimensions".into()));
         }
         let mut expected_lookup = vec![0; lookup.len()];
+        let mut seen_choices = std::collections::HashSet::new();
         for (index, cell) in conflicts.iter().enumerate() {
             if cell.state >= common.state_count || cell.terminal >= common.terminal_count {
                 return Err(Error("invalid ABI4 conflict cell coordinates".into()));
@@ -797,22 +817,29 @@ impl<'g> Language<'g> {
             }
             expected_lookup[slot] = index as u32 + 1;
             let alternatives = &choices[cell.first_choice as usize..end];
-            if alternatives[0] != actions[slot]
-                || alternatives
-                    .iter()
-                    .enumerate()
-                    .any(|(choice_index, &action)| {
-                        alternatives[..choice_index].contains(&action)
-                            || action == 0
-                            || action == abi::ACCEPT
-                            || (action > 0
-                                && (action as u32 > common.state_count
-                                    || cell.terminal == abi::EOF))
-                            || (action < 0
-                                && (-i64::from(action) - 1) >= common.production_count as i64)
-                    })
-            {
+            if alternatives[0] != actions[slot] {
                 return Err(Error("invalid ABI4 conflict alternatives".into()));
+            }
+            let use_set = alternatives.len() > 16;
+            if use_set {
+                seen_choices.clear();
+                seen_choices.reserve(alternatives.len());
+            }
+            for (choice_index, &action) in alternatives.iter().enumerate() {
+                let duplicate = if use_set {
+                    !seen_choices.insert(action)
+                } else {
+                    alternatives[..choice_index].contains(&action)
+                };
+                if duplicate
+                    || action == 0
+                    || action == abi::ACCEPT
+                    || (action > 0
+                        && (action as u32 > common.state_count || cell.terminal == abi::EOF))
+                    || (action < 0 && (-i64::from(action) - 1) >= common.production_count as i64)
+                {
+                    return Err(Error("invalid ABI4 conflict alternatives".into()));
+                }
             }
         }
         if lookup != expected_lookup {
@@ -2047,20 +2074,51 @@ impl<'g> Tree<'g> {
             return Vec::new();
         }
         let mut matches = Vec::new();
+        let mut captures = Vec::new();
+        let mut eff_stack = Vec::new();
         let mut cursor = self.walk();
+        let use_dispatch = query.patterns.len() > 4;
         loop {
             let node_id = cursor.current;
-            for (pattern_index, pattern) in query.patterns.iter().enumerate() {
-                let mut captures = Vec::new();
-                if query.match_node(self, node_id, pattern, &mut captures) {
-                    matches.push(QueryMatch {
-                        pattern_index,
-                        root: NodeRef {
-                            tree: self,
-                            id: node_id,
-                        },
-                        captures,
-                    });
+            if use_dispatch {
+                let node = &self.nodes[node_id as usize];
+                let by_sym = query
+                    .patterns_by_symbol
+                    .get(&node.symbol)
+                    .map_or(&[][..], Vec::as_slice);
+                let any_named = if node.flags & NODE_NAMED != 0 {
+                    query.any_named_patterns.as_slice()
+                } else {
+                    &[]
+                };
+                let (mut si, mut ai) = (0usize, 0usize);
+                while let Some(pattern_index) =
+                    next_pattern_match(by_sym, any_named, &mut si, &mut ai)
+                {
+                    let pattern = &query.patterns[pattern_index];
+                    if query.match_node(self, node_id, pattern, &mut captures, &mut eff_stack) {
+                        matches.push(QueryMatch {
+                            pattern_index,
+                            root: NodeRef {
+                                tree: self,
+                                id: node_id,
+                            },
+                            captures: std::mem::take(&mut captures),
+                        });
+                    }
+                }
+            } else {
+                for (pattern_index, pattern) in query.patterns.iter().enumerate() {
+                    if query.match_node(self, node_id, pattern, &mut captures, &mut eff_stack) {
+                        matches.push(QueryMatch {
+                            pattern_index,
+                            root: NodeRef {
+                                tree: self,
+                                id: node_id,
+                            },
+                            captures: std::mem::take(&mut captures),
+                        });
+                    }
                 }
             }
             if !cursor.step_preorder() {
@@ -2095,8 +2153,10 @@ impl<'g> Tree<'g> {
 
     /// Format all nodes without recursion, including anonymous punctuation.
     pub fn sexp(&self) -> String {
-        let mut output = String::new();
+        use std::fmt::Write;
+        let mut output = String::with_capacity(self.node_count.saturating_mul(4));
         let mut pending = vec![(self.root, false)];
+        let mut children = Vec::new();
         while let Some((id, close)) = pending.pop() {
             if close {
                 output.push(')');
@@ -2111,16 +2171,16 @@ impl<'g> Tree<'g> {
             if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 output.push_str(name);
             } else {
-                output.push_str(&format!("{name:?}"));
+                let _ = write!(output, "{name:?}");
             }
             pending.push((id, true));
-            let mut children = Vec::new();
+            children.clear();
             let mut child = node.first_child;
             while child != abi::NONE {
                 children.push(child);
                 child = self.nodes[child as usize].next_sibling;
             }
-            pending.extend(children.into_iter().rev().map(|id| (id, false)));
+            pending.extend(children.iter().rev().map(|&id| (id, false)));
         }
         output
     }
@@ -2219,6 +2279,12 @@ impl<'t, 'g> NodeRef<'t, 'g> {
                 if cursor.goto_first_child() {
                     continue;
                 }
+            } else if range.start > start && !cursor.goto_parent() {
+                // Siblings are ordered by source byte offset; skip remaining siblings at this level.
+                break;
+            }
+            if cursor.depth() == 0 {
+                break;
             }
             if cursor.goto_next_sibling() {
                 continue;
@@ -2427,7 +2493,65 @@ pub struct Query {
     grammar_key: usize,
     schema_fingerprint: u64,
     patterns: Vec<PatternNode>,
+    patterns_by_symbol: std::collections::HashMap<u32, Vec<usize>>,
+    any_named_patterns: Vec<usize>,
     capture_names: Vec<String>,
+}
+
+fn next_pattern_match(
+    by_sym: &[usize],
+    any_named: &[usize],
+    si: &mut usize,
+    ai: &mut usize,
+) -> Option<usize> {
+    match (by_sym.get(*si), any_named.get(*ai)) {
+        (Some(&s), Some(&a)) => {
+            if s < a {
+                *si += 1;
+                Some(s)
+            } else {
+                *ai += 1;
+                Some(a)
+            }
+        }
+        (Some(&s), None) => {
+            *si += 1;
+            Some(s)
+        }
+        (None, Some(&a)) => {
+            *ai += 1;
+            Some(a)
+        }
+        (None, None) => None,
+    }
+}
+
+fn next_effective_child(
+    nodes: &[Node],
+    stack: &mut Vec<u32>,
+    base: usize,
+    cur: &mut u32,
+) -> Option<u32> {
+    loop {
+        while *cur != abi::NONE {
+            let id = *cur;
+            let data = &nodes[id as usize];
+            if data.flags & NODE_NAMED == 0 && data.first_child != abi::NONE {
+                if data.next_sibling != abi::NONE {
+                    stack.push(data.next_sibling);
+                }
+                *cur = data.first_child;
+            } else {
+                *cur = data.next_sibling;
+                return Some(id);
+            }
+        }
+        if stack.len() > base {
+            *cur = stack.pop().unwrap();
+        } else {
+            return None;
+        }
+    }
 }
 
 /// A single `@capture` binding produced by a [`QueryMatch`].
@@ -2452,7 +2576,10 @@ impl Query {
             bytes: source.as_bytes(),
             pos: 0,
             node_count: 0,
+            symbol_lookups: 0,
+            symbol_map: None,
             capture_names: Vec::new(),
+            capture_indices: std::collections::HashMap::new(),
         };
         let mut patterns = Vec::new();
         parser.skip_ws();
@@ -2463,10 +2590,25 @@ impl Query {
         if patterns.is_empty() {
             return Err(Error("query must contain at least one pattern".into()));
         }
+        let mut patterns_by_symbol: std::collections::HashMap<u32, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut any_named_patterns = Vec::new();
+        if patterns.len() > 4 {
+            for (idx, pattern) in patterns.iter().enumerate() {
+                match pattern.matcher {
+                    PatternMatcher::Symbol(sym) => {
+                        patterns_by_symbol.entry(sym).or_default().push(idx);
+                    }
+                    PatternMatcher::AnyNamed => any_named_patterns.push(idx),
+                }
+            }
+        }
         Ok(Self {
             grammar_key: language.grammar_key(),
             schema_fingerprint: language.schema_fingerprint(),
             patterns,
+            patterns_by_symbol,
+            any_named_patterns,
             capture_names: parser.capture_names,
         })
     }
@@ -2485,6 +2627,7 @@ impl Query {
         node_id: u32,
         pattern: &PatternNode,
         captures: &mut Vec<QueryCapture<'a, 'g>>,
+        eff_stack: &mut Vec<u32>,
     ) -> bool {
         let node = &tree.nodes[node_id as usize];
         match pattern.matcher {
@@ -2508,108 +2651,32 @@ impl Query {
             });
         }
         if !pattern.children.is_empty() {
-            let mut effective_children = Vec::new();
-            Self::collect_effective_children(
-                tree.nodes(),
-                node.first_child,
-                &mut effective_children,
-            );
-            let pat_len = pattern.children.len();
-            let ast_len = effective_children.len();
-            if ast_len < pat_len {
-                captures.truncate(checkpoint);
-                return false;
+            // Subsequence matching over pure structural child patterns is strictly greedy:
+            // choosing the earliest matching child at each step dominates all later choices,
+            // giving O(children + pattern_children) time and O(1) extra space with no backtracking.
+            let nodes = tree.nodes();
+            let base = eff_stack.len();
+            let mut cur = node.first_child;
+            let mut pat_idx = 0usize;
+            while pat_idx < pattern.children.len() {
+                let Some(child_id) = next_effective_child(nodes, eff_stack, base, &mut cur) else {
+                    eff_stack.truncate(base);
+                    captures.truncate(checkpoint);
+                    return false;
+                };
+                if self.match_node(
+                    tree,
+                    child_id,
+                    &pattern.children[pat_idx],
+                    captures,
+                    eff_stack,
+                ) {
+                    pat_idx += 1;
+                }
             }
-            // Memoize failed `(ast_idx, pat_idx)` pairs so wildcard patterns stay polynomial.
-            let Some(memo_len) = (ast_len + 1).checked_mul(pat_len + 1) else {
-                captures.truncate(checkpoint);
-                return false;
-            };
-            let mut failed = vec![false; memo_len];
-            if !self.match_children(
-                tree,
-                &effective_children,
-                &pattern.children,
-                0,
-                0,
-                &mut failed,
-                captures,
-            ) {
-                captures.truncate(checkpoint);
-                return false;
-            }
+            eff_stack.truncate(base);
         }
         true
-    }
-
-    fn collect_effective_children(nodes: &[Node], first_child: u32, out: &mut Vec<u32>) {
-        let mut stack = Vec::new();
-        let mut cur = first_child;
-        loop {
-            while cur != abi::NONE {
-                let data = &nodes[cur as usize];
-                if data.flags & NODE_NAMED == 0 && data.first_child != abi::NONE {
-                    if data.next_sibling != abi::NONE {
-                        stack.push(data.next_sibling);
-                    }
-                    cur = data.first_child;
-                } else {
-                    out.push(cur);
-                    cur = data.next_sibling;
-                }
-            }
-            let Some(next) = stack.pop() else {
-                break;
-            };
-            cur = next;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn match_children<'a, 'g>(
-        &'a self,
-        tree: &'a Tree<'g>,
-        ast_children: &[u32],
-        pat_children: &[PatternNode],
-        ast_idx: usize,
-        pat_idx: usize,
-        failed: &mut [bool],
-        captures: &mut Vec<QueryCapture<'a, 'g>>,
-    ) -> bool {
-        if pat_idx == pat_children.len() {
-            return true;
-        }
-        let rem_pats = pat_children.len() - pat_idx;
-        if ast_children.len() - ast_idx < rem_pats {
-            return false;
-        }
-        let stride = pat_children.len() + 1;
-        let key = ast_idx * stride + pat_idx;
-        if failed[key] {
-            return false;
-        }
-        let first_pat = &pat_children[pat_idx];
-        let checkpoint = captures.len();
-        let last_start = ast_children.len() - rem_pats;
-        for idx in ast_idx..=last_start {
-            let child_id = ast_children[idx];
-            if self.match_node(tree, child_id, first_pat, captures) {
-                if self.match_children(
-                    tree,
-                    ast_children,
-                    pat_children,
-                    idx + 1,
-                    pat_idx + 1,
-                    failed,
-                    captures,
-                ) {
-                    return true;
-                }
-                captures.truncate(checkpoint);
-            }
-        }
-        failed[key] = true;
-        false
     }
 }
 
@@ -2618,10 +2685,33 @@ struct QueryParser<'g, 's> {
     bytes: &'s [u8],
     pos: usize,
     node_count: usize,
+    symbol_lookups: usize,
+    symbol_map: Option<std::collections::HashMap<&'g str, u32>>,
     capture_names: Vec<String>,
+    capture_indices: std::collections::HashMap<&'s str, usize>,
 }
 
 impl<'g, 's> QueryParser<'g, 's> {
+    fn lookup_symbol(&mut self, name: &str) -> Option<u32> {
+        if let Some(map) = &self.symbol_map {
+            return map.get(name).copied();
+        }
+        self.symbol_lookups += 1;
+        if self.symbol_lookups == 1 {
+            return self.language.symbol_for_name(name);
+        }
+        let count = self.language.symbol_count();
+        let mut map = std::collections::HashMap::with_capacity(count as usize);
+        for sym in 0..count {
+            if let Some(sym_name) = self.language.symbol_name(sym) {
+                map.entry(sym_name).or_insert(sym);
+            }
+        }
+        let found = map.get(name).copied();
+        self.symbol_map = Some(map);
+        found
+    }
+
     fn skip_ws(&mut self) {
         while self.pos < self.bytes.len() {
             match self.bytes[self.pos] {
@@ -2654,8 +2744,7 @@ impl<'g, 's> QueryParser<'g, 's> {
             let matcher = if self.bytes.get(self.pos) == Some(&b'"') {
                 let lit = self.parse_quoted()?;
                 let sym = self
-                    .language
-                    .symbol_for_name(&lit)
+                    .lookup_symbol(&lit)
                     .ok_or_else(|| Error(format!("unknown query token {lit:?}")))?;
                 PatternMatcher::Symbol(sym)
             } else {
@@ -2664,8 +2753,7 @@ impl<'g, 's> QueryParser<'g, 's> {
                     PatternMatcher::AnyNamed
                 } else {
                     let sym = self
-                        .language
-                        .symbol_for_name(ident)
+                        .lookup_symbol(ident)
                         .ok_or_else(|| Error(format!("unknown query node kind {ident:?}")))?;
                     PatternMatcher::Symbol(sym)
                 }
@@ -2690,8 +2778,7 @@ impl<'g, 's> QueryParser<'g, 's> {
         } else if b == b'"' {
             let lit = self.parse_quoted()?;
             let sym = self
-                .language
-                .symbol_for_name(&lit)
+                .lookup_symbol(&lit)
                 .ok_or_else(|| Error(format!("unknown query token {lit:?}")))?;
             PatternNode {
                 matcher: PatternMatcher::Symbol(sym),
@@ -2715,15 +2802,11 @@ impl<'g, 's> QueryParser<'g, 's> {
         if self.bytes.get(self.pos) == Some(&b'@') {
             self.pos += 1;
             let cap_name = self.parse_ident()?;
-            let idx = self
-                .capture_names
-                .iter()
-                .position(|n| n == cap_name)
-                .unwrap_or_else(|| {
-                    let next = self.capture_names.len();
-                    self.capture_names.push(cap_name.to_owned());
-                    next
-                });
+            let idx = *self.capture_indices.entry(cap_name).or_insert_with(|| {
+                let next = self.capture_names.len();
+                self.capture_names.push(cap_name.to_owned());
+                next
+            });
             node.capture = Some(idx);
         }
         Ok(node)
