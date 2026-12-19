@@ -1044,6 +1044,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         [k_friend, declaration_modifier, operator_function],
     );
     g.production(instantiation, [k_template, instantiation_body]);
+    // ISO C++11 §14.7.2 explicit instantiation declaration (`extern template ...;`).
+    g.production(instantiation, [k_extern, k_template, instantiation_body]);
     g.production(instantiation_body, [declaration]);
     g.production(instantiation_body, [prototype, semi]);
     for tag in [k_class, k_struct] {
@@ -1133,6 +1135,13 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             template_template_parameter,
             [template_template_header, kind, id],
         );
+        // ISO C++11 §14.1 default arguments on template-template parameters (`... class C = std::map`).
+        for default_name in [id, type_id, qualified_type] {
+            g.production(
+                template_template_parameter,
+                [template_template_header, kind, id, eq, default_name],
+            );
+        }
         g.production(
             template_template_parameter_pack,
             [template_template_header, kind, ellipsis, id],
@@ -1279,6 +1288,17 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(using_decl, [k_using, id, semi]);
     g.production(using_decl, [k_using, type_id, semi]);
     g.production(using_decl, [k_using, scope, qualified_type, semi]);
+    // ISO C++11 §7.3.3 `using ::operator<<;` and `using ns::operator<<;`.
+    g.production(
+        using_decl,
+        [k_using, scope, k_operator, operator_name, semi],
+    );
+    for prefix in [id, type_id, qualified_type] {
+        g.production(
+            using_decl,
+            [k_using, prefix, scope, k_operator, operator_name, semi],
+        );
+    }
     for name in [id, type_id] {
         g.production(using_decl, [k_using, type_id, scope, name, semi]);
         g.production(
@@ -1694,6 +1714,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         );
     }
     g.production(member, [unresolved_member_declaration]);
+    // ISO C++11 §7.1.1 `mutable` on unresolved member type (`mutable size_t x{0};`).
+    g.production(member, [k_mutable, unresolved_member_declaration]);
+    // ISO C++17 §10.6 forward class declaration with attributes (`class [[nodiscard]] Foo;`).
+    g.production(declaration, [annotated_class_key, class_name, semi]);
     g.production(
         unresolved_member_declaration,
         [unresolved_member_type, declarators, semi],
@@ -2103,6 +2127,11 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         [k_typedef, type_spec, id, pointers, id, semi],
     );
     g.production(complex_typedef, [k_typedef, type_spec, prototype, semi]);
+    // ISO C++11 §7.1.3 function pointer typedef returning pointer/reference.
+    g.production(
+        complex_typedef,
+        [k_typedef, type_spec, pointers, prototype, semi],
+    );
     g.production(
         complex_typedef,
         [k_typedef, type_spec, id, comma, declarators, semi],
@@ -2204,12 +2233,71 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(declaration, [type_spec, semi]);
     g.production(declaration, [type_spec, operator_prototype, semi]);
     g.production(declaration, [type_spec, pointers, operator_prototype, semi]);
+    g.production(declaration, [type_spec, andand, operator_prototype, semi]);
     g.production(
         declaration,
         [unresolved_return_type, operator_prototype, semi],
     );
     g.production(declaration, [unresolved_return_type, prototype, semi]);
     let unresolved_pointer_return_rule = g.production_id(unresolved_return_type, [id, pointers]);
+    // ISO C++11 §7.1.7.1 east-const on unqualified return types (`Tag const* find();`).
+    // ISO C++11 §7.1.7.1 east-const on unqualified return types (`Tag const* find();`).
+    let unresolved_const_ptr_return_rule =
+        g.production_id(unresolved_return_type, [id, k_const, pointers]);
+    let unresolved_const_rval_return_rule =
+        g.production_id(unresolved_return_type, [id, k_const, andand]);
+    g.allow_conflict(
+        unresolved_const_ptr_return_rule,
+        top_level_macro_arguments_rule,
+        lp,
+    );
+    g.allow_conflict(
+        unresolved_const_rval_return_rule,
+        top_level_macro_arguments_rule,
+        lp,
+    );
+    g.allow_conflict(
+        declaration_modifier_rule,
+        unresolved_const_ptr_return_rule,
+        k_const,
+    );
+    g.allow_conflict(
+        declaration_modifier_rule,
+        unresolved_const_rval_return_rule,
+        k_const,
+    );
+    g.allow_conflict(
+        unresolved_return_rule,
+        unresolved_const_ptr_return_rule,
+        k_const,
+    );
+    g.allow_conflict(
+        unresolved_return_rule,
+        unresolved_const_rval_return_rule,
+        k_const,
+    );
+    g.allow_conflict(
+        macro_identifier_rule,
+        unresolved_const_ptr_return_rule,
+        k_const,
+    );
+    g.allow_conflict(
+        macro_identifier_rule,
+        unresolved_const_rval_return_rule,
+        k_const,
+    );
+    g.allow_conflict(
+        unresolved_member_type_rule,
+        unresolved_const_ptr_return_rule,
+        k_const,
+    );
+    g.allow_conflict(
+        unresolved_member_type_rule,
+        unresolved_const_rval_return_rule,
+        k_const,
+    );
+    // ISO C++11 §7.1.5 reversed `auto constexpr` specifier order.
+    g.production(declaration, [k_auto, k_constexpr, declarators, semi]);
     g.production(declaration, [id, id, parenthesized_initializer, semi]);
     // The second identifier forces a declaration without guessing a type binding.
     g.production(declaration, [id, unresolved_declarators, semi]);
@@ -2504,6 +2592,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(parameter, [unresolved_template_member_type, declarator]);
     g.production(parameter, [unresolved_parameter_type]);
     let unresolved_parameter_type_rule = g.production_id(unresolved_parameter_type, [id]);
+    // ISO C++11 §7.1.7.1 east-const on unqualified parameter types (`A const&`).
+    g.production(unresolved_parameter_type, [id, k_const]);
     let empty_lambda_captures_rule = g.production_id(lambda_captures, []);
     g.production(lambda_captures, [lambda_capture_items]);
     for default in [eq, amp] {
@@ -2705,7 +2795,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     let plain_function_attribute_rule = g.production_id(function_attribute_macro, [raw_id]);
     for lookahead in identifier_tokens
         .into_iter()
-        .chain([type_id, scope, k_auto, k_decltype])
+        .chain([type_id, scope, k_auto, k_decltype, k_const])
     {
         g.allow_conflict(
             identifier_rules[0],
@@ -2818,6 +2908,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         );
         g.production(
             operator_function,
+            [type_spec, andand, operator_prototype, function_body],
+        );
+        g.production(
+            operator_function,
             [unresolved_return_type, operator_prototype, function_body],
         );
     }
@@ -2838,6 +2932,15 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(
             constructor_declaration,
             [name, parameters, noexcept_specifier, semi],
+        );
+        // Trailing attribute macro / GNU attribute on constructor declaration (`Foo(Foo&&) NOEXCEPT;`).
+        g.production(
+            constructor_declaration,
+            [name, parameters, function_attribute_macro, semi],
+        );
+        g.production(
+            constructor_declaration,
+            [name, parameters, gnu_attribute, semi],
         );
         g.production(destructor_declaration, [tilde, name, parameters, semi]);
         g.production(
@@ -3143,6 +3246,13 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             [declaration_modifier, specifier, declarators, semi],
         );
     }
+    for specifier in [primitive, k_auto] {
+        g.production(
+            macro_declaration,
+            [declaration_modifier, k_const, specifier, declarators, semi],
+        );
+    }
+    g.production(non_control_statement, [unresolved_direct_declaration]);
     g.production(non_control_statement, [unresolved_pointer_declaration]);
     g.production(non_control_statement, [alias]);
     g.production(non_control_statement, [type_definition]);
@@ -3813,6 +3923,13 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     );
     g.production(template_type_argument, [id, pointers]);
     let unresolved_rvalue_argument_rule = g.production_id(template_type_argument, [id, andand]);
+    // ISO C++11 §7.1.7.1 east-const unqualified types inside template argument lists
+    // (`unique_ptr<Foo const>`, `MatchExpr<std::string, Matcher const&>`).
+    let unresolved_east_const_arg_rule = g.production_id(template_type_argument, [id, k_const]);
+    let unresolved_east_const_ptr_arg_rule =
+        g.production_id(template_type_argument, [id, k_const, pointers]);
+    let unresolved_east_const_rval_arg_rule =
+        g.production_id(template_type_argument, [id, k_const, andand]);
     g.production(
         template_type_argument,
         [unresolved_type, lbracket, conditional, rbracket],
@@ -3895,6 +4012,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     let decltype_field_rule = g.production_id(field, [decltype_specifier, scope, id]);
     g.allow_conflict(decltype_type_spec_rule, decltype_field_rule, scope);
     let field_type_scope_rule = g.production_id(field, [postfix, scope, type_id]);
+    // ISO C++11 §14.2 qualified dependent template call (`Factory::template create<T>(...)`).
+    g.production(call, [dep_template_chain, lp, args, rp]);
+    g.production(call, [dep_template_chain, lp, rp]);
     for r in [
         field_scope_rule,
         field_type_scope_rule,
@@ -3940,6 +4060,13 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         unresolved_rvalue_argument_rule,
         andand,
     );
+    for rule in [
+        unresolved_east_const_arg_rule,
+        unresolved_east_const_ptr_arg_rule,
+        unresolved_east_const_rval_arg_rule,
+    ] {
+        g.allow_conflict(primary_identifier_rule, rule, k_const);
+    }
     g.production(primary, [pp_id]);
     g.production(primary, [pp_number]);
     g.production(primary, [number]);
@@ -4030,6 +4157,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         for reduction in [
             unresolved_return_rule,
             unresolved_pointer_return_rule,
+            unresolved_const_ptr_return_rule,
+            unresolved_const_rval_return_rule,
             unresolved_member_type_rule,
             unresolved_parameter_type_rule,
             unresolved_const_type_rule,
@@ -4086,6 +4215,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     for reduction in [
         unresolved_return_rule,
         unresolved_pointer_return_rule,
+        unresolved_const_ptr_return_rule,
+        unresolved_const_rval_return_rule,
         unresolved_member_type_rule,
         unresolved_parameter_type_rule,
         unresolved_const_type_rule,
@@ -5501,6 +5632,73 @@ mod tests {
             "struct D : Base { void f() override [[noreturn; };",
             "struct D : Base { void f() override final override; };",
             "struct D : Base { virtual ~D() { };",
+        ];
+        for src in invalid {
+            let tree = parse(src);
+            assert!(
+                tree.root().has_error(),
+                "expected C++ syntax error for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+    }
+
+    #[test]
+    fn c_family_scan_cpp_spec_constructs_positive_and_negative() {
+        let valid = [
+            // ISO C++11 §14.7.2 extern template explicit instantiation declaration
+            "extern template Foo parse<10>(const char* a, const char* b);",
+            // ISO C++11 §7.3.3 global/qualified operator using-declaration
+            "struct S { using ::operator<<; };",
+            "struct S { using ns::operator+; };",
+            // ISO C++11 §7.1.1 mutable on unresolved member type
+            "struct Log { mutable size_t count{0}; };",
+            // ISO C++17 §10.6 forward class declaration with attributes
+            "class [[nodiscard]] Result;",
+            "template <typename T> class [[nodiscard]] Box;",
+            // ISO C++11 §7.1.3 typedef function pointer returning reference/pointer
+            "struct S { typedef std::ostream& (*Manip)(std::ostream&); };",
+            // ISO C++11 §13.5 operator definition returning rvalue reference
+            "struct B { B&& operator<<(int x) && { return *this; } };",
+            // Trailing attribute macro / GNU attribute on constructor declaration
+            "struct S { S(S&& other) MY_NOEXCEPT; S(const S& other) __attribute__((unused)); };",
+            // Local declaration modifier before const auto / primitive
+            "void f() { MY_CONSTEXPR const auto N = 1 + 2; MY_CONSTEXPR const int M = 3; }",
+            // ISO C++11 §8.5.4 local direct-list-initialization of unresolved type
+            "void f(int a, int b) { Pair r{}; Pair p{a, b}; }",
+            // ISO C++11 §7.1.7.1 east-const parameter, return, and template argument types
+            "struct R { Tag const* find(Arg const& a) const override; };",
+            "void f(Arg const& a, Other&& b) {}",
+            "using List = std::vector<Item const>;",
+            "using Match = Box<std::string, Matcher const&>;",
+            // ISO C++11 §14.1 template-template parameter with default argument
+            "template <template <typename U, typename... Args> class C = std::vector> struct Wrap {};",
+            // ISO C++11 §7.1.5 reversed `auto constexpr` specifier order
+            "auto constexpr kValue = 42;",
+            // ISO C++11 §14.2 qualified dependent template call disambiguator
+            "template <typename F> auto make(int x) { return F::template create<ns::Item>(x); }",
+            "template <typename F> auto empty() { return F::template create<int>(); }",
+        ];
+        for src in valid {
+            let tree = parse(src);
+            assert!(
+                !tree.root().has_error(),
+                "expected clean C++ parse for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+
+        // Adversarial negative & precedence checks
+        let invalid = [
+            "extern template;",
+            "struct S { using ::operator; };",
+            "class [[nodiscard]] ;",
+            "struct S { S(S&& other) MY_NOEXCEPT }",
+            "void f() { auto constexpr = 42; }",
+            "template <typename F> auto make() { return F::template <int>(); }",
+            "void f() { Pair r{a,, b}; }",
+            "struct R { Tag const* find(Arg const& ) const }",
+            "template <template <typename> class C = > struct Bad {};",
         ];
         for src in invalid {
             let tree = parse(src);

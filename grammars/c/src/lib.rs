@@ -147,7 +147,17 @@ fn build() -> OwnedGrammar {
     );
     let ms_pointer_modifier = g.terminal(
         "ms_pointer_modifier",
-        Regex::choice(["__sptr", "__uptr", "_unaligned", "__unaligned"].map(Regex::literal)),
+        Regex::choice(
+            [
+                "__sptr",
+                "__uptr",
+                "__ptr32",
+                "__ptr64",
+                "_unaligned",
+                "__unaligned",
+            ]
+            .map(Regex::literal),
+        ),
         true,
     );
     let kstruct = token(&mut g, "struct", Regex::literal("struct"));
@@ -1112,6 +1122,8 @@ fn build() -> OwnedGrammar {
         g.production(qualified, [core, type_qualifiers]);
         g.production(qualified, [type_qualifiers, core, type_qualifiers]);
     }
+    // ISO C11 §6.10.1 preprocessor directives between qualifier and type in parameter lists
+    // (handled via `spec_prefix` below to share the exact same LR prefix state).
     g.production(declaration_type_spec, [type_spec]);
     let unresolved_pointer_rule = g.production_id(unresolved_pointer, [star]);
     g.production(unresolved_pointer, [unresolved_pointer, star]);
@@ -1450,6 +1462,7 @@ fn build() -> OwnedGrammar {
         [spec_prefix, unresolved_modifiers, preproc_lines],
     );
     g.production(declaration_specifiers, [declaration_base]);
+    // g.production(param_type_spec, [spec_prefix, param_core]);
     g.production(declaration_specifiers, [spec_prefix, declaration_base]);
     g.production(
         declaration_specifiers,
@@ -1484,6 +1497,10 @@ fn build() -> OwnedGrammar {
     );
     g.production(declaration_specifiers, [call_modifier, declaration_base]);
     g.production(declaration_specifiers, [declaration_base, call_modifier]);
+    g.production(
+        declaration_specifiers,
+        [unresolved_modifiers, declaration_base, call_modifier],
+    );
     g.production(
         declaration_specifiers,
         [call_modifier, declaration_base, call_modifier],
@@ -1626,6 +1643,18 @@ fn build() -> OwnedGrammar {
             unresolved_attributes,
         ],
     );
+    // ISO C11 §6.7.6 non-empty array declarator suffix (shared by `function_pointer`
+    // in both ordinary declarations and pointer-to-array parameters like `int (*pipes)[2]`).
+    let nonempty_param_array = g.nonterminal("nonempty_parameter_array_declarator", false);
+    g.production(nonempty_param_array, [ls, rs]);
+    g.production(nonempty_param_array, [ls, assign_expr, rs]);
+    g.production(nonempty_param_array, [ls, star, rs]);
+    g.production(nonempty_param_array, [nonempty_param_array, ls, rs]);
+    g.production(
+        nonempty_param_array,
+        [nonempty_param_array, ls, assign_expr, rs],
+    );
+    g.production(nonempty_param_array, [nonempty_param_array, ls, star, rs]);
     g.production(abstract_parameter_declarator, [ptr_stars, parameter_array]);
     g.production(parameter_array, []);
     g.production(parameter_array, [parameter_array, ls, rs]);
@@ -1668,6 +1697,21 @@ fn build() -> OwnedGrammar {
 
     g.production(decl, [declaration_specifiers, init_declarator_list, semi]);
     g.production(decl, [enum_field_spec, init_declarator_list, semi]);
+    g.production(decl, [storage, enum_field_spec, init_declarator_list, semi]);
+    g.production(
+        decl,
+        [type_qualifiers, enum_field_spec, init_declarator_list, semi],
+    );
+    g.production(
+        decl,
+        [
+            storage,
+            type_qualifiers,
+            enum_field_spec,
+            init_declarator_list,
+            semi,
+        ],
+    );
     g.production(decl, [kstruct, name_token, semi]);
     g.production(decl, [kunion, name_token, semi]);
     g.production(
@@ -1745,7 +1789,17 @@ fn build() -> OwnedGrammar {
     );
     g.production(
         function_pointer,
-        [lp, function_pointer_prefix, declarator_name, rp, ls, rs],
+        [lp, function_pointer_prefix, declarator_name, rp],
+    );
+    g.production(
+        function_pointer,
+        [
+            lp,
+            function_pointer_prefix,
+            declarator_name,
+            rp,
+            nonempty_param_array,
+        ],
     );
     g.production(
         typedef_function_pointer,
@@ -1802,6 +1856,7 @@ fn build() -> OwnedGrammar {
             optional_attributes,
         ],
     );
+    // (Keep ordinary_declarator strictly spec-clean for now; check attribute macros separately)
     g.production(
         typedef_declarator,
         [
@@ -2354,7 +2409,7 @@ fn build() -> OwnedGrammar {
         g.production(operator_argument, [operator]);
     }
     let adjacent_strings = g.nonterminal("adjacent_macro_string", true);
-    g.production(adjacent_strings, [id, id]);
+    let adjacent_strings_rule = g.production_id(adjacent_strings, [id, id]);
     g.production(adjacent_strings, [adjacent_strings, id]);
     g.production(adjacent_strings, [adjacent_strings, string]);
     g.production(arg_item, [adjacent_strings]);
@@ -2381,15 +2436,29 @@ fn build() -> OwnedGrammar {
             opt_arg_init,
         ],
     );
+    g.production(
+        arg_item,
+        [
+            unresolved_type,
+            declarator_name,
+            parameter_array,
+            opt_arg_init,
+        ],
+    );
+    g.allow_conflict(unresolved_type_rule, adjacent_strings_rule, id);
     g.production(type_argument, [type_spec, pointer_chain]);
     g.production(type_argument, [unresolved_type, pointer_chain]);
     for known in [base_type, kvoid, type_id] {
         g.production(type_argument, [known]);
+        g.production(type_argument, [type_qualifiers, known]);
     }
     for tag in [kstruct, kunion, kenum] {
         let tag_argument_rule = g.production_id(type_argument, [tag, name_token]);
+        let qual_tag_argument_rule =
+            g.production_id(type_argument, [type_qualifiers, tag, name_token]);
         for &(shift_rule, lookahead) in &conditional_shift_rules {
             g.allow_conflict(tag_argument_rule, shift_rule, lookahead);
+            g.allow_conflict(qual_tag_argument_rule, shift_rule, lookahead);
         }
     }
     let macro_statement_head_rule = g.production_id(macro_statement_head, [id]);
@@ -3069,6 +3138,58 @@ mod tests {
             "int f(void) { if (__builtin_available(macOS, *)) return 1; return 0; }\n",
             "int f(void) { if (__builtin_available(*)) return 1; return 0; }\n",
             "int f(void) { return 1 2; }\n",
+        ];
+        for src in invalid {
+            let tree = parser.parse(src).expect("parse C");
+            assert!(
+                tree.root().has_error(),
+                "expected C syntax error for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+    }
+
+    #[test]
+    fn c_family_scan_spec_constructs_positive_and_negative() {
+        let language = ironoak::Language::from_grammar(tables()).expect("load C grammar");
+        let mut parser = ironoak::Parser::new(language);
+
+        let valid = [
+            // MSVC/IBM __ptr32 / __ptr64 pointer-size qualifiers
+            "int f(void) { return ((int)((char *__ptr32 *__ptr32 *)0)[4][214]); }\n",
+            "void g(char *__ptr64 p) { (void)p; }\n",
+            // Unresolved modifier + type + calling-convention modifier
+            "MY_IMPORT int __cdecl open_fn(const char *path);\n",
+            // ISO C11 §6.7.6 parenthesized declarator and pointer-to-array parameter
+            "static int (*ptr_var);\n",
+            "static void mat(int (*pipes)[2], char (*dst)[10 + 1]) { (void)pipes; (void)dst; }\n",
+            "static void ev(struct epoll_event (*events)[256]);\n",
+            // ISO C11 §6.7.2.2 storage-class / qualifier on enum definition + declarators
+            "static enum mode { M_UNSET = -1, M_ON = 0, } g_mode = M_UNSET;\n",
+            "const enum { K_A = 1, K_B = 2 } k_val = K_A;\n",
+            // Qualified tag / base type arguments in function-like macro invocations
+            "int f(void *p) { return container_of(p, const struct entry, node); }\n",
+            "int f(void) { return sizeof_macro(const int); }\n",
+            // Unresolved-type local declaration with initializer inside macro invocation
+            "void f(size_t n) { LOG(size_t saved = n); }\n",
+        ];
+        for src in valid {
+            let tree = parser.parse(src).expect("parse C");
+            assert!(
+                !tree.root().has_error(),
+                "expected clean C parse for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+
+        // Adversarial negative & precedence checks
+        let invalid = [
+            "static void bad(int (*pipes)[2;\n",
+            "static enum { A = } x;\n",
+            "void f(void) { call(,); }\n",
+            "#include MACRO(a,, b)\n",
+            "int f(void) { return container_of(p, const struct, node); }\n",
+            "MY_IMPORT int __cdecl (void);\n",
         ];
         for src in invalid {
             let tree = parser.parse(src).expect("parse C");

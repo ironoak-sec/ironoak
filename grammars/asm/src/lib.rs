@@ -80,6 +80,23 @@ fn build() -> OwnedGrammar {
             not_bytes(b"\r\n").zero_or_more(),
         ]),
     );
+    // At line start only, `@...` (ARM GAS), `|...` (m68k/m88k GAS), and `!...` (SH GAS)
+    // are line comments. Restricting to DEFAULT mode leaves `sym@PLT`, `@progbits`, `|`,
+    // and logical `!` / post-index `]!` untouched.
+    let line_comment_arch_start = g.skip(
+        "line_comment_arch_start",
+        Regex::sequence([Regex::bytes(b"@|!"), not_bytes(b"\r\n").zero_or_more()]),
+    );
+    // Mid-line, `@` followed by horizontal whitespace is an ARM GAS inline comment
+    // (`cmp r3, #3 @ load only d0`). Leaves `sym@PLT`, `@progbits`, `@(4,r6)`, `@-r4` untouched.
+    let line_comment_at_body = g.skip(
+        "line_comment_at_body",
+        Regex::sequence([
+            Regex::byte(b'@'),
+            Regex::bytes(b" \t"),
+            not_bytes(b"\r\n").zero_or_more(),
+        ]),
+    );
 
     g.set_token_modes(whitespace, &both_modes);
     g.set_token_modes(line_continuation, &both_modes);
@@ -87,6 +104,8 @@ fn build() -> OwnedGrammar {
     g.set_token_modes(block_comment, &both_modes);
     g.set_token_modes(line_comment_hash_start, &[LexerMode::DEFAULT]);
     g.set_token_modes(line_comment_hash_body, &[body_mode]);
+    g.set_token_modes(line_comment_arch_start, &[LexerMode::DEFAULT]);
+    g.set_token_modes(line_comment_at_body, &[body_mode]);
 
     // --- Statement separators ---
     let newline = token(
@@ -366,6 +385,7 @@ fn build() -> OwnedGrammar {
     g.production(macro_arg, [expr]);
     g.production(macro_arg, [dollar, expr]);
     g.production(macro_arg, [word_ident, lparen, opt_macro_args, rparen]);
+    g.production(macro_arg, [directive_atom_seq]);
     g.production(label, [macro_call_open, opt_macro_args, rparen, colon]);
     g.production(macro_invocation, [macro_call_open, opt_macro_args, rparen]);
     g.production(statement, [macro_invocation]);
@@ -396,6 +416,7 @@ fn build() -> OwnedGrammar {
 
     // 6. Instructions (`ret`, `mov x0, #1`, `lock cmpxchg [rdi], rsi`, `rep movsb`, `\macro_op x0`)
     g.production(mnemonic, [word_ident]);
+    g.production(mnemonic, [word_ident, slash, word_ident]);
     g.production(mnemonic, [macro_param]);
     g.production(prefix_list, [prefix_kw]);
     g.production(prefix_list, [prefix_list, prefix_kw]);
@@ -423,10 +444,15 @@ fn build() -> OwnedGrammar {
     g.production(directive_args, [directive_args, comma]);
 
     g.production(directive_arg, [expr]);
+    g.production(directive_arg, [expr, eq]);
     g.production(directive_arg, [expr, eq, expr]);
+    g.production(directive_arg, [hash, expr]);
+    g.production(directive_arg, [dollar, expr]);
+    g.production(directive_arg, [register_list]);
     g.production(directive_arg, [word_ident, lparen, opt_expr_list, rparen]);
     g.production(directive_arg, [register, lparen, opt_expr_list, rparen]);
     g.production(directive_arg, [directive_atom_seq]);
+    g.production(directive_arg, [directive_atom_seq, eq]);
     g.production(directive_arg, [directive_atom_seq, eq, expr]);
 
     g.production(directive_atom, [word_ident]);
@@ -521,6 +547,15 @@ fn build() -> OwnedGrammar {
         memory_operand,
         [lparen, opt_expr, comma, att_tail, rparen, opt_decorators],
     );
+    // MIPS / Alpha / Moxie register-indirect `($ra)`, `($27)`, `($r6)`
+    g.production(
+        memory_operand,
+        [lparen, dollar, expr, rparen, opt_decorators],
+    );
+    // SuperH `@` pre-decrement and indexed addressing (`@-r4`, `@(4+8,r6)`).
+    // (Post-increment `@r4+` and m68k `(%sp)+` conflict with binary `+` in pure LR(1).)
+    g.production(memory_operand, [at, minus, expr]);
+    g.production(memory_operand, [at, lparen, att_tail, rparen]);
     g.production(
         memory_operand,
         [expr, lparen, att_tail, rparen, opt_decorators],
@@ -539,8 +574,13 @@ fn build() -> OwnedGrammar {
         ],
     );
 
+    // Allow MIPS/Alpha/LoongArch `$reg` and nested GAS `%hi(%neg(%gp_rel(sym)))` inside `(...)`.
+    let att_arg = g.nonterminal("att_arg", false);
+    g.production(att_arg, [expr]);
+    g.production(att_arg, [dollar, expr]);
+    g.production(att_arg, [register, lparen, att_arg, rparen]);
     g.production(opt_expr, []);
-    g.production(opt_expr, [expr]);
+    g.production(opt_expr, [att_arg]);
     g.production(att_tail, [opt_expr]);
     g.production(att_tail, [opt_expr, comma, opt_expr]);
     g.production(att_tail, [opt_expr, comma, opt_expr, comma, opt_expr]);
@@ -922,5 +962,19 @@ mod tests {
                 "unnamed {name}"
             );
         }
+    }
+
+    #[test]
+    fn gnu_gas_arch_extensions_compile_conflict_free() {
+        let owned = tables();
+        let names = owned.symbol_names();
+        for expected in ["att_arg", "memory_operand", "directive_arg", "mnemonic"] {
+            assert!(
+                names.iter().any(|name| name.as_ref() == expected),
+                "missing expected assembly symbol {expected}"
+            );
+        }
+        // Verify ABI-2 mode tables remain strictly 2 modes (line-start vs body).
+        assert_eq!(mode_grammar().mode_count, 2);
     }
 }
