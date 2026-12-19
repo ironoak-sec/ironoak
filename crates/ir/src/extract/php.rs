@@ -11,10 +11,13 @@ use crate::model::{
 };
 
 pub(crate) fn extract<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
-    walk(ctx, node);
+    walk(ctx, node, 0);
 }
 
-fn walk<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
+fn walk<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
+    if depth > 256 {
+        return;
+    }
     let kind = node.kind();
     if is_string_kind(kind) {
         ctx.emit_string(node);
@@ -22,7 +25,7 @@ fn walk<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
     }
     if is_list_spine(kind) {
         for child in flatten_spine(node) {
-            walk(ctx, child);
+            walk(ctx, child, depth + 1);
         }
         return;
     }
@@ -36,26 +39,26 @@ fn walk<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
         | "interface_declaration"
         | "trait_declaration"
         | "enum_declaration" => {
-            extract_type(ctx, node);
+            extract_type(ctx, node, depth + 1);
             return;
         }
         "function_declaration" | "method_declaration" => {
-            extract_function(ctx, node);
+            extract_function(ctx, node, depth + 1);
             return;
         }
         "assignment_expression" | "assigned_operand" => {
-            if extract_assignment(ctx, node) {
+            if extract_assignment(ctx, node, depth + 1) {
                 return;
             }
         }
-        "postfix_expression" if extract_call_if_present(ctx, node) => {
+        "postfix_expression" if extract_call_if_present(ctx, node, depth + 1) => {
             return;
         }
         _ => {}
     }
 
     for child in node.children() {
-        walk(ctx, child);
+        walk(ctx, child, depth + 1);
     }
 }
 
@@ -83,7 +86,7 @@ fn extract_use<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
     );
 }
 
-fn extract_type<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
+fn extract_type<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
     let Some(name_node) = find_first(node, |n| n.kind() == "identifier") else {
         return;
     };
@@ -108,13 +111,13 @@ fn extract_type<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
     ctx.push_symbol_context(sym_id, name);
     ctx.push_scope(ScopeKind::Type, Some(sym_id), ctx.span(node));
     for child in node.children() {
-        walk(ctx, child);
+        walk(ctx, child, depth + 1);
     }
     ctx.pop_scope();
     ctx.pop_symbol_context();
 }
 
-fn extract_function<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
+fn extract_function<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
     let Some(name_node) = find_first(node, |n| n.kind() == "identifier") else {
         return;
     };
@@ -183,22 +186,26 @@ fn extract_function<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>)
         );
     }
     if let Some(body) = find_first(node, |n| n.kind() == "block") {
-        walk(ctx, body);
+        walk(ctx, body, depth + 1);
         ctx.build_function_cfg(sym_id, body);
     }
     ctx.pop_scope();
     ctx.pop_symbol_context();
 }
 
-fn extract_assignment<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) -> bool {
+fn extract_assignment<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    node: NodeRef<'t, 'g>,
+    depth: u32,
+) -> bool {
     let kids: Vec<_> = node.children().collect();
     if kids.len() < 3 {
         return false;
     }
     let lhs = kids[0];
     let rhs = kids[2];
-    walk(ctx, lhs);
-    walk(ctx, rhs);
+    walk(ctx, lhs, depth + 1);
+    walk(ctx, rhs, depth + 1);
     let var = ctx.text(lhs).trim().trim_start_matches('$').to_string();
     if !var.is_empty() {
         ctx.emit_binding(
@@ -214,16 +221,20 @@ fn extract_assignment<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g
     true
 }
 
-fn extract_call_if_present<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) -> bool {
+fn extract_call_if_present<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    node: NodeRef<'t, 'g>,
+    depth: u32,
+) -> bool {
     let kids: Vec<_> = node.children().collect();
     if kids.len() >= 2 && kids.last().is_some_and(|k| k.kind() == "arguments") {
         let args_node = *kids.last().unwrap();
         let callee_end = args_node.byte_range().start;
         let callee_start = node.byte_range().start;
         for &k in &kids[..kids.len() - 1] {
-            walk(ctx, k);
+            walk(ctx, k, depth + 1);
         }
-        walk(ctx, args_node);
+        walk(ctx, args_node, depth + 1);
         let callee = ctx.tree.source()[callee_start..callee_end]
             .trim()
             .to_string();

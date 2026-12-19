@@ -219,27 +219,33 @@ impl<'g> ParallelParser<'g> {
             let mut handles = Vec::with_capacity(workers);
             for parser in self.parsers.iter_mut().take(workers) {
                 let cursor_ref = &cursor;
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::with_capacity(n / workers + 4);
-                    loop {
-                        let cur = cursor_ref.load(Ordering::Relaxed);
-                        if cur >= n {
-                            break;
-                        }
-                        let batch = claim_batch(lengths_ref[order_ref[cur]], n - cur, workers);
-                        let start = cursor_ref.fetch_add(batch, Ordering::Relaxed);
-                        if start >= n {
-                            break;
-                        }
-                        let end = (start + batch).min(n);
-                        for &orig_idx in &order_ref[start..end] {
-                            let res = parser.parse(sources[orig_idx].as_ref());
-                            local.push((orig_idx, f_ref(orig_idx, res)));
-                        }
-                    }
-                    parser.reclaim_for_parallel_reuse();
-                    local
-                }));
+                handles.push(
+                    thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            let mut local = Vec::with_capacity(n / workers + 4);
+                            loop {
+                                let cur = cursor_ref.load(Ordering::Relaxed);
+                                if cur >= n {
+                                    break;
+                                }
+                                let batch =
+                                    claim_batch(lengths_ref[order_ref[cur]], n - cur, workers);
+                                let start = cursor_ref.fetch_add(batch, Ordering::Relaxed);
+                                if start >= n {
+                                    break;
+                                }
+                                let end = (start + batch).min(n);
+                                for &orig_idx in &order_ref[start..end] {
+                                    let res = parser.parse(sources[orig_idx].as_ref());
+                                    local.push((orig_idx, f_ref(orig_idx, res)));
+                                }
+                            }
+                            parser.reclaim_for_parallel_reuse();
+                            local
+                        })
+                        .expect("ironoak worker thread spawn"),
+                );
             }
             handles
                 .into_iter()
@@ -309,32 +315,37 @@ where
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let cursor_ref = &cursor;
-            handles.push(scope.spawn(move || {
-                let mut cache: HashMap<usize, Parser<'g>> = HashMap::new();
-                let mut local = Vec::with_capacity(n / workers + 4);
-                loop {
-                    let cur = cursor_ref.load(Ordering::Relaxed);
-                    if cur >= n {
-                        break;
-                    }
-                    let batch = claim_batch(lengths_ref[order_ref[cur]], n - cur, workers);
-                    let start = cursor_ref.fetch_add(batch, Ordering::Relaxed);
-                    if start >= n {
-                        break;
-                    }
-                    let end = (start + batch).min(n);
-                    for &orig_idx in &order_ref[start..end] {
-                        let (lang, src) = &inputs[orig_idx];
-                        let key = lang.grammar_key();
-                        let parser = cache
-                            .entry(key)
-                            .or_insert_with(|| Parser::with_limits(*lang, config.limits));
-                        let res = parser.parse(src.as_ref());
-                        local.push((orig_idx, f_ref(orig_idx, res)));
-                    }
-                }
-                local
-            }));
+            handles.push(
+                thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let mut cache: HashMap<usize, Parser<'g>> = HashMap::new();
+                        let mut local = Vec::with_capacity(n / workers + 4);
+                        loop {
+                            let cur = cursor_ref.load(Ordering::Relaxed);
+                            if cur >= n {
+                                break;
+                            }
+                            let batch = claim_batch(lengths_ref[order_ref[cur]], n - cur, workers);
+                            let start = cursor_ref.fetch_add(batch, Ordering::Relaxed);
+                            if start >= n {
+                                break;
+                            }
+                            let end = (start + batch).min(n);
+                            for &orig_idx in &order_ref[start..end] {
+                                let (lang, src) = &inputs[orig_idx];
+                                let key = lang.grammar_key();
+                                let parser = cache
+                                    .entry(key)
+                                    .or_insert_with(|| Parser::with_limits(*lang, config.limits));
+                                let res = parser.parse(src.as_ref());
+                                local.push((orig_idx, f_ref(orig_idx, res)));
+                            }
+                        }
+                        local
+                    })
+                    .expect("ironoak worker thread spawn"),
+            );
         }
         handles
             .into_iter()
