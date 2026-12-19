@@ -8,10 +8,12 @@
 pub mod flat;
 pub mod ir;
 pub mod roles;
+pub mod types;
 pub mod unescape;
 pub mod universal;
 
 pub use ir::*;
+pub use types::*;
 
 /// Lowers an Ironoak CST [`ironoak::Tree`] for `language` into a unified [`HirFile`].
 pub fn lower_to_hir(language: &'static str, tree: &ironoak::Tree<'_>, source: &str) -> HirFile {
