@@ -14,6 +14,11 @@ use crate::model::{
 };
 
 const MAX_DSL_DEPTH: u32 = 128;
+const MAX_DSL_TOKENS: usize = 65_536;
+const MAX_DSL_STR_BYTES: usize = 65_536;
+const MAX_DSL_AST_NODES: usize = 4096;
+const MAX_QUERY_MATCHES: usize = 100_000;
+const MAX_GLOB_STEPS: usize = 1_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DslError {
@@ -149,6 +154,30 @@ pub enum Expr {
         negated: bool,
     },
     Predicate(ValueExpr),
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        // Iteratively drop nested Expr trees so long `a or b or ...` chains cannot overflow the stack.
+        let mut stack: Vec<Expr> = Vec::new();
+        let take_children = |expr: &mut Expr, stack: &mut Vec<Expr>| match expr {
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                let dummy_a = Expr::Predicate(ValueExpr::Bool(false));
+                let dummy_b = Expr::Predicate(ValueExpr::Bool(false));
+                stack.push(std::mem::replace(a.as_mut(), dummy_a));
+                stack.push(std::mem::replace(b.as_mut(), dummy_b));
+            }
+            Expr::Not(inner) => {
+                let dummy = Expr::Predicate(ValueExpr::Bool(false));
+                stack.push(std::mem::replace(inner.as_mut(), dummy));
+            }
+            Expr::Compare { .. } | Expr::InList { .. } | Expr::Predicate(_) => {}
+        };
+        take_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            take_children(&mut node, &mut stack);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,6 +372,18 @@ struct Token {
     col: usize,
 }
 
+fn push_token(tokens: &mut Vec<Token>, tok: Token) -> Result<(), DslError> {
+    if tokens.len() >= MAX_DSL_TOKENS {
+        return Err(DslError {
+            line: tok.line,
+            col: tok.col,
+            message: "maximum token count exceeded".into(),
+        });
+    }
+    tokens.push(tok);
+    Ok(())
+}
+
 fn lex(src: &str) -> Result<Vec<Token>, DslError> {
     let bytes = src.as_bytes();
     let mut i = 0usize;
@@ -410,6 +451,13 @@ fn lex(src: &str) -> Result<Vec<Token>, DslError> {
                     s.push(ch);
                     i += ch.len_utf8();
                 }
+                if s.len() > MAX_DSL_STR_BYTES {
+                    return Err(DslError {
+                        line: start_line,
+                        col: start_col,
+                        message: "string literal exceeds maximum length".into(),
+                    });
+                }
             }
             if !closed {
                 return Err(DslError {
@@ -418,11 +466,14 @@ fn lex(src: &str) -> Result<Vec<Token>, DslError> {
                     message: "unterminated string literal".into(),
                 });
             }
-            tokens.push(Token {
-                kind: TokKind::Str(s),
-                line: start_line,
-                col: start_col,
-            });
+            push_token(
+                &mut tokens,
+                Token {
+                    kind: TokKind::Str(s),
+                    line: start_line,
+                    col: start_col,
+                },
+            )?;
             continue;
         }
 
@@ -441,11 +492,14 @@ fn lex(src: &str) -> Result<Vec<Token>, DslError> {
                 col: start_col,
                 message: format!("invalid integer `{}`", &src[start..i]),
             })?;
-            tokens.push(Token {
-                kind: TokKind::Int(val),
-                line: start_line,
-                col: start_col,
-            });
+            push_token(
+                &mut tokens,
+                Token {
+                    kind: TokKind::Int(val),
+                    line: start_line,
+                    col: start_col,
+                },
+            )?;
             continue;
         }
 
@@ -457,11 +511,14 @@ fn lex(src: &str) -> Result<Vec<Token>, DslError> {
                 i += 1;
                 col += 1;
             }
-            tokens.push(Token {
-                kind: TokKind::Ident(src[start..i].to_string()),
-                line: start_line,
-                col: start_col,
-            });
+            push_token(
+                &mut tokens,
+                Token {
+                    kind: TokKind::Ident(src[start..i].to_string()),
+                    line: start_line,
+                    col: start_col,
+                },
+            )?;
             continue;
         }
 
@@ -491,11 +548,14 @@ fn lex(src: &str) -> Result<Vec<Token>, DslError> {
         };
         i += adv;
         col += adv;
-        tokens.push(Token {
-            kind,
-            line: start_line,
-            col: start_col,
-        });
+        push_token(
+            &mut tokens,
+            Token {
+                kind,
+                line: start_line,
+                col: start_col,
+            },
+        )?;
     }
 
     tokens.push(Token {
@@ -514,9 +574,22 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: u32,
+    ast_nodes: usize,
 }
 
 impl Parser {
+    fn bump_ast_node(&mut self) -> Result<(), DslError> {
+        if self.ast_nodes >= MAX_DSL_AST_NODES {
+            let tok = self.peek();
+            return Err(DslError {
+                line: tok.line,
+                col: tok.col,
+                message: "maximum AST node count exceeded".into(),
+            });
+        }
+        self.ast_nodes += 1;
+        Ok(())
+    }
     fn enter_depth(&mut self) -> Result<(), DslError> {
         if self.depth >= MAX_DSL_DEPTH {
             let tok = self.peek();
@@ -700,11 +773,11 @@ impl Parser {
         let mut message = String::new();
         loop {
             if self.eat_kw("severity") {
-                let tok = self.peek().clone();
+                let (tok_line, tok_col) = (self.peek().line, self.peek().col);
                 let s = self.expect_ident("severity")?;
                 severity = Severity::parse(&s).ok_or_else(|| DslError {
-                    line: tok.line,
-                    col: tok.col,
+                    line: tok_line,
+                    col: tok_col,
                     message: format!("unknown severity `{s}`"),
                 })?;
             } else if self.eat_kw("message") {
@@ -823,6 +896,7 @@ impl Parser {
     fn parse_or(&mut self) -> Result<Expr, DslError> {
         let mut lhs = self.parse_and()?;
         while self.eat_kw("or") {
+            self.bump_ast_node()?;
             let rhs = self.parse_and()?;
             lhs = Expr::Or(Box::new(lhs), Box::new(rhs));
         }
@@ -832,6 +906,7 @@ impl Parser {
     fn parse_and(&mut self) -> Result<Expr, DslError> {
         let mut lhs = self.parse_not()?;
         while self.eat_kw("and") {
+            self.bump_ast_node()?;
             let rhs = self.parse_not()?;
             lhs = Expr::And(Box::new(lhs), Box::new(rhs));
         }
@@ -840,6 +915,7 @@ impl Parser {
 
     fn parse_not(&mut self) -> Result<Expr, DslError> {
         if self.eat_kw("not") {
+            self.bump_ast_node()?;
             self.enter_depth()?;
             let res = self.parse_not();
             self.exit_depth();
@@ -861,6 +937,7 @@ impl Parser {
         }
         let lhs = self.parse_value()?;
         if self.eat_kw("in") {
+            self.bump_ast_node()?;
             let items = self.parse_list()?;
             return Ok(Expr::InList {
                 lhs,
@@ -876,6 +953,7 @@ impl Parser {
         {
             self.advance();
             self.advance();
+            self.bump_ast_node()?;
             let items = self.parse_list()?;
             return Ok(Expr::InList {
                 lhs,
@@ -899,9 +977,11 @@ impl Parser {
         };
         if let Some(op) = op {
             self.advance();
+            self.bump_ast_node()?;
             let rhs = self.parse_value()?;
             return Ok(Expr::Compare { lhs, op, rhs });
         }
+        self.bump_ast_node()?;
         Ok(Expr::Predicate(lhs))
     }
 
@@ -926,6 +1006,7 @@ impl Parser {
     }
 
     fn parse_value(&mut self) -> Result<ValueExpr, DslError> {
+        self.bump_ast_node()?;
         let tok = self.advance();
         match tok.kind {
             TokKind::Str(s) => Ok(ValueExpr::Str(s)),
@@ -977,6 +1058,7 @@ pub fn parse_dsl(src: &str) -> Result<Program, DslError> {
         tokens,
         pos: 0,
         depth: 0,
+        ast_nodes: 0,
     };
     parser.parse_program()
 }
@@ -1154,7 +1236,7 @@ fn collect_target_matches(
     limit: Option<usize>,
 ) -> Vec<MatchRow> {
     let mut rows = Vec::new();
-    let cap = limit.unwrap_or(usize::MAX);
+    let cap = limit.unwrap_or(MAX_QUERY_MATCHES).min(MAX_QUERY_MATCHES);
     let need_sym_calls = target == Target::Symbol && expr_uses_sym_calls(filter, select);
 
     for file in &ws.files {
@@ -1299,7 +1381,7 @@ fn eval_flow_rule(
     limit: Option<usize>,
 ) -> Vec<MatchRow> {
     let mut rows = Vec::new();
-    let cap = limit.unwrap_or(usize::MAX);
+    let cap = limit.unwrap_or(MAX_QUERY_MATCHES).min(MAX_QUERY_MATCHES);
 
     for file in &ws.files {
         let flows = analyze_intra_taint(
@@ -1716,8 +1798,13 @@ pub(crate) fn glob_match_ci(pattern: &str, text: &str) -> bool {
     let t: Vec<char> = t_lower.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_idx, mut match_idx) = (None, 0usize);
+    let mut steps = 0usize;
 
     while ti < t.len() {
+        if steps >= MAX_GLOB_STEPS {
+            return false;
+        }
+        steps += 1;
         if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;

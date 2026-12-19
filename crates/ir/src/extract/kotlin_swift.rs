@@ -4,7 +4,10 @@ use std::collections::HashSet;
 
 use ironoak::NodeRef;
 
-use super::{ExtractCtx, MAX_WALK_DEPTH, collect_identifiers, unquote_string};
+use super::{
+    ExtractCtx, MAX_EXTRACTED_TEXT_BYTES, MAX_WALK_DEPTH, capped_string, collect_identifiers,
+    unquote_string,
+};
 use crate::model::{
     ArgExpr, BindingKind, ImportKind, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
 };
@@ -88,13 +91,17 @@ fn extract_kotlin_items<'t, 'g>(
                     j += 1;
                     while j + 1 < items.len() && items[j].kind() == "." {
                         if items[j + 1].kind() == "identifier" {
-                            path.push('.');
-                            path.push_str(ctx.text(items[j + 1]).trim());
+                            if path.len() < MAX_EXTRACTED_TEXT_BYTES {
+                                path.push('.');
+                                path.push_str(ctx.text(items[j + 1]).trim());
+                            }
                             j += 2;
                         } else if items[j + 1].kind() == "operator"
                             && ctx.text(items[j + 1]).trim() == "*"
                         {
-                            path.push_str(".*");
+                            if path.len() < MAX_EXTRACTED_TEXT_BYTES {
+                                path.push_str(".*");
+                            }
                             j += 2;
                             break;
                         } else {
@@ -280,7 +287,7 @@ fn extract_kotlin_items<'t, 'g>(
                     text.to_string()
                 };
                 let args = vec![ArgExpr {
-                    text: ctx.text(arg_node).trim().to_string(),
+                    text: capped_string(ctx.text(arg_node).trim()),
                     span: ctx.span(arg_node),
                     is_literal: false,
                     literal_value: None,
@@ -341,8 +348,10 @@ fn extract_swift_items<'t, 'g>(
                         && items[j].kind() == "."
                         && items[j + 1].kind() == "identifier"
                     {
-                        path.push('.');
-                        path.push_str(ctx.text(items[j + 1]).trim());
+                        if path.len() < MAX_EXTRACTED_TEXT_BYTES {
+                            path.push('.');
+                            path.push_str(ctx.text(items[j + 1]).trim());
+                        }
                         j += 2;
                     }
                 }
@@ -516,7 +525,7 @@ fn extract_swift_items<'t, 'g>(
                     text.to_string()
                 };
                 let args = vec![ArgExpr {
-                    text: ctx.text(arg_node).trim().to_string(),
+                    text: capped_string(ctx.text(arg_node).trim()),
                     span: ctx.span(arg_node),
                     is_literal: false,
                     literal_value: None,
@@ -599,13 +608,7 @@ fn collect_same_line_rhs<'t, 'g>(
     }
     let start_b = items[rhs_start].byte_range().start;
     let end_b = items[rhs_end.saturating_sub(1)].byte_range().end;
-    let text = ctx
-        .tree
-        .source()
-        .get(start_b..end_b)
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let text = capped_string(ctx.tree.source().get(start_b..end_b).unwrap_or("").trim());
     (text, rhs_ids, rhs_lit)
 }
 

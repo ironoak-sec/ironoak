@@ -3,8 +3,8 @@
 use ironoak::NodeRef;
 
 use super::{
-    ExtractCtx, collect_args_from_list, collect_identifiers, extract_literal, find_first,
-    flatten_spine, is_list_spine, is_string_kind,
+    ExtractCtx, capped_string, collect_args_from_list, collect_identifiers, extract_literal,
+    find_first, flatten_spine, is_list_spine, is_string_kind,
 };
 use crate::model::{
     BindingKind, ImportKind, ImportedName, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
@@ -226,7 +226,7 @@ fn extract_assignment<'t, 'g>(
         ctx.emit_binding(
             var,
             BindingKind::Assign,
-            ctx.text(rhs).trim().to_string(),
+            capped_string(ctx.text(rhs).trim()),
             collect_identifiers(ctx, rhs),
             extract_literal(ctx, rhs),
             ctx.last_call_in_since(call_mark, rhs),

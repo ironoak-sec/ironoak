@@ -3,8 +3,9 @@
 use ironoak::NodeRef;
 
 use super::{
-    ExtractCtx, MAX_WALK_DEPTH, child_of_kind, collect_args_from_list, collect_identifiers,
-    extract_literal, find_first, flatten_spine, is_list_spine, is_string_kind, unquote_string,
+    ExtractCtx, MAX_WALK_DEPTH, capped_string, child_of_kind, collect_args_from_list,
+    collect_identifiers, extract_literal, find_first, flatten_spine, is_list_spine, is_string_kind,
+    unquote_string,
 };
 use crate::model::{
     BindingKind, ImportKind, ImportedName, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
@@ -431,11 +432,7 @@ fn extract_var_declarator<'t, 'g>(
     let (rhs_text, rhs_ids, rhs_lit, rhs_call) = if let Some(init_node) = init {
         let expr = find_first(init_node, |n| n.kind() == "expression").unwrap_or(init_node);
         (
-            ctx.text(expr)
-                .trim()
-                .trim_start_matches('=')
-                .trim()
-                .to_string(),
+            capped_string(ctx.text(expr).trim().trim_start_matches('=').trim()),
             collect_identifiers(ctx, expr),
             extract_literal(ctx, expr),
             ctx.last_call_in_since(call_mark, expr),
@@ -509,7 +506,7 @@ fn extract_assignment<'t, 'g>(
         ctx.emit_binding(
             lhs_text.to_string(),
             kind,
-            ctx.text(rhs).trim().to_string(),
+            capped_string(ctx.text(rhs).trim()),
             collect_identifiers(ctx, rhs),
             extract_literal(ctx, rhs),
             ctx.last_call_in_since(call_mark, rhs),

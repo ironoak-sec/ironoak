@@ -4,7 +4,9 @@ use std::collections::HashSet;
 
 use ironoak::NodeRef;
 
-use super::{ExtractCtx, MAX_WALK_DEPTH, collect_identifiers, find_first, unquote_string};
+use super::{
+    ExtractCtx, MAX_WALK_DEPTH, capped_string, collect_identifiers, find_first, unquote_string,
+};
 use crate::model::{
     ArgExpr, BindingKind, ImportKind, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
 };
@@ -214,13 +216,13 @@ fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]
                     }
                     let rhs_start_byte = items[i + 2].byte_range().start;
                     let rhs_end_byte = items[rhs_end.saturating_sub(1)].byte_range().end;
-                    let rhs_text = ctx
-                        .tree
-                        .source()
-                        .get(rhs_start_byte..rhs_end_byte)
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
+                    let rhs_text = capped_string(
+                        ctx.tree
+                            .source()
+                            .get(rhs_start_byte..rhs_end_byte)
+                            .unwrap_or("")
+                            .trim(),
+                    );
                     ctx.emit_binding(
                         text.to_string(),
                         BindingKind::Assign,
@@ -249,7 +251,7 @@ fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]
                         Vec::new()
                     } else {
                         vec![ArgExpr {
-                            text: inner_text.to_string(),
+                            text: capped_string(inner_text),
                             span: ctx.span(arg_node),
                             is_literal: false,
                             literal_value: None,
@@ -272,7 +274,7 @@ fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]
                     ctx.emit_binding(
                         text.to_string(),
                         BindingKind::Assign,
-                        ctx.text(rhs).trim().to_string(),
+                        capped_string(ctx.text(rhs).trim()),
                         collect_identifiers(ctx, rhs),
                         (rhs.kind() == "string").then(|| unquote_string(ctx.text(rhs))),
                         None,
@@ -290,7 +292,7 @@ fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]
                         text.to_string()
                     };
                     let args = vec![ArgExpr {
-                        text: ctx.text(arg_node).trim().to_string(),
+                        text: capped_string(ctx.text(arg_node).trim()),
                         span: ctx.span(arg_node),
                         is_literal: false,
                         literal_value: None,

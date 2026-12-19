@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use ironoak::NodeRef;
 
 use super::{
-    ExtractCtx, MAX_WALK_DEPTH, collect_identifiers, find_first, flatten_spine, is_list_spine,
-    is_string_kind, make_arg, unquote_string,
+    ExtractCtx, MAX_WALK_DEPTH, capped_string, collect_identifiers, find_first, flatten_spine,
+    is_list_spine, is_string_kind, make_arg, unquote_string,
 };
 use crate::model::{
     ArgExpr, BindingKind, ImportKind, ImportedName, ScopeKind, SymbolKind, SymbolModifiers,
@@ -103,7 +103,7 @@ fn extract_bash_assignment<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'
         ctx.emit_binding(
             name,
             BindingKind::Assign,
-            rhs_clean.to_string(),
+            capped_string(rhs_clean),
             collect_identifiers(ctx, node),
             lit,
             None,
@@ -148,7 +148,7 @@ fn extract_bash_command<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 
                 ctx.emit_binding(
                     lhs.trim().to_string(),
                     BindingKind::Local,
-                    rhs.trim().to_string(),
+                    capped_string(rhs.trim()),
                     collect_identifiers(ctx, w),
                     None,
                     None,
@@ -326,7 +326,7 @@ fn walk_asm<'t, 'g>(
                 ctx.emit_binding(
                     lhs.trim().to_string(),
                     BindingKind::Const,
-                    rhs.trim().to_string(),
+                    capped_string(rhs.trim()),
                     collect_identifiers(ctx, node),
                     None,
                     None,

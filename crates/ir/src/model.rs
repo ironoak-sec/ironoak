@@ -1075,10 +1075,13 @@ fn strip_file_ext(norm: &str) -> String {
     }
 }
 
+const MAX_SEGMENT_SUFFIXES: usize = 16;
+
 fn segment_suffixes(norm: &str) -> Vec<String> {
     let mut out = Vec::new();
     let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    for start in 1..segs.len() {
+    let first = segs.len().saturating_sub(MAX_SEGMENT_SUFFIXES).max(1);
+    for start in first..segs.len() {
         out.push(segs[start..].join("/"));
     }
     out

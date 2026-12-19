@@ -3,8 +3,9 @@
 use ironoak::NodeRef;
 
 use super::{
-    ExtractCtx, MAX_WALK_DEPTH, child_of_kind, collect_args_from_list, collect_identifiers,
-    extract_literal, find_first, flatten_spine, is_list_spine, is_string_kind, unquote_string,
+    ExtractCtx, MAX_WALK_DEPTH, capped_string, child_of_kind, collect_args_from_list,
+    collect_identifiers, extract_literal, find_first, flatten_spine, is_list_spine, is_string_kind,
+    unquote_string,
 };
 use crate::model::{
     BindingKind, ImportKind, ImportedName, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
@@ -257,7 +258,7 @@ fn extract_assignment<'t, 'g>(
         BindingKind::Assign
     };
     let lhs_ids = collect_identifiers(ctx, lhs);
-    let rhs_text = ctx.text(rhs).trim().to_string();
+    let rhs_text = capped_string(ctx.text(rhs).trim());
     let rhs_ids = collect_identifiers(ctx, rhs);
     let rhs_lit = extract_literal(ctx, rhs);
     let rhs_call = ctx.last_call_in_since(call_mark, rhs);

@@ -3,8 +3,8 @@
 use ironoak::NodeRef;
 
 use super::{
-    ExtractCtx, MAX_WALK_DEPTH, child_of_kind, collect_args_from_list, collect_identifiers,
-    extract_literal, find_first, flatten_spine, is_list_spine, is_string_kind,
+    ExtractCtx, MAX_WALK_DEPTH, capped_string, child_of_kind, collect_args_from_list,
+    collect_identifiers, extract_literal, find_first, flatten_spine, is_list_spine, is_string_kind,
 };
 use crate::model::{
     BindingKind, ImportKind, ImportedName, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
@@ -594,7 +594,7 @@ fn extract_let<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, dept
     let (rhs_text, rhs_ids, rhs_lit, rhs_call) = if let Some(init) = init_node {
         let expr_node = find_first(init, |n| n.kind() == "expression").unwrap_or(init);
         (
-            ctx.text(expr_node).trim().to_string(),
+            capped_string(ctx.text(expr_node).trim()),
             collect_identifiers(ctx, expr_node),
             extract_literal(ctx, expr_node),
             ctx.last_call_in_since(call_mark, expr_node),
@@ -645,7 +645,7 @@ fn extract_assignment<'t, 'g>(
         ctx.emit_binding(
             var_name,
             kind,
-            ctx.text(rhs).trim().to_string(),
+            capped_string(ctx.text(rhs).trim()),
             collect_identifiers(ctx, rhs),
             extract_literal(ctx, rhs),
             ctx.last_call_in_since(call_mark, rhs),
@@ -697,7 +697,7 @@ fn extract_macro_call<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g
     if let Some(bang_pos) = text.find('!') {
         let callee = format!("{}!", text[..bang_pos].trim());
         let args = vec![crate::model::ArgExpr {
-            text: text[bang_pos + 1..].trim().to_string(),
+            text: capped_string(text[bang_pos + 1..].trim()),
             span: ctx.span(node),
             is_literal: false,
             literal_value: None,

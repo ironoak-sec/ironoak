@@ -3,9 +3,9 @@
 use ironoak::NodeRef;
 
 use super::{
-    ExtractCtx, MAX_WALK_DEPTH, child_of_kind, collect_args_from_list, collect_identifiers,
-    extract_literal, find_first, flatten_spine, is_list_spine, is_string_kind, make_arg,
-    unquote_string,
+    ExtractCtx, MAX_WALK_DEPTH, capped_string, child_of_kind, collect_args_from_list,
+    collect_identifiers, extract_literal, find_first, flatten_spine, is_list_spine, is_string_kind,
+    make_arg, unquote_string,
 };
 use crate::model::{
     ArgExpr, BindingKind, ImportKind, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
@@ -133,7 +133,7 @@ fn extract_hcl_bounded<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, '
                 ctx.emit_binding(
                     ctx.text(lhs).trim().to_string(),
                     BindingKind::Assign,
-                    ctx.text(rhs).trim().to_string(),
+                    capped_string(ctx.text(rhs).trim()),
                     collect_identifiers(ctx, rhs),
                     extract_literal(ctx, rhs),
                     ctx.last_call_in_since(call_mark, rhs),
@@ -195,7 +195,7 @@ pub(crate) fn extract_toml<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'
                     ctx.emit_binding(
                         ctx.text(k).trim().to_string(),
                         BindingKind::Const,
-                        ctx.text(v).trim().to_string(),
+                        capped_string(ctx.text(v).trim()),
                         Vec::new(),
                         extract_literal(ctx, v),
                         None,
@@ -233,7 +233,7 @@ pub(crate) fn extract_json<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'
                 ctx.emit_binding(
                     k,
                     BindingKind::Const,
-                    ctx.text(v).trim().to_string(),
+                    capped_string(ctx.text(v).trim()),
                     Vec::new(),
                     extract_literal(ctx, v),
                     None,
@@ -269,7 +269,7 @@ pub(crate) fn extract_html<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'
                 ctx.emit_binding(
                     k,
                     BindingKind::Assign,
-                    ctx.text(v).trim().to_string(),
+                    capped_string(ctx.text(v).trim()),
                     Vec::new(),
                     Some(unquote_string(ctx.text(v))),
                     None,
@@ -453,7 +453,9 @@ pub(crate) fn extract_yaml<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'
         let line_indent = cur.start_position().column;
 
         let mut from_sequence = false;
-        loop {
+        let mut unwrap_hops = 0u32;
+        while unwrap_hops < MAX_WALK_DEPTH {
+            unwrap_hops += 1;
             match cur.kind() {
                 "document_start" => {
                     pop_yaml_sections(ctx, &mut sections, 0);
@@ -587,7 +589,7 @@ pub(crate) fn extract_yaml<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'
                             "run" | "script" | "before_script" | "after_script"
                         ) {
                             let arg = ArgExpr {
-                                text: val_text.to_string(),
+                                text: capped_string(val_text),
                                 span: ctx.span(val_node),
                                 is_literal: !val_text.contains("${{"),
                                 literal_value: (!is_block_scalar && !val_text.contains("${{"))
@@ -608,7 +610,7 @@ pub(crate) fn extract_yaml<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'
                         ctx.emit_binding(
                             key.clone(),
                             BindingKind::Const,
-                            val_text.to_string(),
+                            capped_string(val_text),
                             rhs_ids,
                             rhs_lit,
                             rhs_call,
@@ -730,10 +732,10 @@ pub(crate) fn extract_dockerfile<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: Nod
                     .map(|(_, rest)| rest.trim())
                     .unwrap_or("");
                 let arg = ArgExpr {
-                    text: arg_text.to_string(),
+                    text: capped_string(arg_text),
                     span: ctx.span(node),
                     is_literal: !arg_text.contains('$'),
-                    literal_value: (!arg_text.contains('$')).then(|| arg_text.to_string()),
+                    literal_value: (!arg_text.contains('$')).then(|| capped_string(arg_text)),
                     identifiers: collect_identifiers(ctx, node),
                 };
                 ctx.emit_call(callee.into(), vec![arg], ctx.span(node), false);
@@ -744,7 +746,7 @@ pub(crate) fn extract_dockerfile<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: Nod
                     let k = unquote_yaml_scalar(ctx.text(key_node));
                     let v_text = kids
                         .get(2)
-                        .map(|n| ctx.text(*n).trim().to_string())
+                        .map(|n| capped_string(ctx.text(*n).trim()))
                         .unwrap_or_default();
                     ctx.emit_binding(
                         k,
@@ -771,9 +773,9 @@ pub(crate) fn extract_dockerfile<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: Nod
                 ctx.emit_binding(
                     name.into(),
                     BindingKind::Const,
-                    val.to_string(),
+                    capped_string(val),
                     Vec::new(),
-                    Some(val.to_string()),
+                    Some(capped_string(val)),
                     None,
                     ctx.span(node),
                 );

@@ -62,6 +62,41 @@ pub fn lower_tree(
 /// Shared maximum CST walk / CFG lowering recursion depth to prevent stack overflows.
 pub(crate) const MAX_WALK_DEPTH: u32 = 256;
 
+/// Maximum byte length retained for `rhs_text`, `ArgExpr.text`, `StringLiteral.raw`/value,
+/// and callee strings to prevent `O(depth × len)` string memory explosions.
+pub(crate) const MAX_EXTRACTED_TEXT_BYTES: usize = 4096;
+
+/// Maximum distinct identifiers collected from a single expression subtree.
+pub(crate) const MAX_IDENTIFIERS_PER_EXPR: usize = 4096;
+
+/// Truncate `s` to at most `max_bytes` on a valid UTF-8 char boundary.
+pub(crate) fn cap_text(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Convert `s` to an owned `String` capped to [`MAX_EXTRACTED_TEXT_BYTES`] on a UTF-8 char boundary.
+pub(crate) fn capped_string(s: &str) -> String {
+    cap_text(s, MAX_EXTRACTED_TEXT_BYTES).to_string()
+}
+
+/// Cap an already-allocated `String` in place on a UTF-8 char boundary.
+pub(crate) fn cap_string_in_place(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+}
+
 /// Shared mutable lowering context passed through every language extractor.
 pub(crate) struct ExtractCtx<'t, 'g> {
     pub(crate) file: FileId,
@@ -304,12 +339,23 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
 
     pub(crate) fn emit_call(
         &mut self,
-        callee: String,
-        args: Vec<ArgExpr>,
+        mut callee: String,
+        mut args: Vec<ArgExpr>,
         span: Span,
         is_method: bool,
     ) -> CallId {
-        let (receiver, callee_name) = split_callee(&callee);
+        let (mut receiver, mut callee_name) = split_callee(&callee);
+        cap_string_in_place(&mut callee, MAX_EXTRACTED_TEXT_BYTES);
+        cap_string_in_place(&mut callee_name, MAX_EXTRACTED_TEXT_BYTES);
+        if let Some(ref mut r) = receiver {
+            cap_string_in_place(r, MAX_EXTRACTED_TEXT_BYTES);
+        }
+        for arg in &mut args {
+            cap_string_in_place(&mut arg.text, MAX_EXTRACTED_TEXT_BYTES);
+            if let Some(ref mut lit) = arg.literal_value {
+                cap_string_in_place(lit, MAX_EXTRACTED_TEXT_BYTES);
+            }
+        }
         let id = CallId(self.ir.calls.len() as u32);
         let enclosing_symbol = self.current_symbol();
         if let Some(sym) = enclosing_symbol {
@@ -338,12 +384,16 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
         &mut self,
         name: String,
         kind: BindingKind,
-        rhs_text: String,
+        mut rhs_text: String,
         rhs_identifiers: Vec<String>,
-        rhs_literal: Option<String>,
+        mut rhs_literal: Option<String>,
         rhs_call: Option<CallId>,
         span: Span,
     ) -> BindingId {
+        cap_string_in_place(&mut rhs_text, MAX_EXTRACTED_TEXT_BYTES);
+        if let Some(ref mut lit) = rhs_literal {
+            cap_string_in_place(lit, MAX_EXTRACTED_TEXT_BYTES);
+        }
         let id = BindingId(self.ir.bindings.len() as u32);
         let enclosing_symbol = self.current_symbol();
         if kind != BindingKind::Param
@@ -372,10 +422,11 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
 
     pub(crate) fn emit_string(&mut self, node: NodeRef<'t, 'g>) {
         let raw = self.text(node);
-        let value = unquote_string(raw);
+        let value = capped_string(unquote_string_slice(raw));
+        let raw = capped_string(raw);
         self.ir.strings.push(StringLiteral {
             value,
-            raw: raw.to_string(),
+            raw,
             span: self.span(node),
             enclosing_symbol: self.current_symbol(),
             enclosing_call: None,
@@ -832,7 +883,7 @@ pub(crate) fn split_callee(callee: &str) -> (Option<String>, String) {
     (None, trimmed.to_string())
 }
 
-pub(crate) fn unquote_string(raw: &str) -> String {
+pub(crate) fn unquote_string_slice(raw: &str) -> &str {
     let s = raw.trim();
     // Strip common string prefixes (b"", r"", f"", u"", r#""#).
     let s = s.trim_start_matches(['b', 'B', 'r', 'R', 'f', 'F', 'u', 'U']);
@@ -840,10 +891,10 @@ pub(crate) fn unquote_string(raw: &str) -> String {
         .strip_prefix("\"\"\"")
         .and_then(|t| t.strip_suffix("\"\"\""))
     {
-        return inner.to_string();
+        return inner;
     }
     if let Some(inner) = s.strip_prefix("'''").and_then(|t| t.strip_suffix("'''")) {
-        return inner.to_string();
+        return inner;
     }
     if s.starts_with('#') {
         let hashes = s.bytes().take_while(|&b| b == b'#').count();
@@ -853,15 +904,19 @@ pub(crate) fn unquote_string(raw: &str) -> String {
             && inner[inner.len() - hashes..].bytes().all(|b| b == b'#')
             && inner.as_bytes()[inner.len() - hashes - 1] == b'"'
         {
-            return inner[..inner.len() - hashes - 1].to_string();
+            return &inner[..inner.len() - hashes - 1];
         }
     }
     for q in ['"', '\'', '`'] {
         if let Some(inner) = s.strip_prefix(q).and_then(|t| t.strip_suffix(q)) {
-            return inner.to_string();
+            return inner;
         }
     }
-    s.to_string()
+    s
+}
+
+pub(crate) fn unquote_string(raw: &str) -> String {
+    capped_string(unquote_string_slice(raw))
 }
 
 pub(crate) fn is_string_kind(kind: &str) -> bool {
@@ -951,6 +1006,9 @@ pub(crate) fn collect_identifiers<'t, 'g>(
             let text = ctx.text(cur).trim();
             if !text.is_empty() && seen.insert(text) {
                 out.push(text.to_string());
+                if out.len() >= MAX_IDENTIFIERS_PER_EXPR {
+                    break;
+                }
             }
             continue;
         }
@@ -972,7 +1030,7 @@ pub(crate) fn extract_literal<'t, 'g>(
             return Some(if is_string_kind(kind) {
                 unquote_string(ctx.text(node))
             } else {
-                ctx.text(node).trim().to_string()
+                capped_string(ctx.text(node).trim())
             });
         }
         let mut kids = node.children();
@@ -995,7 +1053,7 @@ pub(crate) fn make_arg<'t, 'g>(ctx: &ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) 
         collect_identifiers(ctx, node)
     };
     ArgExpr {
-        text: ctx.text(node).trim().to_string(),
+        text: capped_string(ctx.text(node).trim()),
         span: ctx.span(node),
         is_literal,
         literal_value,

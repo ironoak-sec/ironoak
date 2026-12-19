@@ -195,12 +195,18 @@ fn collect_files(root: &Path, options: &WalkOptions, out: &mut Vec<PathBuf>) -> 
             let p = entry.path();
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
-            if p.is_dir() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
                 if options.skip_dirs.iter().any(|s| s == name.as_ref()) {
                     continue;
                 }
                 stack.push(p);
-            } else if p.is_file() {
+            } else if ft.is_file() {
                 out.push(p);
             }
         }
