@@ -9,7 +9,8 @@ use ironoak::{NodeRef, Tree};
 
 use crate::ir::{
     AssignOp, BinOp, HirArg, HirCatch, HirClass, HirExpr, HirField, HirFile, HirFn, HirImport,
-    HirLiteral, HirParam, HirStmt, HirSwitchArm, HirTarget, HirTemplatePart, Span, UnaryOp,
+    HirLiteral, HirParam, HirParamMode, HirStmt, HirSwitchArm, HirTarget, HirTemplatePart,
+    HirVisibility, ResourceScopeKind, SizeOfOperand, Span, UnaryOp,
 };
 use crate::roles::{SyntaxRole, classify_role, in_words};
 use crate::unescape::{parse_regex_literal, unescape_string};
@@ -18,24 +19,24 @@ pub(crate) const MAX_DEPTH: usize = 128;
 type N<'t, 'g> = NodeRef<'t, 'g>;
 
 const PHP_SG: &str = "$_GET $_POST $_REQUEST $_COOKIE $_SERVER $_FILES $_ENV $_SESSION $GLOBALS";
-const MODS: &str = "async export public private protected static const final readonly abstract override virtual sealed extern unsafe pub inline default partial volatile synchronized";
+const MODS: &str = "async export public private protected internal fileprivate open static const final readonly abstract override virtual sealed extern unsafe pub inline default partial volatile synchronized";
 const TRIVIA: &str = "NEWLINE INDENT DEDENT newline_semicolon optional_asi statement_end member_end preprocessor_newline preprocessor_lines conditional_directive preproc_conditional php_tag_whitespace php_open_tag php_close_tag optional_close_tag empty_statement";
 const BASH_TRIVIA: &str = "linebreak spacing optional_spacing horizontal_space newline separator";
 const SKIP_SCOPE_K: &str =
     "package_clause package_declaration module_declaration preproc_pragma access_specifier";
 const STMT_WRAP: &str = "statement matched_statement closed_statement open_statement simple_statement statement_node non_if_statement non_control_statement jump_statement control_statement control_matched_statement unmatched_statement matched_if_statement short_echo_statement";
 const EXPR_STMT: &str = "expression_statement statement_expression top_level_expression_statement coroutine_expression_statement stmt_star_exprs starred_expressions expression top_expression bare_match_expression";
-const STMT_KW: &str = "if for foreach while do try switch match return throw raise break continue import from echo assert del pass defer go using with yield lock fixed global nonlocal print exec <?=";
+const STMT_KW: &str = "if for foreach while do try switch match return throw raise break continue goto import from echo assert del pass defer go using with yield lock synchronized fixed global nonlocal print exec <?=";
 const FN_SIG_FLAT: &str = "function_tail fn_sig_tail fn_method_tail scoped_function_definition function_header function_declarator parenthesized_function_declarator parenthesized_definition_header parenthesized_function_header old_style_function_header";
-const FN_SKIP_KW: &str = "def fn func function void async static public private protected final override virtual inline const extern pub get set";
-const PARAM_LIST_FLAT: &str = "parameters parameter_list parameter_items runtime_parameter_list parameter_declaration_list positional_parameter_suffix variadic_parameter_suffix keyword_only_parameter_suffix post_slash_parameter_suffix trailing_parameter_list trailing_runtime_parameter_list opt_params opt_primary_params closure_parameters lambda_parameters typed_arrow_parameters";
-const PARAM_FLAT: &str = "parameter parameter_core parameter_ref_variable parameter_variable named_parameter_declarator declarator pattern binding_pattern parameter_ending optional_initializer optional_type";
+const FN_SKIP_KW: &str = "def fn func function void async static public private protected internal final override virtual inline const extern pub get set";
+const PARAM_LIST_FLAT: &str = "parameters parameter_list parameter_items param_seq param_entries param_comma pp_param_entries runtime_parameter_list parameter_declaration_list positional_parameter_suffix variadic_parameter_suffix keyword_only_parameter_suffix post_slash_parameter_suffix trailing_parameter_list trailing_runtime_parameter_list opt_params opt_primary_params closure_parameters lambda_parameters typed_arrow_parameters";
+const PARAM_FLAT: &str = "parameter parameter_declaration parameter_core parameter_ref_variable parameter_variable param_mods_ne param_mod named_parameter_declarator declarator pattern binding_pattern parameter_ending optional_initializer optional_type";
 const PARAM_TY_K: &str =
     "non_bracket_type non_tuple_type non_tuple_base_type unqualified_parameter_type type_atom";
 const ID_K: &str = "name ident stmt_ident ident_name declarator_name variable_name identifier_name contextual_identifier identifier identifier_token member_name path";
 const CLS_BODY_K: &str = "class_body class_members class_members_body type_body field_declaration_list field_declarations fields trait_members suite strict_suite block struct_type interface_type enum_body";
 const CLS_BASE_K: &str = "class_extends class_expression_extends opt_extends_ty opt_extends_list opt_implements implements_list base_list optional_base_class_clause base_class_clause";
-const CLS_SKIP_KW: &str = "class struct interface record enum trait union type public private protected abstract final sealed partial static export default pub";
+const CLS_SKIP_KW: &str = "class struct interface record enum trait union type public private protected internal abstract final sealed partial static export default pub";
 const VAR_FLAT: &str = "variable_declarators var_decls init_declarator_list field_declarator_list constant_specs variable_specs const_declaration_list property_declarations static_variables using_declarators";
 const DECL_FLAT: &str =
     "optional_initializer var_init initializer_value local_initializer optional_type";
@@ -257,7 +258,8 @@ fn walk_scope(cx: Ctx<'_>, root: N<'_, '_>, sc: &mut Scope<'_>) {
             || (r == SyntaxRole::Transparent
                 && k != "short_echo_statement"
                 && !in_words(EXPR_STMT, k)
-                && !(in_words(STMT_WRAP, k) && leading_kw(cx, n).is_some())
+                && !(in_words(STMT_WRAP, k)
+                    && (leading_kw(cx, n).is_some() || is_labeled_stmt_wrap(cx, n)))
                 && !(k == "and_or" && cx.lang == "bash" && cx.ne(n).len() > 1));
         if descend {
             work.extend(rev(cx.ne(n)));
@@ -279,13 +281,13 @@ fn walk_scope(cx: Ctx<'_>, root: N<'_, '_>, sc: &mut Scope<'_>) {
                 Scope::Top(f) if k == "impl_item" => rust_impl(c, n, f),
                 Scope::Top(f) => {
                     let mut nested = Vec::new();
-                    let cls = class_decl(c, n, a, &mut nested);
+                    let cls = class_decl(c, n, a, m, &mut nested);
                     f.classes.push(cls);
                     f.classes.extend(nested);
                 }
                 Scope::Block(b) => {
                     let mut nested = Vec::new();
-                    let cls = class_decl(c, n, a, &mut nested);
+                    let cls = class_decl(c, n, a, m, &mut nested);
                     for m in cls.methods {
                         b.push(HirStmt::LocalFn(m));
                     }
@@ -296,13 +298,15 @@ fn walk_scope(cx: Ctx<'_>, root: N<'_, '_>, sc: &mut Scope<'_>) {
                     }
                 }
                 Scope::Class(_, _, _, nested) => {
-                    let cls = class_decl(c, n, a, nested);
+                    let cls = class_decl(c, n, a, m, nested);
                     nested.push(cls);
                 }
             },
             SyntaxRole::VarDecl => match sc {
                 Scope::Top(f) => f.top_stmts.extend(var_decl(c, n, &m, Some(&mut f.consts))),
-                Scope::Class(_, flds, _, _) => add_fields(var_decl(c, n, &m, None), flds),
+                Scope::Class(_, flds, _, _) => {
+                    add_fields(var_decl(c, n, &m, None), &m, cx.lang, flds)
+                }
                 Scope::Block(b) => b.extend(var_decl(c, n, &m, None)),
             },
             _ => {
@@ -397,7 +401,7 @@ fn cls_mem(
             {
                 meths.push(fn_decl(cx, n, Some(cls), a, m));
             } else {
-                add_fields(var_decl(cx, n, &m, None), flds);
+                add_fields(var_decl(cx, n, &m, None), &m, cx.lang, flds);
             }
             true
         }
@@ -428,7 +432,12 @@ fn cls_mem(
                     .iter()
                     .find(|c| cx.role(**c) == SyntaxRole::TypeNode)
                     .map(|c| cx.trim(*c).into());
-                flds.push(field_new(cx.trim(*nm).into(), ty, None, false, cx.span(n)));
+                let name = cx.trim(*nm).to_string();
+                let mut f = field_new(name.clone(), ty, None, false, cx.span(n));
+                let (vis, is_static, _, _) = extract_decl_flags(cx.lang, &name, true, mods);
+                f.visibility = vis;
+                f.is_static = is_static;
+                flds.push(f);
             }
             anns.clear();
             mods.clear();
@@ -481,6 +490,14 @@ fn block(cx: Ctx<'_>, n: N<'_, '_>) -> Vec<HirStmt> {
     out
 }
 
+fn is_labeled_stmt_wrap(cx: Ctx<'_>, n: N<'_, '_>) -> bool {
+    let ks = cx.ne(n);
+    ks.len() >= 2
+        && cx.trim(ks[1]) == ":"
+        && is_ident_text(cx.trim(ks[0]))
+        && !in_words("default case", cx.trim(ks[0]))
+}
+
 fn leading_kw<'a>(cx: Ctx<'a>, n: N<'_, '_>) -> Option<&'a str> {
     let ks = cx.ne(n);
     let first = cx.trim(*ks.first()?);
@@ -489,6 +506,12 @@ fn leading_kw<'a>(cx: Ctx<'a>, n: N<'_, '_>) -> Option<&'a str> {
         && cx.trim(second) == "using"
     {
         return Some("using");
+    }
+    if first == "async"
+        && let Some(&second) = ks.get(1)
+        && cx.trim(second) == "with"
+    {
+        return Some("with");
     }
     in_words(STMT_KW, first).then_some(first)
 }
@@ -516,11 +539,36 @@ fn stmt(cx: Ctx<'_>, n: N<'_, '_>) -> Vec<HirStmt> {
             "echo" | "<?=" | "assert" | "print" | "exec" => {
                 return vec![kw_call(c, n, if w == "<?=" { "echo" } else { w })];
             }
-            "defer" | "go" | "yield" => {
+            "defer" => {
+                let body = cx
+                    .first_not(n, "defer ;")
+                    .map(|x| stmt(c, x))
+                    .unwrap_or_default();
+                return vec![HirStmt::Defer { body, span: sp }];
+            }
+            "go" => {
                 return cx
-                    .first_not(n, "defer go yield ;")
+                    .first_not(n, "go ;")
+                    .map(|x| {
+                        vec![HirStmt::Spawn {
+                            expr: expr(c, x),
+                            span: sp,
+                        }]
+                    })
+                    .unwrap_or_default();
+            }
+            "yield" => {
+                return cx
+                    .first_not(n, "yield ;")
                     .map(|x| vec![expr_stmt(expr(c, x))])
                     .unwrap_or_default();
+            }
+            "goto" => {
+                let label = cx
+                    .first_not(n, "goto ;")
+                    .map(|x| cx.trim(x).trim_end_matches(';').trim().into())
+                    .unwrap_or_default();
+                return vec![HirStmt::Goto { label, span: sp }];
             }
             "pass" | "del" | "global" | "nonlocal" | "import" | "from" => return Vec::new(),
             _ => {}
@@ -529,12 +577,15 @@ fn stmt(cx: Ctx<'_>, n: N<'_, '_>) -> Vec<HirStmt> {
     let role = match kw {
         Some("if") => SyntaxRole::If,
         Some("for" | "foreach" | "while" | "do") => SyntaxRole::Loop,
-        Some("try" | "with" | "using" | "lock" | "fixed") => SyntaxRole::Try,
+        Some("try") => SyntaxRole::Try,
+        Some("with" | "using" | "lock" | "synchronized" | "fixed") => SyntaxRole::ScopedResource,
         Some("switch" | "match") => SyntaxRole::Switch,
         Some("return") => SyntaxRole::Return,
         Some("throw" | "raise") => SyntaxRole::Throw,
         Some("break") => SyntaxRole::Break,
         Some("continue") => SyntaxRole::Continue,
+        Some("goto") => SyntaxRole::Goto,
+        _ if in_words(STMT_WRAP, k) && is_labeled_stmt_wrap(cx, n) => SyntaxRole::Label,
         _ => cx.role(n),
     };
     match role {
@@ -543,6 +594,56 @@ fn stmt(cx: Ctx<'_>, n: N<'_, '_>) -> Vec<HirStmt> {
         SyntaxRole::Switch => vec![switch_stmt(c, n)],
         SyntaxRole::Loop => vec![loop_stmt(c, n)],
         SyntaxRole::Try => vec![try_stmt(c, n)],
+        SyntaxRole::ScopedResource => vec![scoped_resource_stmt(c, n)],
+        SyntaxRole::Defer => {
+            let body = cx
+                .first_not(n, "defer ;")
+                .map(|x| stmt(c, x))
+                .unwrap_or_default();
+            vec![HirStmt::Defer { body, span: sp }]
+        }
+        SyntaxRole::Spawn => cx
+            .first_not(n, "go ;")
+            .map(|x| {
+                vec![HirStmt::Spawn {
+                    expr: expr(c, x),
+                    span: sp,
+                }]
+            })
+            .unwrap_or_default(),
+        SyntaxRole::Goto => {
+            let label = cx
+                .first_not(n, "goto ;")
+                .map(|x| cx.trim(x).trim_end_matches(';').trim().into())
+                .unwrap_or_default();
+            vec![HirStmt::Goto { label, span: sp }]
+        }
+        SyntaxRole::Label => {
+            let ks = cx.ne(n);
+            if let Some(col) = cx.pos(&ks, ":") {
+                let name = ks
+                    .get(col.saturating_sub(1))
+                    .map(|x| cx.trim(*x).into())
+                    .unwrap_or_default();
+                let attached = ks.get(col + 1).and_then(|&inn| {
+                    let mut ss = stmt(c, inn);
+                    match ss.len() {
+                        0 => None,
+                        1 => Some(Box::new(ss.remove(0))),
+                        _ => Some(Box::new(HirStmt::Block {
+                            stmts: ss,
+                            span: cx.span(inn),
+                        })),
+                    }
+                });
+                return vec![HirStmt::Label {
+                    name,
+                    stmt: attached,
+                    span: sp,
+                }];
+            }
+            vec![]
+        }
         SyntaxRole::Return | SyntaxRole::Throw => {
             let value = cx
                 .first_not(n, "return co_return throw raise ;")
@@ -577,18 +678,6 @@ fn stmt(cx: Ctx<'_>, n: N<'_, '_>) -> Vec<HirStmt> {
         SyntaxRole::Transparent => {
             if k == "short_echo_statement" {
                 return vec![kw_call(c, n, "echo")];
-            }
-            if matches!(k, "defer_statement" | "go_statement") {
-                return cx
-                    .first_not(n, "defer go ;")
-                    .map(|x| vec![expr_stmt(expr(c, x))])
-                    .unwrap_or_default();
-            }
-            if matches!(k, "labeled_statement" | "unmatched_labeled_statement") {
-                let ks = cx.ne(n);
-                if let Some(&inn) = cx.pos(&ks, ":").and_then(|i| ks.get(i + 1)) {
-                    return stmt(c, inn);
-                }
             }
             let u = cx.unwrap(n);
             if in_words(EXPR_STMT, k) {
@@ -646,7 +735,9 @@ fn anns_mods(cx: Ctx<'_>, n: N<'_, '_>, anns: &mut Vec<String>, mods: &mut Vec<S
                     anns.push(format!("[{}]", p.trim()));
                 }
             }
-        } else if in_words(MODS, t) && c.children().next().is_none() {
+        } else if (matches!(k, "pub_visibility" | "visibility") && t.starts_with("pub("))
+            || (in_words(MODS, t) && c.children().next().is_none())
+        {
             mods.push(t.into());
         } else {
             st.extend(rev(cx.ne(c)));
@@ -698,7 +789,12 @@ fn fn_decl(
                 anns_mods(cx, x, &mut anns, &mut mods);
                 is_async |= mods.iter().any(|m| m == "async");
             }
-            (_, "async", _) => is_async = true,
+            (_, m, _) if !saw_p && in_words(MODS, m) && x.children().next().is_none() => {
+                if m == "async" {
+                    is_async = true;
+                }
+                mods.push(m.into());
+            }
             (_, "->" | ":", _) if saw_p && body.is_empty() => exp_ret = true,
             (_, _, SyntaxRole::ParamList) if !saw_p => {
                 params = params_list(c, x);
@@ -716,7 +812,20 @@ fn fn_decl(
                 ret_ty = Some(t.into());
                 exp_ret = false;
             }
-            (_, _, SyntaxRole::TypeNode) if !saw_p => prev_ty = Some(t.into()),
+            (_, _, SyntaxRole::TypeNode) if !saw_p => {
+                let mut parts = Vec::new();
+                for w in t.split_whitespace() {
+                    if matches!(w, "static" | "extern" | "inline" | "virtual" | "constexpr") {
+                        mods.push(w.into());
+                    } else {
+                        parts.push(w);
+                    }
+                }
+                let cleaned = parts.join(" ");
+                if !cleaned.is_empty() {
+                    prev_ty = Some(cleaned);
+                }
+            }
             _ if !saw_p && !in_words(FN_SKIP_KW, t) => {
                 let clean = t.rsplit("::").next().unwrap_or(t).trim();
                 if is_ident_text(clean) {
@@ -734,9 +843,15 @@ fn fn_decl(
     }
     is_ctor |= matches!(name.as_str(), "constructor" | "__init__" | "__construct")
         || recv.as_deref() == Some(name.as_str());
+    let (vis, is_static, is_extern, is_exported) =
+        extract_decl_flags(cx.lang, &name, recv.is_some(), &mods);
     let mut f = fn_new(name, recv.as_deref(), sp);
     f.params = params;
     f.return_ty = ret_ty.or_else(|| (!is_ctor).then_some(prev_ty).flatten());
+    f.visibility = vis;
+    f.is_static = is_static;
+    f.is_extern = is_extern;
+    f.is_exported = is_exported;
     f.is_constructor = is_ctor;
     f.is_async = is_async;
     f.is_test = is_test_fn(cx.lang, &anns, &f.params);
@@ -764,16 +879,117 @@ fn param(cx: Ctx<'_>, n: N<'_, '_>) -> Option<HirParam> {
         return None;
     }
     if matches!(t, "self" | "&self" | "&mut self" | "mut self") {
-        return Some(param_new("self".into(), None, None, sp));
+        let mut p = param_new("self".into(), None, None, sp);
+        p.mode = match t {
+            "&self" => HirParamMode::ByRef,
+            "&mut self" => HirParamMode::ByMutRef,
+            _ => HirParamMode::ByValue,
+        };
+        return Some(p);
     }
-    let (mut name, mut ty, mut def, mut anns, mut eq, mut col) =
-        (String::new(), None, None, Vec::new(), false, false);
+    let (mut name, mut ty, mut def, mut anns, mut eq, mut col) = (
+        String::new(),
+        None::<String>,
+        None,
+        Vec::new(),
+        false,
+        false,
+    );
+    let (mut ptrs, mut arr, mut refs, mut is_const_p) = (0usize, String::new(), 0usize, false);
+    let (mut has_mut, mut has_ref_kw, mut has_out_kw, mut has_in_kw, mut nullable_pfx) =
+        (false, false, false, false, false);
     for x in cx.flat(cx.ne(n), PARAM_FLAT) {
         let (ck, ct, cr) = (x.kind(), cx.trim(x), cx.role(x));
-        if ct.is_empty()
-            || in_words(", ... & * ** mut ref out in params final $", ct)
-            || ck == "dollar"
+        if ct.is_empty() || in_words(", ... params final $", ct) || ck == "dollar" {
+            continue;
+        }
+        match ct {
+            "&" | "&&" => {
+                refs += 1;
+                continue;
+            }
+            "*" if cx.lang != "python" => {
+                ptrs += 1;
+                continue;
+            }
+            "**" if cx.lang != "python" => {
+                ptrs += 2;
+                continue;
+            }
+            "*" | "**" => continue,
+            "mut" => {
+                has_mut = true;
+                continue;
+            }
+            "ref" => {
+                has_ref_kw = true;
+                continue;
+            }
+            "out" => {
+                has_out_kw = true;
+                continue;
+            }
+            "in" => {
+                has_in_kw = true;
+                continue;
+            }
+            "const" => {
+                is_const_p = true;
+                continue;
+            }
+            "?" if ty.is_none() => {
+                nullable_pfx = true;
+                continue;
+            }
+            _ => {}
+        }
+        if matches!(ck, "pointer_indirection" | "pointer_qualifier_list") {
+            ptrs += ct.bytes().filter(|&b| b == b'*').count();
+            if ct.contains('&') {
+                refs += 1;
+            }
+            continue;
+        }
+        if matches!(
+            ck,
+            "optional_array_declarator"
+                | "unresolved_array_declarator"
+                | "parameter_array_declarator"
+                | "nonempty_parameter_array_declarator"
+                | "array_declarator"
+        ) && ct.starts_with('[')
         {
+            arr.push_str(&ct.replace(' ', ""));
+            continue;
+        }
+        if matches!(
+            ck,
+            "ordinary_declarator"
+                | "ordinary_function_pointer_declarator"
+                | "function_pointer_declarator"
+        ) {
+            let mut st = vec![x];
+            while let Some(y) = st.pop() {
+                let (xk, xt) = (y.kind(), cx.trim(y));
+                if matches!(xk, "prototype_parameters" | "parameter_list") {
+                    continue;
+                }
+                if matches!(xk, "pointer_indirection" | "pointer_qualifier_list") || xt == "*" {
+                    ptrs += xt.bytes().filter(|&b| b == b'*').count();
+                } else if matches!(xt, "&" | "&&") {
+                    refs += 1;
+                } else if matches!(
+                    xk,
+                    "optional_array_declarator" | "unresolved_array_declarator"
+                ) && xt.starts_with('[')
+                {
+                    arr.push_str(&xt.replace(' ', ""));
+                } else if name.is_empty() && in_words(ID_K, xk) {
+                    name = norm_id(cx.lang, xt);
+                } else {
+                    st.extend(rev(cx.ne(y)));
+                }
+            }
             continue;
         }
         match (ct, cr) {
@@ -813,8 +1029,62 @@ fn param(cx: Ctx<'_>, n: N<'_, '_>) -> Option<HirParam> {
                 .trim_start_matches(['*', '&']),
         );
     }
+    if nullable_pfx
+        && let Some(ref mut ts) = ty
+        && !ts.starts_with('?')
+    {
+        ts.insert(0, '?');
+    }
+    if matches!(cx.lang, "c" | "cpp")
+        && let Some(ref mut ts) = ty
+    {
+        if is_const_p && !ts.starts_with("const ") {
+            *ts = format!("const {ts}");
+        }
+        if ptrs > 0 && !ts.contains('*') {
+            ts.push_str(&"*".repeat(ptrs));
+        }
+        if !arr.is_empty() && !ts.contains('[') {
+            ts.push_str(&arr);
+        }
+        if refs > 0 && !ts.contains('&') {
+            ts.push('&');
+        }
+    }
+    let ty_ref = ty.as_deref().unwrap_or("");
+    let mode = if has_out_kw {
+        HirParamMode::Out
+    } else if has_ref_kw {
+        HirParamMode::ByMutRef
+    } else if has_in_kw {
+        HirParamMode::ByRef
+    } else if cx.lang == "rust" {
+        let t_trim = ty_ref.trim_start();
+        if t_trim.starts_with("&mut ") || (t_trim.starts_with('&') && t_trim.contains(" mut ")) {
+            HirParamMode::ByMutRef
+        } else if t_trim.starts_with('&') {
+            HirParamMode::ByRef
+        } else if refs > 0 && has_mut {
+            HirParamMode::ByMutRef
+        } else if refs > 0 {
+            HirParamMode::ByRef
+        } else {
+            HirParamMode::ByValue
+        }
+    } else if cx.is_php() && refs > 0 {
+        HirParamMode::ByMutRef
+    } else if matches!(cx.lang, "c" | "cpp") && (refs > 0 || ty_ref.ends_with('&')) {
+        if is_const_p || ty_ref.starts_with("const ") {
+            HirParamMode::ByRef
+        } else {
+            HirParamMode::ByMutRef
+        }
+    } else {
+        HirParamMode::ByValue
+    };
     (!name.is_empty()).then(|| {
         let mut p = param_new(name, ty, def, sp);
+        p.mode = mode;
         p.annotations = anns;
         p
     })
@@ -824,6 +1094,7 @@ fn class_decl(
     cx: Ctx<'_>,
     n: N<'_, '_>,
     mut anns: Vec<String>,
+    mut mods: Vec<String>,
     nested_out: &mut Vec<HirClass>,
 ) -> HirClass {
     let (sp, c, root) = (
@@ -842,7 +1113,7 @@ fn class_decl(
     for x in cx.ne(root) {
         let (k, t, r) = (x.kind(), cx.trim(x), cx.role(x));
         match r {
-            SyntaxRole::Decorator => anns_mods(cx, x, &mut anns, &mut Vec::new()),
+            SyntaxRole::Decorator => anns_mods(cx, x, &mut anns, &mut mods),
             SyntaxRole::ParamList => {
                 for p in params_list(c, x) {
                     flds.push(field_new(p.name, p.ty, p.default, true, p.span));
@@ -879,6 +1150,7 @@ fn class_decl(
                 }
             }
             _ if matches!(t, "extends" | "implements" | ":") => after_base = true,
+            _ if in_words(MODS, t) && x.children().next().is_none() => mods.push(t.into()),
             _ if name.is_empty() && !in_words(CLS_SKIP_KW, t) && is_ident_text(t) => {
                 name = t.into()
             }
@@ -892,7 +1164,11 @@ fn class_decl(
             &mut Scope::Class(&name, &mut flds, &mut meths, nested_out),
         );
     }
-    class_new(name, bases, anns, flds, meths, sp)
+    let (vis, _, _, is_exported) = extract_decl_flags(cx.lang, &name, false, &mods);
+    let mut cls = class_new(name, bases, anns, flds, meths, sp);
+    cls.visibility = vis;
+    cls.is_exported = is_exported;
+    cls
 }
 
 fn var_decl(
@@ -910,7 +1186,7 @@ fn var_decl(
             && let Some(v) = kids
                 .iter()
                 .find(|x| x.kind() == "preprocessor_replacement")
-                .and_then(|x| parse_literal(cx.lang, cx.trim(*x)))
+                .and_then(|x| parse_const_macro(cx.lang, cx.trim(*x)))
         {
             out.push((cx.trim(*id).into(), v));
         }
@@ -956,6 +1232,8 @@ fn var_decl(
         };
         return vec![var_stmt(target, None, init, false, sp)];
     }
+    let has_using_decl = cx.lang == "csharp" && kids.iter().take(2).any(|x| cx.trim(*x) == "using");
+    let is_async_using = has_using_decl && kids.first().is_some_and(|x| cx.trim(*x) == "await");
     let mut is_c = matches!(k, "const_declaration" | "const_item" | "static_item")
         || outer_mods
             .iter()
@@ -993,6 +1271,15 @@ fn var_decl(
                 out.push((nm.clone(), value.clone()));
             }
         }
+    }
+    if has_using_decl && !stmts.is_empty() {
+        return vec![HirStmt::ScopedResource {
+            kind: ResourceScopeKind::Using,
+            resources: stmts,
+            body: Vec::new(),
+            is_async: is_async_using,
+            span: sp,
+        }];
     }
     stmts
 }
@@ -1453,16 +1740,47 @@ fn loop_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
                     }
                 }
             }
-            init = ps
-                .first()
-                .and_then(|v| v.first())
-                .and_then(|&p| stmt(c, p).into_iter().next())
-                .map(Box::new);
+            init = ps.first().and_then(|v| {
+                let mut ss: Vec<HirStmt> = v
+                    .iter()
+                    .filter(|x| cx.trim(**x) != ",")
+                    .flat_map(|&p| stmt(c, p))
+                    .collect();
+                match ss.len() {
+                    0 => None,
+                    1 => Some(Box::new(ss.remove(0))),
+                    _ => {
+                        let bsp = ss.first().unwrap().span().merge(ss.last().unwrap().span());
+                        Some(Box::new(HirStmt::Block {
+                            stmts: ss,
+                            span: bsp,
+                        }))
+                    }
+                }
+            });
             cond = ps.get(1).and_then(|v| v.first()).map(|&p| expr(c, p));
-            upd = ps
-                .get(2)
-                .and_then(|v| v.first())
-                .map(|&p| Box::new(assign_or_expr(expr(c, p))));
+            upd = ps.get(2).and_then(|v| {
+                let mut exs: Vec<HirExpr> = v
+                    .iter()
+                    .filter(|x| cx.trim(**x) != ",")
+                    .map(|&p| expr(c, p))
+                    .collect();
+                match exs.len() {
+                    0 => None,
+                    1 => Some(Box::new(assign_or_expr(exs.remove(0)))),
+                    _ => {
+                        let usp = exs
+                            .first()
+                            .unwrap()
+                            .span()
+                            .merge(exs.last().unwrap().span());
+                        Some(Box::new(expr_stmt(HirExpr::Comma {
+                            exprs: exs,
+                            span: usp,
+                        })))
+                    }
+                }
+            });
         }
     }
     HirStmt::Loop {
@@ -1478,9 +1796,10 @@ fn loop_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
 }
 
 fn try_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
-    let (sp, c, mut body, mut catches, mut fin, mut in_fin) = (
+    let (sp, c, mut resources, mut body, mut catches, mut fin, mut in_fin) = (
         cx.span(n),
         cx.dn(),
+        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -1489,29 +1808,16 @@ fn try_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
     for x in cx.flat(cx.ne(n), TRY_FLAT) {
         let (k, t, r) = (x.kind(), cx.trim(x), cx.role(x));
         match (k, t, r) {
-            (_, s, _) if in_words("try with using await lock fixed : ( )", s) => {}
+            (_, s, _) if in_words("try : ( )", s) => {}
             (_, "finally", _) => in_fin = true,
-            ("with_item" | "resource" | "using_resource" | "fixed_resource", _, _) => {
+            ("resource", _, _) => {
                 let wk = cx.ne(x);
-                if let Some(i) = cx.pos(&wk, "as")
-                    && i > 0
-                    && let Some(&tg) = wk.get(i + 1)
-                {
-                    body.push(var_stmt(
-                        binding_target(cx, tg),
-                        None,
-                        Some(expr(c, wk[0])),
-                        false,
-                        cx.span(x),
-                    ));
-                } else if matches!(k, "using_resource" | "fixed_resource")
-                    && wk.iter().any(|y| {
-                        cx.role(*y) == SyntaxRole::VarDeclarator || in_words(VAR_FLAT, y.kind())
-                    })
-                {
-                    body.extend(var_decl(c, x, &[], None));
+                if wk.iter().any(|y| {
+                    cx.role(*y) == SyntaxRole::VarDeclarator || in_words(VAR_FLAT, y.kind())
+                }) {
+                    resources.extend(var_decl(c, x, &[], None));
                 } else {
-                    body.extend(stmt(c, x));
+                    resources.extend(stmt(c, x));
                 }
             }
             (_, _, SyntaxRole::Catch) => {
@@ -1562,9 +1868,75 @@ fn try_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
         }
     }
     HirStmt::Try {
+        resources,
         body,
         catches,
         finally: fin,
+        span: sp,
+    }
+}
+
+fn scoped_resource_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
+    let (sp, c, mut resources, mut body) = (cx.span(n), cx.dn(), Vec::new(), Vec::new());
+    let flat_kids = cx.flat(cx.ne(n), TRY_FLAT);
+    let mut is_async = false;
+    let mut kind = match n.kind() {
+        "with_statement" => ResourceScopeKind::With,
+        "using_statement" => ResourceScopeKind::Using,
+        "lock_statement" | "synchronized_statement" => ResourceScopeKind::Lock,
+        "fixed_statement" => ResourceScopeKind::Fixed,
+        _ => ResourceScopeKind::Using,
+    };
+    let mut saw_resource_expr = false;
+    for x in flat_kids {
+        let (k, t, r) = (x.kind(), cx.trim(x), cx.role(x));
+        match (k, t, r) {
+            (_, "async" | "await", _) => is_async = true,
+            (_, "with", _) => kind = ResourceScopeKind::With,
+            (_, "using", _) => kind = ResourceScopeKind::Using,
+            (_, "lock" | "synchronized", _) => kind = ResourceScopeKind::Lock,
+            (_, "fixed", _) => kind = ResourceScopeKind::Fixed,
+            (_, s, _) if in_words(": ( ) ; ,", s) => {}
+            ("with_item" | "resource" | "using_resource" | "fixed_resource", _, _) => {
+                saw_resource_expr = true;
+                let wk = cx.ne(x);
+                if let Some(i) = cx.pos(&wk, "as")
+                    && i > 0
+                    && let Some(&tg) = wk.get(i + 1)
+                {
+                    resources.push(var_stmt(
+                        binding_target(cx, tg),
+                        None,
+                        Some(expr(c, wk[0])),
+                        false,
+                        cx.span(x),
+                    ));
+                } else if matches!(k, "using_resource" | "fixed_resource")
+                    && wk.iter().any(|y| {
+                        cx.role(*y) == SyntaxRole::VarDeclarator || in_words(VAR_FLAT, y.kind())
+                    })
+                {
+                    resources.extend(var_decl(c, x, &[], None));
+                } else {
+                    resources.extend(stmt(c, x));
+                }
+            }
+            (_, _, SyntaxRole::Block) => body.extend(block(c, x)),
+            (_, _, SyntaxRole::ScopedResource) => body.push(scoped_resource_stmt(c, x)),
+            _ if in_words(STMT_WRAP, k) => body.extend(stmt(c, x)),
+            _ if !saw_resource_expr && body.is_empty() => {
+                saw_resource_expr = true;
+                resources.push(expr_stmt(expr(c, x)));
+            }
+            _ if in_words(EXPR_STMT, k) => body.extend(stmt(c, x)),
+            _ => {}
+        }
+    }
+    HirStmt::ScopedResource {
+        kind,
+        resources,
+        body,
+        is_async,
         span: sp,
     }
 }
@@ -1746,22 +2118,96 @@ fn compound_expr(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
     if ks.len() == 2 && k0 == "$" {
         return id_e(norm_id(cx.lang, &format!("${}", cx.trim(ks[1]))), sp);
     }
-    if matches!(n.kind(), "sizeof_expression" | "delete_expression")
-        || matches!(k0, "sizeof" | "delete")
-    {
-        let nm = if n.kind() == "sizeof_expression" || k0 == "sizeof" {
-            "sizeof"
-        } else if ks.iter().any(|x| cx.trim(*x) == "[") {
-            "delete[]"
-        } else {
-            "delete"
-        };
-        let args = ks[1..]
-            .iter()
-            .filter(|x| !in_words("( ) [ ]", cx.trim(**x)))
-            .map(|x| pos_arg(expr(c, *x)))
+    if n.kind() == "comma_expression" {
+        let exprs: Vec<HirExpr> = cx
+            .flat(ks, "comma_expression")
+            .into_iter()
+            .filter(|x| cx.trim(*x) != ",")
+            .map(|x| expr(c, x))
             .collect();
-        return call_e(id_e(nm, sp), args, false, false, sp);
+        return match exprs.len() {
+            0 => lit_e(HirLiteral::Null, sp),
+            1 => exprs.into_iter().next().unwrap(),
+            _ => HirExpr::Comma { exprs, span: sp },
+        };
+    }
+    if n.kind() == "full_range_expression" || text == ".." {
+        return HirExpr::Range {
+            start: None,
+            end: None,
+            inclusive: false,
+            span: sp,
+        };
+    }
+    if let Some(rp) = ks.iter().position(|x| matches!(cx.trim(*x), ".." | "..=")) {
+        let inclusive = cx.trim(ks[rp]) == "..=";
+        let start = (rp > 0).then(|| Box::new(expr(c, ks[rp - 1])));
+        let end = ks.get(rp + 1).map(|x| Box::new(expr(c, *x)));
+        return HirExpr::Range {
+            start,
+            end,
+            inclusive,
+            span: sp,
+        };
+    }
+    if n.kind() == "sizeof_expression"
+        || matches!(
+            k0,
+            "sizeof" | "alignof" | "_Alignof" | "__alignof" | "__alignof__"
+        )
+    {
+        let is_alignof = matches!(k0, "alignof" | "_Alignof" | "__alignof" | "__alignof__");
+        let inner: Vec<_> = ks[1..]
+            .iter()
+            .copied()
+            .filter(|x| !in_words("( )", cx.trim(*x)))
+            .collect();
+        let has_type_node = inner.iter().any(|x| {
+            cx.role(*x) == SyntaxRole::TypeNode
+                || matches!(
+                    x.kind(),
+                    "type_name"
+                        | "pointer_indirection"
+                        | "pointer_qualifier_list"
+                        | "struct_specifier"
+                        | "union_specifier"
+                        | "enum_specifier"
+                )
+        });
+        let joined = inner
+            .iter()
+            .map(|x| cx.trim(*x))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let operand = if has_type_node
+            || inner.len() > 1
+            || crate::types::classify_type(cx.lang, &joined) != crate::types::HirTypeKind::Named
+        {
+            SizeOfOperand::Type(joined)
+        } else if let Some(&only) = inner.first() {
+            SizeOfOperand::Expr(Box::new(expr(c, only)))
+        } else {
+            SizeOfOperand::Type(String::new())
+        };
+        return HirExpr::SizeOf {
+            operand,
+            is_alignof,
+            span: sp,
+        };
+    }
+    if n.kind() == "delete_expression" || k0 == "delete" {
+        let is_array = ks.iter().any(|x| cx.trim(*x) == "[");
+        let target = ks[1..]
+            .iter()
+            .copied()
+            .find(|x| !in_words("delete :: [ ] ( )", cx.trim(*x)))
+            .map(|x| expr(c, x))
+            .unwrap_or_else(|| lit_e(HirLiteral::Null, sp));
+        return HirExpr::Delete {
+            expr: Box::new(target),
+            is_array,
+            span: sp,
+        };
     }
     if cx.lang == "rust" && ks.len() >= 3 && cx.trim(ks[1]) == "!" {
         let mut callee = expr(c, ks[0]);
@@ -1842,7 +2288,12 @@ fn compound_expr(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
                     .collect();
             return HirExpr::List { elements, span: sp };
         }
-        ("await", _) if ks.len() >= 2 => return expr(c, ks[1]),
+        ("await", _) if ks.len() >= 2 => {
+            return HirExpr::Await {
+                expr: Box::new(expr(c, ks[1])),
+                span: sp,
+            };
+        }
         ("new", _) => return new_expr(c, n),
         _ => {}
     }
@@ -1881,7 +2332,13 @@ fn compound_expr(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
                         span: sp,
                     };
                 }
-                "await" | "co_await" | "yield" | "clone" => return expr(c, last),
+                "await" | "co_await" => {
+                    return HirExpr::Await {
+                        expr: Box::new(expr(c, last)),
+                        span: sp,
+                    };
+                }
+                "yield" | "clone" => return expr(c, last),
                 "@" if cx.is_php() => return expr(c, last),
                 "typeof" => {
                     return call_e(
@@ -2177,6 +2634,13 @@ fn postfix(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
                         acc = cast_e(acc, cx.trim(ks[i + 2]).into(), sp);
                         opt = false;
                         i += 4;
+                    } else if cx.lang == "rust" && ct == "." && cx.trim(r) == "await" {
+                        acc = HirExpr::Await {
+                            expr: Box::new(acc),
+                            span: sp,
+                        };
+                        opt = false;
+                        i += 2;
                     } else {
                         acc = fld_e(acc, cx.trim(r).trim_start_matches('$').into(), opt, sp);
                         opt = false;
@@ -2207,12 +2671,43 @@ fn postfix(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
             }
             (_, "[", _) => {
                 let cl = match_delim(cx, &ks, i, "[", "]");
-                let ix = if cl > i + 1 {
-                    expr(c, ks[i + 1])
+                let inner = if cl > i + 1 { &ks[i + 1..cl] } else { &[] };
+                let slice_tokens: Option<Vec<N<'_, '_>>> =
+                    if inner.iter().any(|x| cx.trim(*x) == ":") {
+                        Some(inner.to_vec())
+                    } else if inner.len() == 1 {
+                        let u = cx.unwrap(inner[0]);
+                        (u.kind() == "slice_expression").then(|| cx.ne(u))
+                    } else {
+                        None
+                    };
+                if let Some(stoks) = slice_tokens {
+                    let mut segs: Vec<Vec<N<'_, '_>>> = vec![Vec::new()];
+                    for tok in stoks {
+                        if cx.trim(tok) == ":" {
+                            segs.push(Vec::new());
+                        } else {
+                            segs.last_mut().unwrap().push(tok);
+                        }
+                    }
+                    let lower_seg = |seg: Option<&Vec<N<'_, '_>>>| -> Option<Box<HirExpr>> {
+                        seg.and_then(|v| v.first()).map(|&n| Box::new(expr(c, n)))
+                    };
+                    acc = HirExpr::Slice {
+                        base: Box::new(acc),
+                        start: lower_seg(segs.first()),
+                        end: lower_seg(segs.get(1)),
+                        step: lower_seg(segs.get(2)),
+                        span: sp,
+                    };
                 } else {
-                    lit_e(HirLiteral::Null, sp)
-                };
-                acc = idx_e(acc, ix, opt, sp);
+                    let ix = if let Some(&first) = inner.first() {
+                        expr(c, first)
+                    } else {
+                        lit_e(HirLiteral::Null, sp)
+                    };
+                    acc = idx_e(acc, ix, opt, sp);
+                }
                 opt = false;
                 i = cl + 1;
             }
@@ -2732,7 +3227,7 @@ fn id_or_wild(s: String) -> HirTarget {
     }
 }
 
-fn add_fields(stmts: Vec<HirStmt>, out: &mut Vec<HirField>) {
+fn add_fields(stmts: Vec<HirStmt>, mods: &[String], lang: &str, out: &mut Vec<HirField>) {
     for s in stmts {
         if let HirStmt::VarDecl {
             target: HirTarget::Ident(n),
@@ -2742,9 +3237,131 @@ fn add_fields(stmts: Vec<HirStmt>, out: &mut Vec<HirField>) {
             span,
         } = s
         {
-            out.push(field_new(n, ty, init, is_const, span));
+            let (vis, is_static, _, _) = extract_decl_flags(lang, &n, true, mods);
+            let mut f = field_new(n, ty, init, is_const, span);
+            f.visibility = vis;
+            f.is_static = is_static;
+            out.push(f);
         }
     }
+}
+
+pub(crate) fn extract_decl_flags(
+    lang: &str,
+    name: &str,
+    is_member: bool,
+    mods: &[String],
+) -> (HirVisibility, bool, bool, bool) {
+    let mut vis = HirVisibility::Default;
+    let mut is_static = false;
+    let mut is_extern = false;
+    let mut is_exported = false;
+    for m in mods {
+        match m.as_str() {
+            "public" | "open" => {
+                vis = HirVisibility::Public;
+                is_exported = true;
+            }
+            "pub" => {
+                vis = HirVisibility::Public;
+                is_exported = true;
+            }
+            s if s.starts_with("pub(") => {
+                vis = HirVisibility::Internal;
+            }
+            "protected" => vis = HirVisibility::Protected,
+            "internal" | "fileprivate" => vis = HirVisibility::Internal,
+            "private" => vis = HirVisibility::Private,
+            "static" => is_static = true,
+            "extern" => is_extern = true,
+            "export" => {
+                is_exported = true;
+                if vis == HirVisibility::Default {
+                    vis = HirVisibility::Public;
+                }
+            }
+            _ => {}
+        }
+    }
+    if lang == "go" && !is_member && !name.is_empty() && vis == HirVisibility::Default {
+        if name.chars().next().is_some_and(char::is_uppercase) {
+            vis = HirVisibility::Public;
+            is_exported = true;
+        } else {
+            vis = HirVisibility::Internal;
+        }
+    }
+    if matches!(lang, "c" | "cpp") && !is_member && is_static && vis == HirVisibility::Default {
+        vis = HirVisibility::Private;
+    }
+    (vis, is_static, is_extern, is_exported)
+}
+
+fn parse_const_macro(lang: &str, raw: &str) -> Option<HirLiteral> {
+    let mut s = raw.trim();
+    // Strip outer balanced parentheses: `#define MAX_BUF (64)`
+    while s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        let mut depth = 0i32;
+        let mut balanced = true;
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if balanced && depth == 0 {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    if let Some(lit) = parse_literal(lang, s) {
+        return Some(lit);
+    }
+    // Negative integer literal `#define ERR (-1)`
+    if let Some(rest) = s.strip_prefix('-')
+        && let Some(v) = parse_int_lit(rest.trim())
+    {
+        return v.checked_neg().map(HirLiteral::Int);
+    }
+    // Simple constant integer binary expression (`1 << 10`, `4 * 1024`, `1024 + 64`, `1024 - 1`)
+    for (op, f) in [
+        (
+            "<<",
+            (|a: i64, b: i64| {
+                (0..64)
+                    .contains(&b)
+                    .then(|| a.checked_shl(b as u32))
+                    .flatten()
+            }) as fn(i64, i64) -> Option<i64>,
+        ),
+        (">>", |a, b| {
+            (0..64)
+                .contains(&b)
+                .then(|| a.checked_shr(b as u32))
+                .flatten()
+        }),
+        ("*", |a, b| a.checked_mul(b)),
+        ("+", |a, b| a.checked_add(b)),
+        ("-", |a, b| a.checked_sub(b)),
+    ] {
+        if let Some((l, r)) = s.split_once(op)
+            && let Some(HirLiteral::Int(a)) = parse_const_macro(lang, l)
+            && let Some(HirLiteral::Int(b)) = parse_const_macro(lang, r)
+            && let Some(res) = f(a, b)
+        {
+            return Some(HirLiteral::Int(res));
+        }
+    }
+    None
 }
 
 fn push_lit(parts: &mut Vec<HirTemplatePart>, s: String) {
@@ -3137,6 +3754,7 @@ pub(crate) fn param_new(
     HirParam {
         name,
         ty,
+        mode: HirParamMode::ByValue,
         annotations: Vec::new(),
         default,
         span,
@@ -3154,6 +3772,8 @@ pub(crate) fn field_new(
         ty,
         init,
         is_const,
+        visibility: HirVisibility::Default,
+        is_static: false,
         span,
     }
 }
@@ -3169,6 +3789,8 @@ pub(crate) fn class_new(
         name,
         bases,
         annotations,
+        visibility: HirVisibility::Default,
+        is_exported: false,
         fields,
         methods,
         span,
@@ -3181,6 +3803,10 @@ pub(crate) fn fn_new(name: String, cls: Option<&str>, span: Span) -> HirFn {
         params: Vec::new(),
         return_ty: None,
         annotations: Vec::new(),
+        visibility: HirVisibility::Default,
+        is_static: false,
+        is_extern: false,
+        is_exported: false,
         is_method: cls.is_some(),
         is_constructor: false,
         is_async: false,
@@ -3265,16 +3891,29 @@ mod tests {
                 | HirStmt::Assign { value: e, .. }
                 | HirStmt::Expr { expr: e, .. } => walk_expr(e, out),
                 HirStmt::Try {
+                    resources,
                     body,
                     catches,
                     finally,
                     ..
                 } => {
+                    collect_calls(resources, out);
                     collect_calls(body, out);
                     for c in catches {
                         collect_calls(&c.body, out);
                     }
                     collect_calls(finally, out);
+                }
+                HirStmt::ScopedResource {
+                    resources, body, ..
+                } => {
+                    collect_calls(resources, out);
+                    collect_calls(body, out);
+                }
+                HirStmt::Defer { body, .. } => collect_calls(body, out),
+                HirStmt::Spawn { expr, .. } => walk_expr(expr, out),
+                HirStmt::Label { stmt: Some(st), .. } => {
+                    collect_calls(std::slice::from_ref(st), out)
                 }
                 HirStmt::If {
                     cond,
@@ -3301,9 +3940,16 @@ mod tests {
                     ty,
                     ..
                 } => out.push((name.as_str(), ty.as_deref())),
-                HirStmt::Try { body, .. } | HirStmt::Block { stmts: body, .. } => {
-                    collect_vardecls(body, out)
+                HirStmt::Try {
+                    resources, body, ..
                 }
+                | HirStmt::ScopedResource {
+                    resources, body, ..
+                } => {
+                    collect_vardecls(resources, out);
+                    collect_vardecls(body, out);
+                }
+                HirStmt::Block { stmts: body, .. } => collect_vardecls(body, out),
                 HirStmt::If {
                     then_body,
                     else_body,

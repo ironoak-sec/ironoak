@@ -25,6 +25,11 @@ pub enum SyntaxRole {
     SwitchArm,
     Loop,
     Try,
+    ScopedResource,
+    Defer,
+    Spawn,
+    Label,
+    Goto,
     Catch,
     Finally,
     Return,
@@ -123,7 +128,18 @@ const ROLE_TABLES: &[(SyntaxRole, &str)] = &[
         Loop,
         "for_statement unmatched_for_statement for_expression while_statement unmatched_while_statement while_expression do_statement loop_expression until_statement",
     ),
-    (Try, "try_statement ms_try_statement with_statement"),
+    (Try, "try_statement ms_try_statement"),
+    (
+        ScopedResource,
+        "with_statement using_statement lock_statement fixed_statement synchronized_statement",
+    ),
+    (Defer, "defer_statement"),
+    (Spawn, "go_statement"),
+    (
+        Label,
+        "labeled_statement unmatched_labeled_statement label_statement",
+    ),
+    (Goto, "goto_statement"),
     (
         Catch,
         "catch_clause except_clause bare_except ms_except_clause",
@@ -194,7 +210,7 @@ const ROLE_TABLES: &[(SyntaxRole, &str)] = &[
     ),
     (
         TypeNode,
-        "type type_specifier unann_type primitive_type predefined_type class_type qualified_type pointer_type slice_type array_type map_type channel_type type_path type_arguments type_parameters generic_parameters optional_return_type return_type trailing_return_type optional_type member_type non_tuple_type type_descriptor cast_type declaration_type_specifier parameter_type_specifier declaration_specifiers",
+        "type type_specifier unann_type primitive_type predefined_type class_type qualified_type pointer_type slice_type array_type map_type channel_type type_path type_arguments type_parameters generic_parameters optional_return_type return_type trailing_return_type optional_type member_type non_tuple_type type_descriptor cast_type declaration_type_specifier parameter_type_specifier declaration_specifiers atomic_type non_class_atomic_type intersection_type",
     ),
 ];
 

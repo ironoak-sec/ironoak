@@ -3,7 +3,9 @@
 
 use ironoak_hir::unescape::{is_valid_string_literal, parse_regex_literal, unescape_string};
 use ironoak_hir::{
-    BinOp, HirExpr, HirFile, HirLiteral, HirStmt, HirTarget, HirTemplatePart, lower_to_hir,
+    BinOp, HirExpr, HirFile, HirLiteral, HirParamMode, HirStmt, HirTarget, HirTemplatePart,
+    HirTypeKind, HirVisibility, IntOverflowBehavior, ResourceScopeKind, SizeOfOperand,
+    lower_to_hir, parse_type,
 };
 
 fn parse_and_lower(lang: &'static str, source: &str) -> HirFile {
@@ -34,15 +36,34 @@ fn has_stmt(stmts: &[HirStmt], pred: &impl Fn(&HirStmt) -> bool) -> bool {
                 }
             }
             HirStmt::Try {
+                resources,
                 body,
                 catches,
                 finally,
                 ..
             } => {
-                if has_stmt(body, pred)
+                if has_stmt(resources, pred)
+                    || has_stmt(body, pred)
                     || catches.iter().any(|c| has_stmt(&c.body, pred))
                     || has_stmt(finally, pred)
                 {
+                    return true;
+                }
+            }
+            HirStmt::ScopedResource {
+                resources, body, ..
+            } => {
+                if has_stmt(resources, pred) || has_stmt(body, pred) {
+                    return true;
+                }
+            }
+            HirStmt::Defer { body, .. } => {
+                if has_stmt(body, pred) {
+                    return true;
+                }
+            }
+            HirStmt::Label { stmt: Some(st), .. } => {
+                if has_stmt(std::slice::from_ref(st), pred) {
                     return true;
                 }
             }
@@ -67,10 +88,33 @@ fn has_expr_in_expr(expr: &HirExpr, pred: &impl Fn(&HirExpr) -> bool) -> bool {
         | HirExpr::Unary { operand: base, .. }
         | HirExpr::Cast { expr: base, .. }
         | HirExpr::AddressOf { expr: base, .. }
-        | HirExpr::Deref { expr: base, .. } => has_expr_in_expr(base, pred),
+        | HirExpr::Deref { expr: base, .. }
+        | HirExpr::Delete { expr: base, .. }
+        | HirExpr::Await { expr: base, .. } => has_expr_in_expr(base, pred),
         HirExpr::Index { base, index, .. } => {
             has_expr_in_expr(base, pred) || has_expr_in_expr(index, pred)
         }
+        HirExpr::Slice {
+            base,
+            start,
+            end,
+            step,
+            ..
+        } => {
+            has_expr_in_expr(base, pred)
+                || start.as_ref().is_some_and(|e| has_expr_in_expr(e, pred))
+                || end.as_ref().is_some_and(|e| has_expr_in_expr(e, pred))
+                || step.as_ref().is_some_and(|e| has_expr_in_expr(e, pred))
+        }
+        HirExpr::Range { start, end, .. } => {
+            start.as_ref().is_some_and(|e| has_expr_in_expr(e, pred))
+                || end.as_ref().is_some_and(|e| has_expr_in_expr(e, pred))
+        }
+        HirExpr::SizeOf { operand, .. } => match operand {
+            SizeOfOperand::Expr(e) => has_expr_in_expr(e, pred),
+            SizeOfOperand::Type(_) => false,
+        },
+        HirExpr::Comma { exprs, .. } => exprs.iter().any(|e| has_expr_in_expr(e, pred)),
         HirExpr::Binary { left, right, .. } => {
             has_expr_in_expr(left, pred) || has_expr_in_expr(right, pred)
         }
@@ -142,15 +186,39 @@ fn has_expr(stmts: &[HirStmt], pred: &impl Fn(&HirExpr) -> bool) -> bool {
                 }
             }
             HirStmt::Try {
+                resources,
                 body,
                 catches,
                 finally,
                 ..
             } => {
-                if has_expr(body, pred)
+                if has_expr(resources, pred)
+                    || has_expr(body, pred)
                     || catches.iter().any(|c| has_expr(&c.body, pred))
                     || has_expr(finally, pred)
                 {
+                    return true;
+                }
+            }
+            HirStmt::ScopedResource {
+                resources, body, ..
+            } => {
+                if has_expr(resources, pred) || has_expr(body, pred) {
+                    return true;
+                }
+            }
+            HirStmt::Defer { body, .. } => {
+                if has_expr(body, pred) {
+                    return true;
+                }
+            }
+            HirStmt::Spawn { expr: e, .. } => {
+                if has_expr_in_expr(e, pred) {
+                    return true;
+                }
+            }
+            HirStmt::Label { stmt: Some(st), .. } => {
+                if has_expr(std::slice::from_ref(st), pred) {
                     return true;
                 }
             }
@@ -895,10 +963,13 @@ int copy_data(struct Node *p, const char *src) {
         e,
         HirExpr::Deref { .. }
     )));
-    assert!(has_expr(
-        &copy_fn.body,
-        &|e| matches!(e, HirExpr::Call { callee, .. } if matches!(callee.as_ref(), HirExpr::Ident { name, .. } if name == "sizeof"))
-    ));
+    assert!(has_expr(&copy_fn.body, &|e| matches!(
+        e,
+        HirExpr::SizeOf {
+            is_alignof: false,
+            ..
+        }
+    )));
     assert!(
         has_stmt(&copy_fn.body, &|s| matches!(
             s,
@@ -1304,10 +1375,48 @@ fn collect_raw_leaks_in_file(hir: &HirFile) -> Vec<String> {
             | HirExpr::Unary { operand: base, .. }
             | HirExpr::Cast { expr: base, .. }
             | HirExpr::AddressOf { expr: base, .. }
-            | HirExpr::Deref { expr: base, .. } => walk_expr(base, out),
+            | HirExpr::Deref { expr: base, .. }
+            | HirExpr::Delete { expr: base, .. }
+            | HirExpr::Await { expr: base, .. } => walk_expr(base, out),
             HirExpr::Index { base, index, .. } => {
                 walk_expr(base, out);
                 walk_expr(index, out);
+            }
+            HirExpr::Slice {
+                base,
+                start,
+                end,
+                step,
+                ..
+            } => {
+                walk_expr(base, out);
+                if let Some(s) = start {
+                    walk_expr(s, out);
+                }
+                if let Some(e) = end {
+                    walk_expr(e, out);
+                }
+                if let Some(st) = step {
+                    walk_expr(st, out);
+                }
+            }
+            HirExpr::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    walk_expr(s, out);
+                }
+                if let Some(e) = end {
+                    walk_expr(e, out);
+                }
+            }
+            HirExpr::SizeOf { operand, .. } => {
+                if let SizeOfOperand::Expr(e) = operand {
+                    walk_expr(e, out);
+                }
+            }
+            HirExpr::Comma { exprs, .. } => {
+                for ex in exprs {
+                    walk_expr(ex, out);
+                }
             }
             HirExpr::Binary { left, right, .. } => {
                 walk_expr(left, out);
@@ -1410,16 +1519,29 @@ fn collect_raw_leaks_in_file(hir: &HirFile) -> Vec<String> {
                     walk_stmts(body, out);
                 }
                 HirStmt::Try {
+                    resources,
                     body,
                     catches,
                     finally,
                     ..
                 } => {
+                    walk_stmts(resources, out);
                     walk_stmts(body, out);
                     for c in catches {
                         walk_stmts(&c.body, out);
                     }
                     walk_stmts(finally, out);
+                }
+                HirStmt::ScopedResource {
+                    resources, body, ..
+                } => {
+                    walk_stmts(resources, out);
+                    walk_stmts(body, out);
+                }
+                HirStmt::Defer { body, .. } => walk_stmts(body, out),
+                HirStmt::Spawn { expr: e, .. } => walk_expr(e, out),
+                HirStmt::Label { stmt: Some(st), .. } => {
+                    walk_stmts(std::slice::from_ref(st), out);
                 }
                 HirStmt::Block { stmts, .. } => walk_stmts(stmts, out),
                 HirStmt::LocalFn(f) => walk_stmts(&f.body, out),
@@ -1908,4 +2030,690 @@ void test_fnptr() {
         "C ordinary_function_pointer_declarator must lower to VarDecl `fp = do_free`: {:?}",
         tf.body
     );
+}
+
+#[test]
+fn p2_goto_label_defer_spawn_and_scoped_resources_across_languages() {
+    // 1. C: goto + label cleanup, static/extern linkage, pointer/array params
+    let c_hir = parse_and_lower(
+        "c",
+        r#"
+extern void release(void *p);
+static int helper(const char *src, char dst[64]) {
+    void *p = alloc(64);
+    if (!p) goto cleanup;
+    copy(dst, src);
+cleanup:
+    release(p);
+    return 0;
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&c_hir).is_empty());
+    let helper = c_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "helper")
+        .expect("helper");
+    assert_eq!(helper.visibility, HirVisibility::Private);
+    assert!(helper.is_static);
+    assert_eq!(helper.return_ty.as_deref(), Some("int"));
+    assert_eq!(helper.params.len(), 2);
+    let p0_ty = helper.params[0].parsed_type("c").expect("src type");
+    assert!(p0_ty.is_pointer());
+    assert!(p0_ty.is_const);
+    assert_eq!(p0_ty.kind, HirTypeKind::Char);
+    let p1_ty = helper.params[1].parsed_type("c").expect("dst type");
+    assert_eq!(p1_ty.fixed_array_len(), Some(64));
+    assert_eq!(p1_ty.kind, HirTypeKind::Char);
+    assert!(
+        has_stmt(&helper.body, &|s| matches!(
+            s,
+            HirStmt::Goto { label, .. } if label == "cleanup"
+        )),
+        "C goto must lower to HirStmt::Goto: {:?}",
+        helper.body
+    );
+    assert!(
+        has_stmt(&helper.body, &|s| matches!(
+            s,
+            HirStmt::Label { name, stmt: Some(_), .. } if name == "cleanup"
+        )),
+        "C label must lower to HirStmt::Label with attached stmt: {:?}",
+        helper.body
+    );
+
+    // 2. C++: delete, delete[], alignof, sizeof, co_await, ref parameter modes
+    let cpp_hir = parse_and_lower(
+        "cpp",
+        r#"
+void process(const int &in_val, int &out_val) {
+    int *p = new int(in_val);
+    int *arr = new int[4];
+    int a = alignof(double);
+    int b = sizeof(int *);
+    out_val = a + b;
+    delete p;
+    delete[] arr;
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&cpp_hir).is_empty());
+    let proc_fn = cpp_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "process")
+        .expect("process");
+    assert_eq!(
+        proc_fn.params[0].mode,
+        HirParamMode::ByRef,
+        "cpp params: {:?}",
+        proc_fn.params
+    );
+    assert_eq!(proc_fn.params[1].mode, HirParamMode::ByMutRef);
+    assert!(has_expr(&proc_fn.body, &|e| matches!(
+        e,
+        HirExpr::Delete {
+            is_array: false,
+            ..
+        }
+    )));
+    assert!(has_expr(&proc_fn.body, &|e| matches!(
+        e,
+        HirExpr::Delete { is_array: true, .. }
+    )));
+    assert!(has_expr(&proc_fn.body, &|e| matches!(
+        e,
+        HirExpr::SizeOf {
+            is_alignof: true,
+            operand: SizeOfOperand::Type(_),
+            ..
+        }
+    )));
+    assert!(has_expr(&proc_fn.body, &|e| matches!(
+        e,
+        HirExpr::SizeOf {
+            is_alignof: false,
+            operand: SizeOfOperand::Type(t),
+            ..
+        } if t.contains('*')
+    )));
+
+    // 3. Go: defer, spawn (go), slice, goto/label, exported vs internal visibility
+    let go_hir = parse_and_lower(
+        "go",
+        r#"
+package main
+
+func Serve(buf []byte, n int) []byte {
+    defer closeConn()
+    go audit(n)
+    if n < 0 {
+        goto done
+    }
+    return buf[1:n]
+done:
+    return buf[:0]
+}
+
+func helper() {}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&go_hir).is_empty());
+    let serve = go_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "Serve")
+        .expect("Serve");
+    assert_eq!(serve.visibility, HirVisibility::Public);
+    assert!(serve.is_exported);
+    let go_helper = go_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "helper")
+        .expect("helper");
+    assert_eq!(go_helper.visibility, HirVisibility::Internal);
+    assert!(!go_helper.is_exported);
+    assert!(has_stmt(&serve.body, &|s| matches!(
+        s,
+        HirStmt::Defer { body, .. } if !body.is_empty()
+    )));
+    assert!(has_stmt(&serve.body, &|s| matches!(
+        s,
+        HirStmt::Spawn { .. }
+    )));
+    assert!(has_stmt(&serve.body, &|s| matches!(
+        s,
+        HirStmt::Goto { label, .. } if label == "done"
+    )));
+    assert!(has_stmt(&serve.body, &|s| matches!(
+        s,
+        HirStmt::Label { name, stmt: Some(_), .. } if name == "done"
+    )));
+    assert!(has_expr(&serve.body, &|e| matches!(
+        e,
+        HirExpr::Slice {
+            start: Some(_),
+            end: Some(_),
+            ..
+        }
+    )));
+    assert!(has_expr(&serve.body, &|e| matches!(
+        e,
+        HirExpr::Slice {
+            start: None,
+            end: Some(_),
+            ..
+        }
+    )));
+
+    // 4. Python: with / async with -> ScopedResource, await -> Await, slice -> Slice
+    let py_hir = parse_and_lower(
+        "python",
+        r#"
+async def fetch(arr, n):
+    with open("a") as f:
+        part = arr[1:n:2]
+    async with acquire() as lk:
+        res = await read(lk)
+    return part
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&py_hir).is_empty());
+    let fetch = py_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "fetch")
+        .expect("fetch");
+    assert!(has_stmt(&fetch.body, &|s| matches!(
+        s,
+        HirStmt::ScopedResource {
+            kind: ResourceScopeKind::With,
+            is_async: false,
+            resources,
+            body,
+            ..
+        } if !resources.is_empty() && !body.is_empty()
+    )));
+    assert!(has_stmt(&fetch.body, &|s| matches!(
+        s,
+        HirStmt::ScopedResource {
+            kind: ResourceScopeKind::With,
+            is_async: true,
+            ..
+        }
+    )));
+    assert!(has_expr(&fetch.body, &|e| matches!(
+        e,
+        HirExpr::Await { .. }
+    )));
+    assert!(has_expr(&fetch.body, &|e| matches!(
+        e,
+        HirExpr::Slice {
+            start: Some(_),
+            end: Some(_),
+            step: Some(_),
+            ..
+        }
+    )));
+
+    // 5. Java: try-with-resources, synchronized -> ScopedResource(Lock), visibility/static
+    let java_hir = parse_and_lower(
+        "java",
+        r#"
+public class Vault {
+    private static int count = 0;
+    public static void run(Object mu) {
+        synchronized (mu) {
+            count = count + 1;
+        }
+        try (Stream s = open()) {
+            use(s);
+        } catch (Exception e) {
+            log(e);
+        }
+    }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&java_hir).is_empty());
+    let vault = &java_hir.classes[0];
+    assert_eq!(vault.visibility, HirVisibility::Public);
+    assert!(vault.is_exported);
+    assert_eq!(vault.fields[0].visibility, HirVisibility::Private);
+    assert!(vault.fields[0].is_static);
+    let run_m = &vault.methods[0];
+    assert_eq!(run_m.visibility, HirVisibility::Public);
+    assert!(run_m.is_static);
+    assert!(has_stmt(&run_m.body, &|s| matches!(
+        s,
+        HirStmt::ScopedResource {
+            kind: ResourceScopeKind::Lock,
+            resources,
+            body,
+            ..
+        } if !resources.is_empty() && !body.is_empty()
+    )));
+    assert!(has_stmt(&run_m.body, &|s| matches!(
+        s,
+        HirStmt::Try {
+            resources,
+            body,
+            catches,
+            ..
+        } if !resources.is_empty() && !body.is_empty() && !catches.is_empty()
+    )));
+
+    // 6. C#: using/lock/fixed ScopedResource, goto/label, in/ref/out param modes
+    let cs_hir = parse_and_lower(
+        "csharp",
+        r#"
+public class Worker {
+    internal void Run(in int a, ref int b, out int c) {
+        c = a + b;
+        lock (syncObj) {
+            b = c;
+        }
+        using var r = Open();
+        if (b < 0) goto finish;
+    finish:
+        return;
+    }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&cs_hir).is_empty());
+    let run_cs = &cs_hir.classes[0].methods[0];
+    assert_eq!(run_cs.visibility, HirVisibility::Internal);
+    assert_eq!(
+        run_cs.params[0].mode,
+        HirParamMode::ByRef,
+        "cs params: {:?}",
+        run_cs.params
+    );
+    assert_eq!(run_cs.params[1].mode, HirParamMode::ByMutRef);
+    assert_eq!(run_cs.params[2].mode, HirParamMode::Out);
+    assert!(has_stmt(&run_cs.body, &|s| matches!(
+        s,
+        HirStmt::ScopedResource {
+            kind: ResourceScopeKind::Lock,
+            ..
+        }
+    )));
+    assert!(has_stmt(&run_cs.body, &|s| matches!(
+        s,
+        HirStmt::ScopedResource {
+            kind: ResourceScopeKind::Using,
+            resources,
+            body,
+            ..
+        } if !resources.is_empty() && body.is_empty()
+    )));
+    assert!(has_stmt(&run_cs.body, &|s| matches!(
+        s,
+        HirStmt::Goto { label, .. } if label == "finish"
+    )));
+    assert!(has_stmt(&run_cs.body, &|s| matches!(
+        s,
+        HirStmt::Label { name, .. } if name == "finish"
+    )));
+
+    // 7. PHP: goto/label, by-ref parameter, nullable type, visibility
+    let php_hir = parse_and_lower(
+        "php",
+        r#"<?php
+class Store {
+    private static function bump(?int &$x): void {
+        if ($x === null) { goto end; }
+        $x = $x + 1;
+    end:
+        return;
+    }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&php_hir).is_empty());
+    let bump = &php_hir.classes[0].methods[0];
+    assert_eq!(bump.visibility, HirVisibility::Private);
+    assert!(bump.is_static);
+    assert_eq!(bump.params[0].mode, HirParamMode::ByMutRef);
+    let p_ty = bump.params[0].parsed_type("php").expect("?int");
+    assert!(p_ty.is_nullable);
+    assert_eq!(p_ty.kind, HirTypeKind::SignedInt(64));
+    assert!(has_stmt(&bump.body, &|s| matches!(
+        s,
+        HirStmt::Goto { label, .. } if label == "end"
+    )));
+    assert!(has_stmt(&bump.body, &|s| matches!(
+        s,
+        HirStmt::Label { name, .. } if name == "end"
+    )));
+
+    // 8. Rust: pub / pub(crate) visibility, & / &mut param modes, .await, ranges
+    let rs_hir = parse_and_lower(
+        "rust",
+        r#"
+pub async fn api(a: &u8, b: &mut [u8; 16]) {
+    let x = fetch().await;
+    for i in 0..16 {
+        b[i] = *a;
+    }
+    let inclusive = 0..=15;
+    let open = ..8;
+}
+
+pub(crate) fn internal_fn() {}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&rs_hir).is_empty());
+    let api = rs_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "api")
+        .expect("api");
+    assert_eq!(api.visibility, HirVisibility::Public);
+    assert!(api.is_exported);
+    assert_eq!(api.params[0].mode, HirParamMode::ByRef);
+    assert_eq!(api.params[1].mode, HirParamMode::ByMutRef);
+    let rs_int = rs_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "internal_fn")
+        .expect("internal_fn");
+    assert_eq!(rs_int.visibility, HirVisibility::Internal);
+    assert!(!rs_int.is_exported);
+    assert!(has_expr(&api.body, &|e| matches!(e, HirExpr::Await { .. })));
+    assert!(has_expr(&api.body, &|e| matches!(
+        e,
+        HirExpr::Range {
+            start: Some(_),
+            end: Some(_),
+            inclusive: false,
+            ..
+        }
+    )));
+    assert!(has_expr(&api.body, &|e| matches!(
+        e,
+        HirExpr::Range {
+            start: Some(_),
+            end: Some(_),
+            inclusive: true,
+            ..
+        }
+    )));
+    assert!(has_expr(&api.body, &|e| matches!(
+        e,
+        HirExpr::Range {
+            start: None,
+            end: Some(_),
+            inclusive: false,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn p3_c_multi_init_comma_loops_sizeof_macros_and_semantics() {
+    let c_hir = parse_and_lower(
+        "c",
+        r#"
+#define BUF_SZ (1 << 10)
+#define HALF (4 * 128)
+#define ERR (-1)
+
+int scan(int mat[4][8], int n) {
+    int sz_t = sizeof(unsigned long);
+    int sz_e = sizeof(mat);
+    int sum = 0;
+    for (int i = 0, j = n - 1; i < j; i++, j--) {
+        sum = sum + i + j;
+    }
+    return sum + sz_t + sz_e;
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&c_hir).is_empty());
+    assert!(
+        c_hir
+            .consts
+            .iter()
+            .any(|(k, v)| k == "BUF_SZ" && *v == HirLiteral::Int(1024)),
+        "expected BUF_SZ == 1024 in {:?}",
+        c_hir.consts
+    );
+    assert!(
+        c_hir
+            .consts
+            .iter()
+            .any(|(k, v)| k == "HALF" && *v == HirLiteral::Int(512)),
+        "expected HALF == 512 in {:?}",
+        c_hir.consts
+    );
+    assert!(
+        c_hir
+            .consts
+            .iter()
+            .any(|(k, v)| k == "ERR" && *v == HirLiteral::Int(-1)),
+        "expected ERR == -1 in {:?}",
+        c_hir.consts
+    );
+    assert_eq!(
+        c_hir.semantics().signed_int_overflow,
+        IntOverflowBehavior::UndefinedBehavior
+    );
+    assert!(!c_hir.semantics().bounds_checked_indexing);
+
+    let scan = c_hir
+        .functions
+        .iter()
+        .find(|f| f.name == "scan")
+        .expect("scan");
+    let mat_ty = scan.params[0].parsed_type("c").expect("mat type");
+    assert_eq!(mat_ty.array_dims, vec![Some(4), Some(8)]);
+    assert_eq!(mat_ty.kind, HirTypeKind::SignedInt(32));
+
+    assert!(has_expr(&scan.body, &|e| matches!(
+        e,
+        HirExpr::SizeOf {
+            operand: SizeOfOperand::Type(t),
+            is_alignof: false,
+            ..
+        } if t == "unsigned long"
+    )));
+    assert!(has_expr(&scan.body, &|e| matches!(
+        e,
+        HirExpr::SizeOf {
+            operand: SizeOfOperand::Expr(inner),
+            is_alignof: false,
+            ..
+        } if matches!(inner.as_ref(), HirExpr::Ident { name, .. } if name == "mat")
+    )));
+    assert!(
+        has_stmt(&scan.body, &|s| matches!(
+            s,
+            HirStmt::Loop {
+                init: Some(init_stmt),
+                update: Some(upd_stmt),
+                ..
+            } if matches!(init_stmt.as_ref(), HirStmt::Block { stmts, .. } if stmts.len() == 2)
+                && matches!(upd_stmt.as_ref(), HirStmt::Expr { expr: HirExpr::Comma { exprs, .. }, .. } if exprs.len() == 2)
+        )),
+        "multi-init + comma-update C for loop must preserve both decls and both updates: {:#?}",
+        scan.body
+    );
+
+    // Structured type parser checks across languages
+    let ts_u = parse_type("typescript", "number | undefined");
+    assert!(ts_u.is_nullable);
+    assert_eq!(ts_u.kind, HirTypeKind::Float(64));
+    let rust_slice = parse_type("rust", "&[u8]");
+    assert!(rust_slice.is_reference);
+    assert!(!rust_slice.is_mutable_ref);
+    assert!(rust_slice.is_array());
+    assert_eq!(rust_slice.kind, HirTypeKind::UnsignedInt(8));
+}
+
+#[test]
+fn p2_p3_tier2_kotlin_swift_ruby_parity() {
+    // Kotlin: visibility, suspend -> async, typed val/var, inclusive for-range
+    let kt_hir = parse_and_lower(
+        "kotlin",
+        r#"
+public class Service {
+    private val limit: Int? = null
+    private suspend fun load(id: Int?): String? {
+        val local: Int = 10
+        for (i in 0..local) {
+            ping(i)
+        }
+        return null
+    }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&kt_hir).is_empty());
+    let svc = &kt_hir.classes[0];
+    assert_eq!(svc.visibility, HirVisibility::Public);
+    assert!(svc.is_exported);
+    assert_eq!(svc.fields[0].visibility, HirVisibility::Private);
+    let fld_ty = svc.fields[0].parsed_type("kotlin").expect("Int?");
+    assert!(fld_ty.is_nullable);
+    assert_eq!(fld_ty.kind, HirTypeKind::SignedInt(32));
+    let load = &svc.methods[0];
+    assert_eq!(load.visibility, HirVisibility::Private);
+    assert!(load.is_async);
+    assert!(load.parsed_return_type("kotlin").unwrap().is_nullable);
+    assert!(has_stmt(&load.body, &|s| matches!(
+        s,
+        HirStmt::VarDecl { ty: Some(t), .. } if t == "Int"
+    )));
+    assert!(has_stmt(&load.body, &|s| matches!(
+        s,
+        HirStmt::Loop {
+            iter_var: Some(HirTarget::Ident(v)),
+            iter_expr: Some(HirExpr::Range { inclusive: true, .. }),
+            ..
+        } if v == "i"
+    )));
+
+    // Swift: defer, guard, guard let, inout param, await, exclusive range, typed var
+    let sw_hir = parse_and_lower(
+        "swift",
+        r#"
+public struct Store {
+    private func step(x: inout Int, n: Int) async {
+        defer {
+            close(x)
+        }
+        var count: Int? = nil
+        guard n > 0 else {
+            return
+        }
+        guard let cur = count else {
+            return
+        }
+        let val = await fetch(cur)
+        for i in 0..<n {
+            x = x + i + val
+        }
+    }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&sw_hir).is_empty());
+    let store = &sw_hir.classes[0];
+    assert_eq!(store.visibility, HirVisibility::Public);
+    let step = &store.methods[0];
+    assert_eq!(step.visibility, HirVisibility::Private);
+    assert!(step.is_async);
+    assert_eq!(step.params[0].mode, HirParamMode::ByMutRef);
+    assert!(has_stmt(&step.body, &|s| matches!(
+        s,
+        HirStmt::Defer { body, .. } if !body.is_empty()
+    )));
+    assert!(has_stmt(&step.body, &|s| matches!(
+        s,
+        HirStmt::VarDecl { target: HirTarget::Ident(n), ty: Some(t), .. } if n == "count" && t == "Int?"
+    )));
+    assert!(has_stmt(&step.body, &|s| matches!(
+        s,
+        HirStmt::If { then_body, .. } if !then_body.is_empty()
+    )));
+    assert!(has_stmt(&step.body, &|s| matches!(
+        s,
+        HirStmt::Block { stmts, .. } if stmts.len() == 2
+            && matches!(&stmts[0], HirStmt::VarDecl { target: HirTarget::Ident(n), .. } if n == "cur")
+            && matches!(&stmts[1], HirStmt::If { .. })
+    )));
+    assert!(has_expr(&step.body, &|e| matches!(
+        e,
+        HirExpr::Await { .. }
+    )));
+    assert!(has_stmt(&step.body, &|s| matches!(
+        s,
+        HirStmt::Loop {
+            iter_var: Some(HirTarget::Ident(v)),
+            iter_expr: Some(HirExpr::Range { inclusive: false, .. }),
+            ..
+        } if v == "i"
+    )));
+
+    // Ruby: self.method -> is_static, private section visibility, inclusive/exclusive ranges
+    let rb_hir = parse_and_lower(
+        "ruby",
+        r#"
+class Repo
+  def self.open(path)
+    path
+  end
+
+  def query(n)
+    a = 0..n
+    b = 0...n
+    a
+  end
+
+  private
+
+  def secret_helper
+    1
+  end
+end
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&rb_hir).is_empty());
+    let repo = &rb_hir.classes[0];
+    let open_m = repo
+        .methods
+        .iter()
+        .find(|m| m.name == "open")
+        .expect("open");
+    assert!(open_m.is_static);
+    assert_eq!(open_m.visibility, HirVisibility::Public);
+    let query_m = repo
+        .methods
+        .iter()
+        .find(|m| m.name == "query")
+        .expect("query");
+    assert_eq!(query_m.visibility, HirVisibility::Public);
+    assert!(has_expr(&query_m.body, &|e| matches!(
+        e,
+        HirExpr::Range {
+            inclusive: true,
+            ..
+        }
+    )));
+    assert!(has_expr(&query_m.body, &|e| matches!(
+        e,
+        HirExpr::Range {
+            inclusive: false,
+            ..
+        }
+    )));
+    let secret_m = repo
+        .methods
+        .iter()
+        .find(|m| m.name == "secret_helper")
+        .expect("secret_helper");
+    assert_eq!(secret_m.visibility, HirVisibility::Private);
 }

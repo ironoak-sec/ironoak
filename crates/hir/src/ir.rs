@@ -2,6 +2,8 @@
 //!
 //! Pure syntax-level representation lowered from Ironoak CSTs.
 
+use crate::types::{HirType, LanguageSemantics, language_semantics, parse_type};
+
 /// Half-open UTF-8 byte span `[start, end)` in the source file.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Span {
@@ -41,6 +43,58 @@ impl Span {
     }
 }
 
+/// Syntactic visibility/access level of a declaration.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HirVisibility {
+    /// Language default (no explicit visibility modifier written).
+    #[default]
+    Default,
+    /// Public / exported across module or package boundaries (`public`, `pub`, `open`, Go uppercase).
+    Public,
+    /// Accessible to subclasses / derived types (`protected`).
+    Protected,
+    /// Module / crate / package / assembly internal (`internal`, `pub(crate)`, `fileprivate`).
+    Internal,
+    /// Strictly file- or type-private (`private`, C/C++ file-scope `static`).
+    Private,
+}
+
+/// Parameter passing / aliasing mode declared in the host language.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HirParamMode {
+    /// Passed by value (or language default object-reference passing).
+    #[default]
+    ByValue,
+    /// Immutable borrow/reference (`const T&`, `&T`, C# `in`).
+    ByRef,
+    /// Mutable borrow/reference (`T&`, `&mut T`, C# `ref`, PHP `&$x`, Swift `inout`).
+    ByMutRef,
+    /// Write-only output parameter (C# `out`).
+    Out,
+}
+
+/// Kind of deterministic scope-exit resource or lock construct.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ResourceScopeKind {
+    /// Python `with` / `async with` context manager.
+    With,
+    /// C# `using (...) { ... }` or declaration `using var x = ...;`.
+    Using,
+    /// Mutual exclusion scope (`lock` in C#, `synchronized` in Java).
+    Lock,
+    /// Pinned memory scope (`fixed` in C#).
+    Fixed,
+}
+
+/// Operand of a `sizeof` or `alignof` expression.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SizeOfOperand {
+    /// Explicit type operand (`sizeof(int)`, `sizeof(struct Foo *)`).
+    Type(String),
+    /// Expression operand (`sizeof(buf)`, `sizeof *p`).
+    Expr(Box<HirExpr>),
+}
+
 /// Top-level lowered representation of a single source file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HirFile {
@@ -63,6 +117,11 @@ impl HirFile {
             consts: Vec::new(),
         }
     }
+
+    /// Returns the host-language execution semantics for this file.
+    pub const fn semantics(&self) -> LanguageSemantics {
+        language_semantics(self.language)
+    }
 }
 
 /// Import / include / use / require directive.
@@ -79,6 +138,8 @@ pub struct HirClass {
     pub name: String,
     pub bases: Vec<String>,
     pub annotations: Vec<String>,
+    pub visibility: HirVisibility,
+    pub is_exported: bool,
     pub fields: Vec<HirField>,
     pub methods: Vec<HirFn>,
     pub span: Span,
@@ -91,7 +152,16 @@ pub struct HirField {
     pub ty: Option<String>,
     pub init: Option<HirExpr>,
     pub is_const: bool,
+    pub visibility: HirVisibility,
+    pub is_static: bool,
     pub span: Span,
+}
+
+impl HirField {
+    /// Parses `self.ty` into a structured [`HirType`] for `language`.
+    pub fn parsed_type(&self, language: &str) -> Option<HirType> {
+        self.ty.as_deref().map(|t| parse_type(language, t))
+    }
 }
 
 /// Function, method, or closure parameter.
@@ -99,9 +169,17 @@ pub struct HirField {
 pub struct HirParam {
     pub name: String,
     pub ty: Option<String>,
+    pub mode: HirParamMode,
     pub annotations: Vec<String>,
     pub default: Option<HirExpr>,
     pub span: Span,
+}
+
+impl HirParam {
+    /// Parses `self.ty` into a structured [`HirType`] for `language`.
+    pub fn parsed_type(&self, language: &str) -> Option<HirType> {
+        self.ty.as_deref().map(|t| parse_type(language, t))
+    }
 }
 
 /// Function, method, constructor, or local function definition.
@@ -112,12 +190,23 @@ pub struct HirFn {
     pub params: Vec<HirParam>,
     pub return_ty: Option<String>,
     pub annotations: Vec<String>,
+    pub visibility: HirVisibility,
+    pub is_static: bool,
+    pub is_extern: bool,
+    pub is_exported: bool,
     pub is_method: bool,
     pub is_constructor: bool,
     pub is_async: bool,
     pub is_test: bool,
     pub body: Vec<HirStmt>,
     pub span: Span,
+}
+
+impl HirFn {
+    /// Parses `self.return_ty` into a structured [`HirType`] for `language`.
+    pub fn parsed_return_type(&self, language: &str) -> Option<HirType> {
+        self.return_ty.as_deref().map(|t| parse_type(language, t))
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -250,9 +339,42 @@ pub enum HirStmt {
         span: Span,
     },
     Try {
+        /// Resources automatically closed on exit (e.g., Java `try (Resource r = ...)`).
+        resources: Vec<HirStmt>,
         body: Vec<HirStmt>,
         catches: Vec<HirCatch>,
         finally: Vec<HirStmt>,
+        span: Span,
+    },
+    /// Deterministic scope-exit resource or lock construct (`with`, `using`, `lock`, `synchronized`, `fixed`).
+    ScopedResource {
+        kind: ResourceScopeKind,
+        /// Resource acquisition declarations/expressions (e.g., `fh = open("f")`, lock monitor expr).
+        resources: Vec<HirStmt>,
+        /// Scoped body; empty for declaration-scoped C# `using var x = ...;` (disposed on enclosing block exit).
+        body: Vec<HirStmt>,
+        is_async: bool,
+        span: Span,
+    },
+    /// Deferred LIFO cleanup executed on enclosing function/scope exit (Go `defer`, Swift `defer`).
+    Defer {
+        body: Vec<HirStmt>,
+        span: Span,
+    },
+    /// Concurrent task/goroutine spawn (Go `go expr`).
+    Spawn {
+        expr: HirExpr,
+        span: Span,
+    },
+    /// Labeled statement target (`cleanup: free(p);`).
+    Label {
+        name: String,
+        stmt: Option<Box<HirStmt>>,
+        span: Span,
+    },
+    /// Unconditional jump to a label (`goto cleanup;`).
+    Goto {
+        label: String,
         span: Span,
     },
     Return {
@@ -288,6 +410,11 @@ impl HirStmt {
             | Self::Switch { span, .. }
             | Self::Loop { span, .. }
             | Self::Try { span, .. }
+            | Self::ScopedResource { span, .. }
+            | Self::Defer { span, .. }
+            | Self::Spawn { span, .. }
+            | Self::Label { span, .. }
+            | Self::Goto { span, .. }
             | Self::Return { span, .. }
             | Self::Throw { span, .. }
             | Self::Break { span, .. }
@@ -347,6 +474,21 @@ pub enum HirExpr {
         optional: bool,
         span: Span,
     },
+    /// Sub-sequence slice (`a[lo:hi:step]` in Python, `s[lo:hi]` in Go).
+    Slice {
+        base: Box<HirExpr>,
+        start: Option<Box<HirExpr>>,
+        end: Option<Box<HirExpr>>,
+        step: Option<Box<HirExpr>>,
+        span: Span,
+    },
+    /// Numeric or iterator range (`0..n`, `0..=n`, `0..<n`, `0...n`).
+    Range {
+        start: Option<Box<HirExpr>>,
+        end: Option<Box<HirExpr>>,
+        inclusive: bool,
+        span: Span,
+    },
     Unary {
         op: UnaryOp,
         operand: Box<HirExpr>,
@@ -402,6 +544,28 @@ pub enum HirExpr {
         expr: Box<HirExpr>,
         span: Span,
     },
+    /// Compile-time `sizeof(...)` / `alignof(...)` operator.
+    SizeOf {
+        operand: SizeOfOperand,
+        is_alignof: bool,
+        span: Span,
+    },
+    /// Language-level manual heap deallocation (`delete p`, `delete[] arr` in C++).
+    Delete {
+        expr: Box<HirExpr>,
+        is_array: bool,
+        span: Span,
+    },
+    /// Suspension point (`await expr`, `co_await expr`, `fut.await`).
+    Await {
+        expr: Box<HirExpr>,
+        span: Span,
+    },
+    /// Sequenced comma expression (`i++, j--` in C/C++/JS).
+    Comma {
+        exprs: Vec<HirExpr>,
+        span: Span,
+    },
     AssignExpr {
         target: HirTarget,
         op: AssignOp,
@@ -421,6 +585,8 @@ impl HirExpr {
             | Self::Ident { span, .. }
             | Self::Field { span, .. }
             | Self::Index { span, .. }
+            | Self::Slice { span, .. }
+            | Self::Range { span, .. }
             | Self::Unary { span, .. }
             | Self::Binary { span, .. }
             | Self::Ternary { span, .. }
@@ -432,6 +598,10 @@ impl HirExpr {
             | Self::Cast { span, .. }
             | Self::AddressOf { span, .. }
             | Self::Deref { span, .. }
+            | Self::SizeOf { span, .. }
+            | Self::Delete { span, .. }
+            | Self::Await { span, .. }
+            | Self::Comma { span, .. }
             | Self::AssignExpr { span, .. }
             | Self::Raw { span, .. } => *span,
         }
