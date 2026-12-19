@@ -1950,10 +1950,12 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(comparison, [prefix_range_node]);
         if expression == expr {
             g.production(prefix_range_node, [range, block]);
+            g.production(prefix_range_node, [inclusive_range, block]);
         }
         let mut range_from_reduces = vec![p_full_range];
         for endpoint in [bitor, bitor_tail] {
             g.production(prefix_range_node, [range, endpoint]);
+            g.production(prefix_range_node, [inclusive_range, endpoint]);
             range_from_reduces.push(g.production_id(comparison, [endpoint, range]));
             if expression == expr {
                 g.production(comparison, [endpoint, range, block]);
@@ -2374,6 +2376,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(s_prefix_range, [range, bit_or]);
         g.production(s_prefix_range, [range, bit_or_tail]);
         g.production(s_prefix_range, [range, block]);
+        g.production(s_prefix_range, [inclusive_range, bit_or]);
+        g.production(s_prefix_range, [inclusive_range, bit_or_tail]);
+        g.production(s_prefix_range, [inclusive_range, block]);
         for endpoint in [s_bit_or, s_bit_or_tail] {
             let p_s_range_from = g.production_id(s_compare, [endpoint, range]);
             all_range_from_reduces.push(p_s_range_from);
@@ -3244,6 +3249,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     );
     for end in [block_left_bit_or, block_left_bit_or_tail] {
         g.production(prefix_range, [range, end]);
+        g.production(prefix_range, [inclusive_range, end]);
         for start in [bit_or, bit_or_tail] {
             g.production(compare, [start, range, end]);
             g.production(compare, [start, inclusive_range, end]);
@@ -3403,6 +3409,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     );
     for end in [block_left_bit_or, block_left_bit_or_tail] {
         g.production(statement_prefix_range, [range, end]);
+        g.production(statement_prefix_range, [inclusive_range, end]);
         for start in [statement_bit_or, statement_bit_or_tail] {
             g.production(statement_compare, [start, range, end]);
             g.production(statement_compare, [start, inclusive_range, end]);

@@ -18,5 +18,4 @@
 /* Malformed: open range comparison. */ fn bad() { let _ = 0.. < 1; }
 /* Malformed: missing prefix range operand. */ fn bad() { let _ = ..+; }
 /* Malformed: missing prefix range index close. */ fn bad(values: &[u8]) { let _ = &values[..2; }
-/* Unsupported: prefix inclusive range. */ fn limit(values: &[u8]) { let _ = &values[..=2]; }
 /* Unsupported: closure-body inner attribute. */ fn limit() { let _ = || { #![allow(unused)] 1 }; }

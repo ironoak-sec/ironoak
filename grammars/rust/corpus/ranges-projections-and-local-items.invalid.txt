@@ -19,6 +19,5 @@
 /* Malformed: invalid binary digit after separator. */ const BAD: u8 = 0b1_2;
 /* Malformed: match statement arithmetic. */ fn bad(value: usize) { match value { _ => value } + 1; }
 /* Malformed: missing expression semicolon. */ fn bad() { <&str as Decode>::decode() let next = 1; }
-/* Unsupported: prefix inclusive range. */ fn limit() { let _ = ..=5; }
 /* Unsupported: closure-body inner attribute. */ fn limit() { let _ = || { #![allow(unused)] 1 }; }
 /* Malformed: missing fourth tuple element. */ type Bad = (u8, u8, u8, ,);

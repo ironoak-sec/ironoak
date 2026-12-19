@@ -477,3 +477,27 @@ fn attributed_extern_stmt_block_let_scrutinee_macro_dollar_and_trait_alias() {
         assert_invalid(source);
     }
 }
+
+#[test]
+fn prefix_inclusive_range_expressions_and_precedence() {
+    for source in [
+        "fn f(end: usize) { let _ = ..=end; }",
+        "fn f(values: &[u8]) { let _ = &values[..=2]; }",
+        "fn f(n: u32) { let _ = ..=1usize << n; }",
+        "fn f() { let _ = ..={ 1 }; }",
+        "fn f() { if let x = ..=10 { let _ = x; } }",
+    ] {
+        assert_valid(source);
+    }
+    let shift_tree = parse("fn f(n: u32) { let _ = ..=1usize << n; }");
+    assert_node(&shift_tree, "shift_expression", "1usize << n");
+
+    for invalid in [
+        "fn bad() { let _ = ..=; }",
+        "fn bad() { let _ = ..= < 1; }",
+        "fn bad() { let _ = ..= == 1; }",
+        "fn bad() { let _ = ..==1; }",
+    ] {
+        assert_invalid(invalid);
+    }
+}

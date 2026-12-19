@@ -2241,7 +2241,6 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(declaration, [unresolved_return_type, prototype, semi]);
     let unresolved_pointer_return_rule = g.production_id(unresolved_return_type, [id, pointers]);
     // ISO C++11 §7.1.7.1 east-const on unqualified return types (`Tag const* find();`).
-    // ISO C++11 §7.1.7.1 east-const on unqualified return types (`Tag const* find();`).
     let unresolved_const_ptr_return_rule =
         g.production_id(unresolved_return_type, [id, k_const, pointers]);
     let unresolved_const_rval_return_rule =

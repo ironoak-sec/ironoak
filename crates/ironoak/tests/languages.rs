@@ -2596,7 +2596,6 @@ fn rust_unit_patterns_typed_receivers_and_inclusive_ranges_keep_nodes() {
             "fn invalid(mut self Pin<Self>) {}",
             "fn invalid((): ) {}",
             "fn invalid() { let value = start..=; }",
-            "fn invalid() { let value = ..=end; }",
             "fn invalid() { let value = start..==end; }",
         ],
     );

@@ -41,11 +41,16 @@ fn build() -> OwnedGrammar {
         &[tag_mode, script_tag, style_tag, attribute_value],
     );
 
-    // WHATWG §13.2.5.46–49 comment state allows runs of `-` not ending in `-->`.
+    // WHATWG §13.2.5.46–49 comment state allows `->` as well as runs of `-` not ending in `-->`.
     let comment_dash = Regex::byte(b'-');
     let comment_body = Regex::choice([
         not_bytes(b"-"),
-        Regex::sequence([comment_dash.clone().one_or_more(), not_bytes(b">-")]),
+        Regex::sequence([comment_dash.clone(), not_bytes(b"-")]),
+        Regex::sequence([
+            comment_dash.clone(),
+            comment_dash.clone().one_or_more(),
+            not_bytes(b">-"),
+        ]),
     ])
     .zero_or_more();
     let html_comment = Regex::sequence([
@@ -495,6 +500,10 @@ mod tests {
             (
                 "<!-- \"---\" separator --><div>ok</div>\n",
                 "<!-- \"---\" separator -->",
+            ),
+            (
+                "<!-- world ->-> -- > ->->->-- -> still comment -->\n",
+                "<!-- world ->-> -- > ->->->-- -> still comment -->",
             ),
             ("<!-- trailing --->\n", "<!-- trailing --->"),
             ("<!-- trailing ---->\n", "<!-- trailing ---->"),

@@ -616,3 +616,33 @@ fn contextual_keywords_as_async_readonly_in_js() {
     assert_ts_err("const as = 1;\n");
     assert_ts_err("var as = 1;\n");
 }
+
+#[test]
+fn tsx_deeply_nested_callback_braces_in_jsx_attributes() {
+    assert_ts_ok(concat!(
+        "const App = () => {\n",
+        "  return (\n",
+        "    <div>\n",
+        "      <button\n",
+        "        onClick={() => {\n",
+        "          run(() => {\n",
+        "            wrap(() => {\n",
+        "              setCount((c) => c + 1)\n",
+        "            })\n",
+        "          })\n",
+        "        }}\n",
+        "      >\n",
+        "        {pending ? 'Pending...' : count}\n",
+        "      </button>\n",
+        "    </div>\n",
+        "  )\n",
+        "}\n",
+    ));
+    assert_ts_err(concat!(
+        "const App = () => (\n",
+        "  <button onClick={() => { run(() => { wrap(() => { setCount(1) }) }) }>\n",
+        "    ok\n",
+        "  </button>\n",
+        ")\n",
+    ));
+}

@@ -1862,6 +1862,16 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
             Regex::choice([not_bytes(b"{}"), braced_1]).zero_or_more(),
             Regex::byte(b'}'),
         ]);
+        let braced_3 = Regex::sequence([
+            Regex::byte(b'{'),
+            Regex::choice([not_bytes(b"{}"), braced_2]).zero_or_more(),
+            Regex::byte(b'}'),
+        ]);
+        let braced_4 = Regex::sequence([
+            Regex::byte(b'{'),
+            Regex::choice([not_bytes(b"{}"), braced_3]).zero_or_more(),
+            Regex::byte(b'}'),
+        ]);
         let jsx_entity_re = Regex::sequence([
             Regex::byte(b'&'),
             Regex::choice([
@@ -1876,7 +1886,7 @@ fn build_with_dialect(typescript: bool) -> OwnedGrammar {
             Regex::byte(b';'),
         ]);
         let child_lookahead = Regex::sequence([
-            Regex::choice([not_bytes(b";{}"), jsx_entity_re, braced_2]).zero_or_more(),
+            Regex::choice([not_bytes(b";{}"), jsx_entity_re, braced_4]).zero_or_more(),
             Regex::choice([Regex::literal("</"), Regex::literal("/>")]),
         ]);
         let attr_lookahead = Regex::choice([

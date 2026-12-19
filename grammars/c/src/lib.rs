@@ -1787,10 +1787,7 @@ fn build() -> OwnedGrammar {
             prototype_params,
         ],
     );
-    g.production(
-        function_pointer,
-        [lp, function_pointer_prefix, declarator_name, rp],
-    );
+    g.production(function_pointer, [lp, pointer_chain, declarator_name, rp]);
     g.production(
         function_pointer,
         [
@@ -1856,7 +1853,6 @@ fn build() -> OwnedGrammar {
             optional_attributes,
         ],
     );
-    // (Keep ordinary_declarator strictly spec-clean for now; check attribute macros separately)
     g.production(
         typedef_declarator,
         [
@@ -3181,6 +3177,19 @@ mod tests {
                 tree.sexp()
             );
         }
+
+        // Function call statements with a single identifier arg must remain calls, not declarations.
+        let call_tree = parser
+            .parse("void work(char *p) { free(p); printf(p); }\n")
+            .expect("parse C call statements");
+        assert!(!call_tree.root().has_error(), "{}", call_tree.sexp());
+        assert!(
+            !call_tree
+                .sexp()
+                .contains("ordinary_function_pointer_declarator"),
+            "free(p); misparsed as declaration:\n{}",
+            call_tree.sexp()
+        );
 
         // Adversarial negative & precedence checks
         let invalid = [
