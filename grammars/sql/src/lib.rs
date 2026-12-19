@@ -161,6 +161,10 @@ fn build() -> OwnedGrammar {
     let ktables = token(&mut g, "tables", ci("tables"));
     let ksequences = token(&mut g, "sequences", ci("sequences"));
     let kfunctions = token(&mut g, "functions", ci("functions"));
+    let kroutines = token(&mut g, "routines", ci("routines"));
+    let ktypes = token(&mut g, "types", ci("types"));
+    let kschemas = token(&mut g, "schemas", ci("schemas"));
+    let kengine = token(&mut g, "engine", ci("engine"));
     let kprivileges = token(&mut g, "privileges", ci("privileges"));
     let kusage = token(&mut g, "usage", ci("usage"));
     let kexecute = token(&mut g, "execute", ci("execute"));
@@ -346,6 +350,7 @@ fn build() -> OwnedGrammar {
     let bang_tilde_star = token(&mut g, "!~*", Regex::literal("!~*"));
     let bang_tilde = token(&mut g, "!~", Regex::literal("!~"));
     let tilde = token(&mut g, "~", Regex::literal("~"));
+    let amp_amp = token(&mut g, "&&", Regex::literal("&&"));
     let eq = token(&mut g, "=", Regex::literal("="));
     let lt = token(&mut g, "<", Regex::literal("<"));
     let gt = token(&mut g, ">", Regex::literal(">"));
@@ -360,6 +365,20 @@ fn build() -> OwnedGrammar {
     let semi = token(&mut g, ";", Regex::literal(";"));
     let lp = token(&mut g, "(", Regex::literal("("));
     let rp = token(&mut g, ")", Regex::literal(")"));
+    let array_open = token(
+        &mut g,
+        "array[",
+        Regex::sequence([
+            ci("array"),
+            Regex::bytes(b" \t\r\n").zero_or_more(),
+            Regex::byte(b'['),
+        ]),
+    );
+    let rbracket = token(&mut g, "]", Regex::literal("]"));
+    // Registered before `identifier` so numeric/slice subscripts like `[1]`, `[1:3]`, `[:]`
+    // tokenize as subscripts while SQL Server bracket identifiers like `[AlbumId]` and
+    // `[Order Details]` continue to tokenize as `identifier`.
+    let int_subscript = g.terminal("array_subscript", array_subscript_pattern(), true);
 
     let id_tok = g.terminal("identifier", identifier_pattern(), true);
     let number = g.terminal("number", number_pattern(), true);
@@ -436,6 +455,8 @@ fn build() -> OwnedGrammar {
     let call_stmt = g.nonterminal("call_statement", true);
     let comment_stmt = g.nonterminal("comment_statement", true);
     let vacuum_stmt = g.nonterminal("vacuum_statement", true);
+    let analyze_stmt = g.nonterminal("analyze_statement", true);
+    let reset_stmt = g.nonterminal("reset_statement", true);
     let alter_publication_stmt = g.nonterminal("alter_publication_statement", true);
     let opt_not_valid = g.nonterminal("optional_not_valid", false);
     let comment_target = g.nonterminal("comment_target", false);
@@ -455,6 +476,15 @@ fn build() -> OwnedGrammar {
     let frame_mode = g.nonterminal("window_frame_mode", false);
     let row_exprs = g.nonterminal("row_expressions", false);
     let array_subquery = g.nonterminal("array_subquery_expression", true);
+    let array_ctor = g.nonterminal("array_constructor", true);
+    let subscript_expr = g.nonterminal("subscript_expression", true);
+    let alter_default_privs_stmt = g.nonterminal("alter_default_privileges_statement", true);
+    let opt_for_roles = g.nonterminal("optional_for_roles", false);
+    let opt_in_schemas = g.nonterminal("optional_in_schemas", false);
+    let default_priv_target = g.nonterminal("default_privilege_target", false);
+    let opt_with_grant_option = g.nonterminal("optional_with_grant_option", false);
+    let opt_grant_option_for = g.nonterminal("optional_grant_option_for", false);
+    let opt_table_options = g.nonterminal("optional_table_options", false);
     let opt_with_clause = g.nonterminal("optional_with_clause", false);
     let create_policy_stmt = g.nonterminal("create_policy_statement", true);
     let alter_index_stmt = g.nonterminal("alter_index_statement", true);
@@ -615,6 +645,10 @@ fn build() -> OwnedGrammar {
         ktables,
         ksequences,
         kfunctions,
+        kroutines,
+        ktypes,
+        kschemas,
+        kengine,
         kprivileges,
         kusage,
         kexecute,
@@ -743,10 +777,13 @@ fn build() -> OwnedGrammar {
         call_stmt,
         comment_stmt,
         vacuum_stmt,
+        analyze_stmt,
+        reset_stmt,
         alter_publication_stmt,
         create_policy_stmt,
         alter_index_stmt,
         alter_sequence_stmt,
+        alter_default_privs_stmt,
         revoke_stmt,
         create_database_stmt,
         drop_database_stmt,
@@ -1066,8 +1103,11 @@ fn build() -> OwnedGrammar {
             col_defs,
             rp,
             opt_partition_by,
+            opt_table_options,
         ],
     );
+    g.production(opt_table_options, []);
+    g.production(opt_table_options, [kengine, opt_eq, id]);
     g.production(
         create_table_stmt,
         [
@@ -1473,6 +1513,11 @@ fn build() -> OwnedGrammar {
     g.production(vacuum_stmt, [kvacuum, kanalyze]);
     g.production(vacuum_stmt, [kvacuum, qname_list]);
     g.production(vacuum_stmt, [kvacuum, kanalyze, qname_list]);
+    g.production(analyze_stmt, [kanalyze]);
+    g.production(analyze_stmt, [kanalyze, qname_list]);
+    g.production(analyze_stmt, [kanalyze, kverbose, qname_list]);
+    g.production(reset_stmt, [kreset, kall]);
+    g.production(reset_stmt, [kreset, qualified_name]);
     g.production(
         alter_publication_stmt,
         [kalter, kpublication, id, kadd, ktable, qname_list],
@@ -1541,6 +1586,54 @@ fn build() -> OwnedGrammar {
             krestart,
             kwith,
             signed_number,
+        ],
+    );
+    // PostgreSQL ALTER DEFAULT PRIVILEGES
+    g.production(opt_for_roles, []);
+    g.production(opt_for_roles, [kfor, krole, id_list]);
+    g.production(opt_for_roles, [kfor, kuser, id_list]);
+    g.production(opt_in_schemas, []);
+    g.production(opt_in_schemas, [kin, kschema, id_list]);
+    for obj in [ktables, ksequences, kfunctions, kroutines, ktypes, kschemas] {
+        g.production(default_priv_target, [obj]);
+    }
+    g.production(opt_with_grant_option, []);
+    g.production(opt_with_grant_option, [kwith, kgrant, koption]);
+    g.production(opt_grant_option_for, []);
+    g.production(opt_grant_option_for, [kgrant, koption, kfor]);
+    g.production(
+        alter_default_privs_stmt,
+        [
+            kalter,
+            kdefault,
+            kprivileges,
+            opt_for_roles,
+            opt_in_schemas,
+            kgrant,
+            grant_privileges,
+            kon,
+            default_priv_target,
+            kto,
+            id_list,
+            opt_with_grant_option,
+        ],
+    );
+    g.production(
+        alter_default_privs_stmt,
+        [
+            kalter,
+            kdefault,
+            kprivileges,
+            opt_for_roles,
+            opt_in_schemas,
+            krevoke,
+            opt_grant_option_for,
+            grant_privileges,
+            kon,
+            default_priv_target,
+            kfrom,
+            id_list,
+            opt_cascade_restrict,
         ],
     );
     g.production(
@@ -2110,6 +2203,7 @@ fn build() -> OwnedGrammar {
         tilde_star,
         bang_tilde,
         bang_tilde_star,
+        amp_amp,
     ] {
         g.production(comp_op, [op]);
     }
@@ -2180,6 +2274,11 @@ fn build() -> OwnedGrammar {
     g.production(primary, [cast_expr]);
     g.production(primary, [array_subquery]);
     g.production(array_subquery, [karray, lp, select_stmt, rp]);
+    g.production(primary, [array_ctor]);
+    g.production(array_ctor, [array_open, rbracket]);
+    g.production(array_ctor, [array_open, expr_list, rbracket]);
+    g.production(subscript_expr, [primary, int_subscript]);
+    g.production(primary, [subscript_expr]);
     g.production(primary, [subquery_expr]);
     g.production(primary, [lp, expr, rp]);
 
@@ -2266,6 +2365,31 @@ fn ci(word: &str) -> Regex {
             Regex::byte(b)
         }
     }))
+}
+
+fn array_subscript_pattern() -> Regex {
+    let ws = Regex::bytes(b" \t\r\n").zero_or_more();
+    let digits = Regex::range(b'0', b'9').one_or_more();
+    let signed = Regex::sequence([Regex::byte(b'-').optional(), digits]);
+    let slice = Regex::choice([
+        Regex::sequence([
+            signed.clone(),
+            ws.clone(),
+            Regex::byte(b':'),
+            ws.clone(),
+            signed.clone(),
+        ]),
+        Regex::sequence([signed.clone(), ws.clone(), Regex::byte(b':')]),
+        Regex::sequence([Regex::byte(b':'), ws.clone(), signed.clone()]),
+        Regex::byte(b':'),
+    ]);
+    Regex::sequence([
+        Regex::byte(b'['),
+        ws.clone(),
+        Regex::choice([signed, slice]),
+        ws,
+        Regex::byte(b']'),
+    ])
 }
 
 fn identifier_pattern() -> Regex {
@@ -2650,6 +2774,100 @@ mod tests {
             "SELECT a AT TIME ZONE FROM t;",
             "ALTER TABLE t DROP CONSTRAINT;",
             "CREATE TABLE p PARTITION OF parent FOR VALUES;",
+        ];
+        for src in invalid {
+            let tree = parser.parse(src).expect("parse SQL");
+            assert!(
+                tree.root().has_error(),
+                "expected SQL syntax error for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+    }
+
+    #[test]
+    fn smart_postgres_array_subscript_default_privileges_and_engine_options() {
+        let language = ironoak::Language::from_grammar(tables()).expect("load SQL grammar");
+        let mut parser = ironoak::Parser::new(language);
+
+        let valid = [
+            // ALTER DEFAULT PRIVILEGES (PostgreSQL)
+            "ALTER DEFAULT PRIVILEGES FOR ROLE \"postgres\" IN SCHEMA \"public\" GRANT ALL ON SEQUENCES TO \"postgres\";",
+            "ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT ALL ON FUNCTIONS TO anon, authenticated;",
+            "ALTER DEFAULT PRIVILEGES FOR USER app IN SCHEMA billing, core GRANT SELECT, INSERT ON TABLES TO reader WITH GRANT OPTION;",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE ON TYPES TO app_role;",
+            "ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON ROUTINES TO app_role;",
+            "ALTER DEFAULT PRIVILEGES GRANT USAGE, CREATE ON SCHEMAS TO app_role;",
+            "ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE GRANT OPTION FOR ALL ON TABLES FROM anon CASCADE;",
+            "ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES FROM public RESTRICT;",
+            // ARRAY[...] constructors & && overlap operator
+            "SELECT ARRAY['a', 'b', 'c'], array ['x', 'y'], ARRAY[]::text[] FROM t;",
+            "SELECT ARRAY[p], ARRAY['bytebase'] || CASE WHEN ok THEN ARRAY['x' || y] ELSE ARRAY[] END FROM t;",
+            "SELECT ds - ARRAY['useSsl', 'ca'] FROM t WHERE activity_list && ARRAY['a', 'b'];",
+            "SELECT ARRAY[ARRAY['nested'], ARRAY['ok']] FROM t;",
+            "SELECT ARRAY(SELECT id FROM t WHERE active IS TRUE);",
+            "CREATE POLICY p ON storage.objects FOR SELECT USING (bucket_id = 'avatars' AND allow_any(array['a', 'b']));",
+            // Subscripts & slices
+            "SELECT (regexp_match(c.payload->>'sheet', '/sheets/(\\d+)$'))[1]::int FROM c;",
+            "SELECT (ARRAY_AGG(spec_id ORDER BY spec_index))[1], arr[1][2], arr[-1], arr[1:3], arr[:3], arr[1:], arr[:] FROM t;",
+            "SELECT ARRAY['a', 'b'][1] FROM t;",
+            // SQL Server bracket identifiers remain completely intact
+            "SELECT [odd name] FROM [table name];",
+            "SELECT a [odd name] FROM [table name];",
+            "CREATE TABLE [PlaylistTrack] ([PlaylistId] INTEGER NOT NULL, CONSTRAINT [PK_PlaylistTrack] PRIMARY KEY ([PlaylistId]));",
+            "CREATE INDEX [IFK_AlbumArtistId] ON [Album] ([ArtistId]);",
+            // MySQL / ClickHouse ENGINE table option
+            "CREATE TABLE test_1 (Date Date) Engine=Memory;",
+            "CREATE TABLE test_2 (id INT) ENGINE = InnoDB;",
+            // ANALYZE & RESET (PostgreSQL / SQLite)
+            "ANALYZE;",
+            "ANALYZE public.users, orders;",
+            "ANALYZE VERBOSE public.users;",
+            "RESET ALL;",
+            "RESET search_path;",
+            // Unreserved new keywords remain valid as identifiers
+            "SELECT routines, types, schemas, engine FROM t;",
+        ];
+        for src in valid {
+            let tree = parser.parse(src).expect("parse SQL");
+            assert!(
+                !tree.root().has_error(),
+                "expected clean SQL parse for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+
+        // Verify distinct CST nodes and precedence: subscript binds tighter than `::` and `+`,
+        // and `array_constructor` is produced for ARRAY[...] while `array_subquery_expression`
+        // is preserved for ARRAY(SELECT ...).
+        let prec_sql = "SELECT (regexp_match(x, 'y'))[1]::int, arr[1] + 2, ARRAY['a', 'b'], ARRAY(SELECT 1) FROM t;";
+        let tree = parser.parse(prec_sql).expect("parse SQL precedence");
+        assert!(!tree.root().has_error(), "{}", tree.sexp());
+        let subs: Vec<_> = tree
+            .query_kind("subscript_expression")
+            .map(|n| std::str::from_utf8(n.text()).unwrap())
+            .collect();
+        assert!(
+            subs.contains(&"(regexp_match(x, 'y'))[1]") && subs.contains(&"arr[1]"),
+            "unexpected subscript_expression spans: {subs:?}"
+        );
+        assert_eq!(tree.query_kind("array_constructor").count(), 1);
+        assert_eq!(tree.query_kind("array_subquery_expression").count(), 1);
+
+        let invalid = [
+            "ALTER DEFAULT PRIVILEGES;",
+            "ALTER DEFAULT PRIVILEGES FOR ROLE r IN SCHEMA s GRANT SELECT ON TABLES;",
+            "ALTER DEFAULT PRIVILEGES GRANT SELECT ON INVALID_OBJ TO r;",
+            "ALTER DEFAULT PRIVILEGES REVOKE SELECT ON TABLES TO r;",
+            "SELECT ARRAY['a',] FROM t;",
+            "SELECT ARRAY[1, 2 FROM t;",
+            "SELECT ARRAY] FROM t;",
+            "SELECT [1] FROM t;",
+            "SELECT a && FROM t;",
+            "SELECT a && && b FROM t;",
+            "CREATE TABLE t (id INT) ENGINE =;",
+            "RESET;",
+            "ANALYZE public.users,;",
         ];
         for src in invalid {
             let tree = parser.parse(src).expect("parse SQL");

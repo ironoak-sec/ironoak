@@ -2094,6 +2094,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(for_word_tail, []);
     g.production(for_word_tail, [horizontal, for_word_tail]);
     g.production(for_word_tail, [word, for_words]);
+    // POSIX §2.9.4.2 / Bash §3.9.4.2: words after `in` are literal words, not assignments.
+    g.production(for_word_tail, [assignment_open, word_tail, for_words]);
     g.production(
         for_stmt,
         [
@@ -2464,6 +2466,42 @@ mod tests {
             "for do echo hi; done\n",
             "for argdo echo hi; done\n",
             "for arg do echo missing\n",
+        ] {
+            let tree = parser.parse(source).expect("parse malformed Bash");
+            assert!(
+                tree.root().has_error(),
+                "expected syntax error for {source:?}: {}",
+                tree.sexp()
+            );
+        }
+    }
+
+    #[test]
+    fn for_in_words_accept_key_value_forms_without_assignment_nodes() {
+        let language = ironoak::Language::from_grammar(tables()).expect("valid Bash grammar");
+        let mut parser = ironoak::Parser::new(language);
+        for source in [
+            "for name in A=1 B=2 C=3; do echo \"$name\"; done\n",
+            "for name in FOO+=bar BAZ=\"a b\" EMPTY=; do echo \"$name\"; done\n",
+            "select opt in MODE=fast MODE=safe; do echo \"$opt\"; done\n",
+            "for name in K=V1=V2 $VAR=ok; do echo \"$name\"; done\n",
+        ] {
+            let tree = parser.parse(source).expect("parse Bash");
+            assert!(
+                !tree.root().has_error(),
+                "expected valid Bash for {source:?}: {}",
+                tree.sexp()
+            );
+            assert!(
+                tree.query_kind("assignment").next().is_none(),
+                "for-in word must not produce an assignment node in {source:?}: {}",
+                tree.sexp()
+            );
+        }
+        for source in [
+            "for name in a=(1 2); do echo \"$name\"; done\n",
+            "for name in a=1 b=2 do echo \"$name\"; done\n",
+            "for name in a=1; do echo missing\n",
         ] {
             let tree = parser.parse(source).expect("parse malformed Bash");
             assert!(
