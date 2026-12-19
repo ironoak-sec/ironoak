@@ -807,11 +807,14 @@ fn build() -> OwnedGrammar {
         trynode,
         [ktry, colon, suite, excepts, bare_except, opt_else],
     );
-    b.production(trynode, [ktry, colon, suite, bare_except]);
-    b.production(trynode, [ktry, colon, suite, bare_except, finally_clause]);
+    b.production(trynode, [ktry, colon, suite, bare_except, opt_else]);
     b.production(
         trynode,
         [ktry, colon, suite, excepts, opt_else, finally_clause],
+    );
+    b.production(
+        trynode,
+        [ktry, colon, suite, bare_except, opt_else, finally_clause],
     );
     b.production(
         trynode,
@@ -1287,7 +1290,7 @@ fn build() -> OwnedGrammar {
 
     let dict_items = b.nonterminal("dict_items", false);
     let dict_entry = b.nonterminal("dict_entry", true);
-    b.production(dict_entry, [disj, colon, expr]);
+    b.production(dict_entry, [expr, colon, expr]);
     b.production(dict_entry, [power, expr]);
     b.production(dict_items, [dict_entry]);
     b.production(dict_items, [dict_items, comma, dict_entry]);
@@ -1513,7 +1516,7 @@ fn build() -> OwnedGrammar {
     b.production(non_soft_atom, [lcurly, named_expr, comprehension, rcurly]);
     b.production(
         non_soft_atom,
-        [lcurly, disj, colon, expr, comprehension, rcurly],
+        [lcurly, expr, colon, expr, comprehension, rcurly],
     );
 
     // Keep unused nonterminal check happy.

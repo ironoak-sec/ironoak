@@ -843,6 +843,67 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         }
     }
 
+    // `}` ends an expression even when preceded by `:`, `,`, `;`, or `\n` (e.g. Ruby 3.1
+    // shorthand hash `{ count: } if cond`, trailing comma `{ a: 1, } if cond`, or multiline
+    // hashes/blocks). Because `rbrace` uses `MODE_CLOSE` to preserve `#{...}` interpolation
+    // pops, switch to `expr_end` on the preceding separator/newline via lookahead prefix.
+    let rbrace_trivia = Regex::choice([
+        Regex::bytes(b" \t\r\n"),
+        Regex::sequence([
+            Regex::byte(b'#'),
+            Regex::Bytes(vec![(0, 9), (11, 12), (14, 255)]).zero_or_more(),
+            nl.clone(),
+        ]),
+    ])
+    .zero_or_more();
+    let nl_before_rbrace_lf = g.skip(
+        "nl_before_rbrace_lf",
+        Regex::sequence([Regex::byte(b'\n'), rbrace_trivia.clone(), Regex::byte(b'}')]),
+    );
+    let nl_before_rbrace_crlf = g.skip(
+        "nl_before_rbrace_crlf",
+        Regex::sequence([
+            Regex::literal("\r\n"),
+            rbrace_trivia.clone(),
+            Regex::byte(b'}'),
+        ]),
+    );
+    g.set_token_modes(nl_before_rbrace_lf, &base_modes);
+    g.set_token_modes(nl_before_rbrace_crlf, &base_modes);
+    for mode in base_modes {
+        g.mode_action(
+            mode,
+            nl_before_rbrace_lf,
+            begin_returning_to(expr_end).with_prefix(1),
+        );
+        g.mode_action(
+            mode,
+            nl_before_rbrace_crlf,
+            begin_returning_to(expr_end).with_prefix(2),
+        );
+    }
+    let colon_before_rbrace = g.terminal(
+        "colon_rbrace",
+        Regex::sequence([Regex::byte(b':'), rbrace_trivia.clone(), Regex::byte(b'}')]),
+        false,
+    );
+    let comma_before_rbrace = g.terminal(
+        "comma_rbrace",
+        Regex::sequence([Regex::byte(b','), rbrace_trivia.clone(), Regex::byte(b'}')]),
+        false,
+    );
+    let semi_before_rbrace = g.terminal(
+        "semi_rbrace",
+        Regex::sequence([Regex::byte(b';'), rbrace_trivia, Regex::byte(b'}')]),
+        false,
+    );
+    for tok in [colon_before_rbrace, comma_before_rbrace, semi_before_rbrace] {
+        g.set_token_modes(tok, &base_modes);
+        for mode in base_modes {
+            g.mode_action(mode, tok, switch(expr_end).with_prefix(1));
+        }
+    }
+
     let colon = g.terminal(":", Regex::byte(b':'), false);
     g.set_token_modes(colon, &expr_and_loop);
     for m in base_modes {
@@ -2349,7 +2410,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         kw_begin_hook,
         kw_end_hook,
         semi,
+        semi_before_rbrace,
         comma,
+        comma_before_rbrace,
         dot,
         safe_nav,
         scope_op,
@@ -2361,6 +2424,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         div_assign_op,
         cmp_op,
         colon,
+        colon_before_rbrace,
         div_op,
         mod_op,
         shl_op,
@@ -2424,6 +2488,14 @@ mod tests {
             "s = \"#{ foo { a: 1 } }\"\n",
             "h = { until: 1, while: 2 }\n",
             "return until stop\n",
+            "return { reason: :has_topics, count: } if count.positive?\n",
+            "attributes = { title: } if title\n",
+            "return { icons: ids.map { |id| { id: } }, has_more: } if missing.empty?\n",
+            "x = { a: 1, } if ok\n",
+            "x = { a: 1; } unless ok\n",
+            "x = {\n  a: 1\n} if ok\n",
+            "x = { a: # comment\n} if ok\n",
+            "s = \"#{ { a: } }\"\n",
         ] {
             let tree = parser.parse(source).expect("parse Ruby");
             assert!(
@@ -2437,6 +2509,8 @@ mod tests {
             "t = Thread.new { while running; sleep 0.05 }\n",
             "t = Thread.new { if ok; 1 }\n",
             "t = Thread.new { until stop; sleep 0.05; end\n",
+            "x = { a: }\nif ok\n  y = 1\n",
+            "x = { a: 1, }; if ok\n  y = 1\n",
         ] {
             let tree = parser.parse(source).expect("parse malformed Ruby");
             assert!(

@@ -646,3 +646,81 @@ fn tsx_deeply_nested_callback_braces_in_jsx_attributes() {
         ")\n",
     ));
 }
+
+#[test]
+fn smart_wave_spec_fixes_and_negatives() {
+    for src in [
+        // 1. `readonly <reserved-kw>` in TS object/interface types
+        "interface E { readonly import: { readonly default: string }; }\n",
+        "let s: { readonly at: string; readonly for: string } | undefined;\n",
+        "interface P { readonly private?: boolean; readonly class: string; }\n",
+        "type L = { a: string\n  as?: string\n  b: number\n};\n",
+        // 2. Arrow array destructuring defaults & rest patterns
+        "const f = ([, login = '', url = '']) => ({ login, url });\n",
+        "const g = ([a = 0, b = 0]) => a + b;\n",
+        "const h = (...[code, lang]: [string, string]) => code;\n",
+        // 3. `declare module` ambient function signature ASI before `}`
+        "declare module 'm' { export function f(): void }\n",
+        "declare module 'm' {\n  export function f<T>(x: T): Promise<T>\n}\n",
+        // 4. Contextual `async` in logical/unary/arrow-param positions
+        "if (generator && async) return 'async*';\n",
+        "if (async || !ok) return false;\n",
+        "const v = async ?? fallback;\n",
+        "const w = (!async && ok);\n",
+        "const p = (stmt, async) => async;\n",
+        // 5. Template expression ASI inside arrow blocks without breaking multiline expressions
+        "const x = `${(e: Event) => {\n  e.preventDefault()\n  this.f(a)\n}}`;\n",
+        "const y = `${\n  a ? b : c\n}`;\n",
+        "const z = `${\n  a\n  ? b\n  : c\n}`;\n",
+        // 6. Computed property binding, parenthesized `new`, parenthesized typeof index,
+        //    constructor_type assertion target, class_expression `as` in arrow body, leading `|` conditional
+        "const { ['k']: v } = obj;\n",
+        "const { [k]: _, ...rest } = obj;\n",
+        "const n = new (Ctor)(a);\n",
+        "const m = new (Mod).Worker(a);\n",
+        "const k = key as (typeof props)[number];\n",
+        "const P2 = function () {} as unknown as new () => Record<string, any>;\n",
+        "const d = (t: any) => class extends t { x = 1; } as any;\n",
+        "type U<T> = { [K in keyof T]: K extends\n  | 'a'\n  | 'b'\n  ? 1\n  : 2 };\n",
+    ] {
+        assert_ts_ok(src);
+    }
+
+    for src in [
+        "const f = ([, login = '', url = '']) => ({ login, url });\n",
+        "const g = ([a = 0, b = 0]) => a + b;\n",
+        "if (generator && async) return 'async*';\n",
+        "if (async || !ok) return false;\n",
+        "const w = (!async && ok);\n",
+        "const p = (stmt, async) => async;\n",
+        "const declare = (x) => x;\n",
+        "const y = `${\n  a ? b : c\n}`;\n",
+        "const n = new (Ctor)(a);\n",
+        "const m = new (Mod).Worker(a);\n",
+        "const { [k]: _, ...rest } = obj;\n",
+    ] {
+        assert_js_ok(src);
+    }
+
+    // Adversarial negative checks
+    for invalid in [
+        "interface E { readonly : }\n",
+        "const f = ([a = ]) => a;\n",
+        "declare module 'm' { export function f(: void }\n",
+        "const x = `${(e: Event) => {\n  e.preventDefault()\n  this.f(\n}}`;\n",
+        "const { []: v } = obj;\n",
+        "const n = new (Ctor.)(a);\n",
+        "const k = key as (typeof props)[;\n",
+        "const declare = (x: number) => x;\n",
+    ] {
+        assert_ts_err(invalid);
+    }
+    for invalid in [
+        "const f = ([a = ]) => a;\n",
+        "if (async || ) return false;\n",
+        "const w = (!async && );\n",
+        "const n = new (Ctor.)(a);\n",
+    ] {
+        assert_js_err(invalid);
+    }
+}
