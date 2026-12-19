@@ -5,6 +5,7 @@
 //! one structural engine driven by [`crate::roles::SyntaxRole`]. Zero security,
 //! taint, sink, sanitizer, or library logic lives in this crate.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use ironoak::{NodeRef, Tree};
@@ -314,7 +315,9 @@ fn walk_scope(cx: Ctx<'_>, root: N<'_, '_>, sc: &mut Scope<'_>) {
             && mods.iter().any(|m| m == "export")
         {
             let u = cx.unwrap(n);
-            if cx.role(u) == SyntaxRole::ClassDecl {
+            if cx.role(u) == SyntaxRole::ClassDecl
+                && (u.kind() != k || u.byte_range() != n.byte_range())
+            {
                 work.push(u);
                 continue;
             }
@@ -2587,7 +2590,7 @@ fn csharp_interp(lang: &str, text: &str, sp: Span) -> HirExpr {
             let (mut ex, mut dp) = (String::new(), 1usize);
             for ec in chars.by_ref() {
                 if ec == '{' {
-                    dp += 1;
+                    dp = dp.saturating_add(1);
                 } else if ec == '}' {
                     dp -= 1;
                     if dp == 0 {
@@ -3478,28 +3481,39 @@ pub(crate) fn extract_decl_flags(
 
 fn strip_outer_parens(s: &str) -> &str {
     let s = s.trim();
-    let mut leading_opens = Vec::new();
-    for (idx, ch) in s.char_indices() {
-        if ch == '(' {
-            leading_opens.push(idx);
-        } else if !ch.is_whitespace() {
-            break;
-        }
-    }
-    let mut trailing_closes = Vec::new();
-    for (idx, ch) in s.char_indices().rev() {
-        if ch == ')' {
-            trailing_closes.push(idx);
-        } else if !ch.is_whitespace() {
-            break;
-        }
-    }
-    let max_pairs = leading_opens.len().min(trailing_closes.len());
+    let leading_count = s
+        .chars()
+        .take_while(|ch| *ch == '(' || ch.is_whitespace())
+        .filter(|ch| *ch == '(')
+        .count();
+    let trailing_count = s
+        .chars()
+        .rev()
+        .take_while(|ch| *ch == ')' || ch.is_whitespace())
+        .filter(|ch| *ch == ')')
+        .count();
+    let max_pairs = leading_count.min(trailing_count);
     if max_pairs == 0 {
         return s;
     }
-    let mid_start = leading_opens[max_pairs - 1] + 1;
-    let mid_end = trailing_closes[max_pairs - 1];
+    let nth_open = |n: usize| {
+        s.char_indices()
+            .filter(|&(_, ch)| ch == '(')
+            .nth(n - 1)
+            .map(|(idx, _)| idx)
+    };
+    let nth_close = |n: usize| {
+        s.char_indices()
+            .rev()
+            .filter(|&(_, ch)| ch == ')')
+            .nth(n - 1)
+            .map(|(idx, _)| idx)
+    };
+    let (Some(last_open), Some(last_close)) = (nth_open(max_pairs), nth_close(max_pairs)) else {
+        return s;
+    };
+    let mid_start = last_open + 1;
+    let mid_end = last_close;
     if mid_start > mid_end {
         return s;
     }
@@ -3522,8 +3536,10 @@ fn strip_outer_parens(s: &str) -> &str {
     let strip = max_pairs.saturating_sub((-min_depth).max(0) as usize);
     if strip == 0 {
         s
+    } else if let (Some(open_idx), Some(close_idx)) = (nth_open(strip), nth_close(strip)) {
+        s[open_idx + 1..close_idx].trim()
     } else {
-        s[leading_opens[strip - 1] + 1..trailing_closes[strip - 1]].trim()
+        s
     }
 }
 
@@ -3743,18 +3759,47 @@ fn parse_mini_expr(lang: &str, t: &str, sp: Span) -> HirExpr {
         return lit_e(v, sp);
     }
     let mut dot_count = cur.bytes().filter(|&b| b == b'.').count();
+    let mut lit_budget = cur.len().saturating_mul(2).max(64);
     let mut fields = Vec::new();
     let mut base = None;
     while let Some((b, f)) = cur.rsplit_once('.') {
         fields.push(f.trim());
         dot_count = dot_count.saturating_sub(1);
         cur = b.trim();
-        let maybe_lit = dot_count <= 1
-            || matches!(
-                cur.as_bytes().first(),
-                Some(b'"' | b'\'' | b'`' | b'/' | b'$' | b'@' | b'#')
+        let bytes = cur.as_bytes();
+        let first = bytes.first().copied();
+        let last = bytes.last().copied();
+        let could_be_quoted = matches!(last, Some(b'"' | b'\'' | b'`' | b'#'))
+            && matches!(
+                first,
+                Some(
+                    b'"' | b'\''
+                        | b'`'
+                        | b'@'
+                        | b'$'
+                        | b'r'
+                        | b'R'
+                        | b'b'
+                        | b'B'
+                        | b'c'
+                        | b'u'
+                        | b'L'
+                )
             );
-        if maybe_lit && let Some(v) = parse_literal(lang, cur) {
+        let could_be_num =
+            dot_count <= 1 && matches!(first, Some(b'0'..=b'9' | b'+' | b'-' | b'.'));
+        let could_be_kw = dot_count == 0 && cur.len() <= 16;
+        let could_be_regex =
+            first == Some(b'/') && matches!(last, Some(b'/' | b'a'..=b'z' | b'A'..=b'Z'));
+        let maybe_lit = could_be_quoted || could_be_num || could_be_kw || could_be_regex;
+        if maybe_lit
+            && (dot_count <= 1 || lit_budget >= cur.len())
+            && {
+                lit_budget = lit_budget.saturating_sub(cur.len());
+                true
+            }
+            && let Some(v) = parse_literal(lang, cur)
+        {
             base = Some(lit_e(v, sp));
             break;
         }
@@ -3816,8 +3861,17 @@ pub(crate) fn flatten_kinds<'t, 'g>(root: N<'t, 'g>, kinds: &[&str]) -> Vec<N<'t
 }
 
 pub(crate) fn parse_int_lit(raw: &str) -> Option<i64> {
-    let s = raw.trim().replace('_', "");
-    let mut t = s.as_str();
+    let raw = raw.trim();
+    let first = raw.as_bytes().first().copied()?;
+    if !matches!(first, b'0'..=b'9' | b'-' | b'+') {
+        return None;
+    }
+    let s: Cow<'_, str> = if raw.contains('_') {
+        Cow::Owned(raw.replace('_', ""))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let mut t = s.as_ref();
     for sfx in "i128 u128 isize usize i64 u64 i32 u32 i16 u16 i8 u8 ull ULL llu LLU ll LL ul UL lu LU u U l L n".split_ascii_whitespace() {
         if let Some(h) = t.strip_suffix(sfx) && !h.is_empty() { t = h; break; }
     }
@@ -3853,16 +3907,21 @@ pub(crate) fn parse_literal(lang: &str, raw: &str) -> Option<HirLiteral> {
     if let Some(i) = parse_int_lit(t) {
         return Some(HirLiteral::Int(i));
     }
-    let f = t.replace('_', "");
+    let first = t.as_bytes().first().copied()?;
+    if !matches!(first, b'0'..=b'9' | b'.' | b'-' | b'+') || !t.contains(['.', 'e', 'E']) {
+        return None;
+    }
+    let f: Cow<'_, str> = if t.contains('_') {
+        Cow::Owned(t.replace('_', ""))
+    } else {
+        Cow::Borrowed(t)
+    };
     let f = f
         .strip_suffix("f64")
         .or_else(|| f.strip_suffix("f32"))
         .or_else(|| f.strip_suffix(['f', 'F', 'd', 'D', 'm', 'M']))
         .unwrap_or(&f);
-    (f.contains('.') || f.contains('e') || f.contains('E'))
-        .then(|| f.parse::<f64>().ok())
-        .flatten()
-        .map(HirLiteral::Float)
+    f.parse::<f64>().ok().map(HirLiteral::Float)
 }
 
 pub(crate) fn parse_assign_op(op: &str) -> Option<AssignOp> {

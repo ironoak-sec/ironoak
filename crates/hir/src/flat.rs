@@ -118,7 +118,7 @@ fn lower_top(cx: Ctx<'_>, items: &[NodeRef<'_, '_>], file: &mut HirFile, d: usiz
             if let Some(imp) = imp {
                 file.imports.push(imp);
             }
-            i = ni;
+            i = ni.max(i + 1);
             anns.clear();
             mods.clear();
             continue;
@@ -167,7 +167,7 @@ fn lower_top(cx: Ctx<'_>, items: &[NodeRef<'_, '_>], file: &mut HirFile, d: usiz
                 d + 1,
             );
             file.classes.push(cls);
-            i = ni;
+            i = ni.max(i + 1);
             continue;
         }
         if ["fun", "func"].contains(&t) {
@@ -181,7 +181,7 @@ fn lower_top(cx: Ctx<'_>, items: &[NodeRef<'_, '_>], file: &mut HirFile, d: usiz
                 d + 1,
             );
             file.functions.push(f);
-            i = ni;
+            i = ni.max(i + 1);
             continue;
         }
         let (s, ni) = lower_one_stmt(cx, items, i, d + 1);
@@ -366,7 +366,7 @@ fn lower_flat_class(
                     d + 1,
                 );
                 methods.push(m);
-                bi = nbi;
+                bi = nbi.max(bi + 1);
                 continue;
             }
             if ["val", "var", "let"].contains(&bt) {
@@ -788,7 +788,7 @@ fn lower_one_stmt(
                     if let Some(s) = s {
                         else_body.push(s);
                     }
-                    j = nj;
+                    j = nj.max(j + 1);
                 }
             }
             return (
@@ -1236,25 +1236,10 @@ fn lower_string(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirExpr {
     if d >= MAX_DEPTH {
         return raw_e(text, span);
     }
-    if find_first(n, |c| c.kind() == "interpolation").is_none() {
-        if cx.lang == "kotlin"
-            && text.starts_with('"')
-            && !text.starts_with("\"\"\"")
-            && text.contains('$')
-        {
-            return parse_kt_dollar(&text[1..text.len() - 1], span);
-        }
-        return lit_e(
-            HirLiteral::Str(
-                unescape_string(cx.lang, text)
-                    .unwrap_or_else(|| text.trim_matches(['"', '\'']).into()),
-            ),
-            span,
-        );
-    }
-    let (mut parts, mut stack) = (Vec::new(), vec![n]);
+    let (mut parts, mut stack, mut saw_interp) = (Vec::new(), vec![n], false);
     while let Some(c) = stack.pop() {
         if c.kind() == "interpolation" {
+            saw_interp = true;
             parts.push(HirTemplatePart::Expr(lower_expr(
                 cx,
                 &inner_items(c),
@@ -1272,6 +1257,26 @@ fn lower_string(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirExpr {
         let mut ck = cx.kids(c);
         ck.reverse();
         stack.extend(ck);
+    }
+    if !saw_interp {
+        if cx.lang == "kotlin"
+            && text.starts_with('"')
+            && !text.starts_with("\"\"\"")
+            && text.contains('$')
+        {
+            let inner = text
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or_else(|| text.strip_prefix('"').unwrap_or(text));
+            return parse_kt_dollar(inner, span);
+        }
+        return lit_e(
+            HirLiteral::Str(
+                unescape_string(cx.lang, text)
+                    .unwrap_or_else(|| text.trim_matches(['"', '\'']).into()),
+            ),
+            span,
+        );
     }
     HirExpr::Template { parts, span }
 }

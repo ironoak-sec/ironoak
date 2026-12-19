@@ -287,11 +287,15 @@ pub fn classify_type(language: &str, raw_ty: &str) -> HirTypeKind {
     parsed.kind
 }
 
+use std::collections::VecDeque;
+
+const MAX_ARRAY_DIMS: usize = 256;
+
 /// Parses a raw syntactic type string into a structured [`HirType`].
 pub fn parse_type(language: &str, raw_ty: &str) -> HirType {
-    let raw = raw_ty.trim().to_string();
+    let raw_trimmed = raw_ty.trim();
     let mut out = HirType {
-        raw: raw.clone(),
+        raw: raw_trimmed.to_string(),
         kind: HirTypeKind::Named,
         pointer_depth: 0,
         array_dims: Vec::new(),
@@ -300,25 +304,30 @@ pub fn parse_type(language: &str, raw_ty: &str) -> HirType {
         is_reference: false,
         is_mutable_ref: false,
     };
-    if raw.is_empty() {
+    if raw_trimmed.is_empty() {
         return out;
     }
 
-    let mut s = raw.as_str();
+    let mut s = raw_trimmed;
 
     // Handle TypeScript / Python / PHP nullable unions: `T | null`, `T | undefined`, `T | None`
     if s.contains('|') {
-        let mut non_null_parts = Vec::new();
+        let mut single_non_null = None;
+        let mut multiple = false;
         for part in s.split('|') {
             let p = part.trim();
             if matches!(p, "null" | "undefined" | "None" | "nil") {
                 out.is_nullable = true;
             } else if !p.is_empty() {
-                non_null_parts.push(p);
+                if single_non_null.is_some() {
+                    multiple = true;
+                } else {
+                    single_non_null = Some(p);
+                }
             }
         }
-        if non_null_parts.len() == 1 {
-            s = non_null_parts[0];
+        if !multiple && let Some(only) = single_non_null {
+            s = only;
         }
     }
 
@@ -417,8 +426,7 @@ pub fn parse_type(language: &str, raw_ty: &str) -> HirType {
     if language == "rust" && s.starts_with('[') && s.ends_with(']') {
         let inner = &s[1..s.len() - 1];
         if let Some((elem, len_s)) = inner.rsplit_once(';') {
-            let len = len_s.trim().replace('_', "").parse::<usize>().ok();
-            out.array_dims.push(len);
+            out.array_dims.push(parse_array_len(len_s));
             s = elem.trim();
         } else {
             out.array_dims.push(None);
@@ -434,9 +442,11 @@ pub fn parse_type(language: &str, raw_ty: &str) -> HirType {
                 let len = if inside.is_empty() {
                     None
                 } else {
-                    inside.parse::<usize>().ok()
+                    parse_array_len(inside)
                 };
-                out.array_dims.push(len);
+                if out.array_dims.len() < MAX_ARRAY_DIMS {
+                    out.array_dims.push(len);
+                }
                 s = s[close + 1..].trim();
             } else {
                 break;
@@ -445,29 +455,41 @@ pub fn parse_type(language: &str, raw_ty: &str) -> HirType {
     }
 
     // Trailing C/C++/Java/C#/TS array brackets `T[64]`, `T[4][8]`, `T[]`
-    let mut trailing_dims = Vec::new();
+    // Scan backward stopping at `]` or `[` so nested/malformed brackets stay O(N).
+    let mut trailing_dims = VecDeque::new();
     loop {
         let trimmed = s.trim_end();
-        if trimmed.ends_with(']')
-            && let Some(open) = trimmed.rfind('[')
-        {
-            let inside = trimmed[open + 1..trimmed.len() - 1].trim();
-            let len = if inside.is_empty() {
-                None
-            } else {
-                inside
-                    .split(';')
-                    .next_back()
-                    .and_then(|n| n.trim().parse::<usize>().ok())
-            };
-            trailing_dims.push(len);
-            s = trimmed[..open].trim_end();
-        } else {
+        let Some(without_close) = trimmed.strip_suffix(']') else {
             break;
+        };
+        let mut open = None;
+        for (idx, b) in without_close.bytes().enumerate().rev() {
+            if b == b'[' {
+                open = Some(idx);
+                break;
+            }
+            if b == b']' {
+                break;
+            }
         }
+        let Some(open) = open else {
+            break;
+        };
+        let inside = without_close[open + 1..].trim();
+        let len = if inside.is_empty() {
+            None
+        } else {
+            inside.split(';').next_back().and_then(parse_array_len)
+        };
+        if trailing_dims.len() == MAX_ARRAY_DIMS {
+            trailing_dims.pop_front();
+        }
+        trailing_dims.push_back(len);
+        s = without_close[..open].trim_end();
     }
-    trailing_dims.reverse();
-    out.array_dims.extend(trailing_dims);
+    let remaining_dims = MAX_ARRAY_DIMS.saturating_sub(out.array_dims.len());
+    out.array_dims
+        .extend(trailing_dims.into_iter().rev().take(remaining_dims));
 
     // Trailing C/C++ references (`&&`, `&`), pointers (`*`, `* const`), and `const`
     loop {
@@ -544,12 +566,47 @@ fn strip_kw_suffix<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
     }
 }
 
+fn parse_array_len(raw: &str) -> Option<usize> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut val = 0usize;
+    let mut saw_digit = false;
+    for b in s.bytes() {
+        if b == b'_' {
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        saw_digit = true;
+        val = val.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+    }
+    saw_digit.then_some(val)
+}
+
 fn classify_base_scalar(language: &str, s: &str) -> HirTypeKind {
     // Normalize repeated whitespace for multi-word C/C++ types like `unsigned   long long`
-    let norm;
+    // without heap allocation; all known scalar spellings fit in 32 bytes.
+    let mut norm_buf = [0u8; 32];
     let s = if s.contains("  ") {
-        norm = s.split_whitespace().collect::<Vec<_>>().join(" ");
-        norm.as_str()
+        let mut len = 0usize;
+        for (i, w) in s.split_whitespace().enumerate() {
+            if i > 0 {
+                if len >= norm_buf.len() {
+                    return HirTypeKind::Named;
+                }
+                norm_buf[len] = b' ';
+                len += 1;
+            }
+            if len + w.len() > norm_buf.len() || !w.is_ascii() {
+                return HirTypeKind::Named;
+            }
+            norm_buf[len..len + w.len()].copy_from_slice(w.as_bytes());
+            len += w.len();
+        }
+        std::str::from_utf8(&norm_buf[..len]).unwrap_or(s)
     } else {
         s
     };

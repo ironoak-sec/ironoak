@@ -93,7 +93,7 @@ fn parse_php_pcre(s: &str) -> Option<(String, String)> {
         } else if ch == '\\' {
             escaped = true;
         } else if paired && ch == open {
-            depth += 1;
+            depth = depth.checked_add(1)?;
         } else if ch == close_delim {
             depth -= 1;
             if depth == 0 {
@@ -212,6 +212,9 @@ fn unescape_swift(s: &str) -> Option<String> {
     if s.starts_with('#') {
         let hashes = s.chars().take_while(|&c| c == '#').count();
         if let Some(after) = s.get(hashes..)?.strip_prefix("\"\"\"") {
+            if after.len() < 3 + hashes || !after.ends_with('#') {
+                return None;
+            }
             let closing = format!("\"\"\"{}", "#".repeat(hashes));
             return Some(scan_single_delimited(after, &closing, false)?.to_string());
         }
@@ -255,8 +258,12 @@ fn unescape_php(s: &str) -> Option<String> {
 fn unescape_c_like(s: &str) -> Option<String> {
     if let Some(r_body) = s.strip_prefix("R\"").or_else(|| s.strip_prefix("u8R\"")) {
         let paren = r_body.find('(')?;
+        let after_paren = r_body.get(paren + 1..)?;
+        if after_paren.len() < paren + 2 || !after_paren.ends_with('"') {
+            return None;
+        }
         let closing = format!("){}\"", r_body.get(..paren)?);
-        return Some(scan_single_delimited(r_body.get(paren + 1..)?, &closing, false)?.to_string());
+        return Some(scan_single_delimited(after_paren, &closing, false)?.to_string());
     }
     let body = s
         .strip_prefix("u8")
@@ -281,8 +288,8 @@ fn scan_single_delimited<'a>(
 ) -> Option<&'a str> {
     if !backslash && closing.len() > 4 {
         let prefix = after_open.strip_suffix(closing)?;
-        return (kmp_find(after_open.as_bytes(), closing.as_bytes()) == Some(prefix.len()))
-            .then_some(prefix);
+        // `str::find` uses Crochemore-Perrin Two-Way: O(N + M) time and O(1) memory.
+        return (after_open.find(closing) == Some(prefix.len())).then_some(prefix);
     }
     let mut iter = after_open.char_indices();
     while let Some((idx, ch)) = iter.next() {
@@ -299,52 +306,21 @@ fn scan_single_delimited<'a>(
     None
 }
 
-fn kmp_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    if needle.len() > haystack.len() {
-        return None;
-    }
-    let mut lps = vec![0usize; needle.len()];
-    let (mut len, mut i) = (0usize, 1usize);
-    while i < needle.len() {
-        if needle[i] == needle[len] {
-            len += 1;
-            lps[i] = len;
-            i += 1;
-        } else if len > 0 {
-            len = lps[len - 1];
-        } else {
-            lps[i] = 0;
-            i += 1;
-        }
-    }
-    let (mut h, mut n) = (0usize, 0usize);
-    while h < haystack.len() {
-        if haystack[h] == needle[n] {
-            h += 1;
-            n += 1;
-            if n == needle.len() {
-                return Some(h - n);
-            }
-        } else if n > 0 {
-            n = lps[n - 1];
-        } else {
-            h += 1;
-        }
-    }
-    None
-}
-
 fn scan_hash_delimited(s: &str) -> Option<String> {
     let hashes = s.chars().take_while(|&c| c == '#').count();
     let after_open = s.get(hashes..)?.strip_prefix('"')?;
+    let expected_end = if hashes > 0 { '#' } else { '"' };
+    if after_open.len() < 1 + hashes || !after_open.ends_with(expected_end) {
+        return None;
+    }
     let closing = format!("\"{}", "#".repeat(hashes));
     Some(scan_single_delimited(after_open, &closing, false)?.to_string())
 }
 
 fn scan_doubled_quote(after_open: &str, quote: char) -> Option<String> {
+    if !after_open.ends_with(quote) {
+        return None;
+    }
     let (mut out, mut chars) = (
         String::with_capacity(after_open.len()),
         after_open.char_indices().peekable(),
@@ -443,17 +419,25 @@ fn push_hex(chars: &mut Peekable<Chars<'_>>, count: usize, out: &mut String) {
 fn push_unicode(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
     if chars.peek() == Some(&'{') {
         chars.next();
-        let mut hex = String::new();
+        let mut val = 0u32;
+        let mut saw_digit = false;
+        let mut overflow = false;
         for c in chars.by_ref() {
             if c == '}' {
                 break;
             }
-            if c.is_ascii_hexdigit() {
-                hex.push(c);
+            if let Some(d) = c.to_digit(16) {
+                saw_digit = true;
+                if let Some(next) = val.checked_mul(16).and_then(|v| v.checked_add(d)) {
+                    val = next;
+                } else {
+                    overflow = true;
+                }
             }
         }
-        if let Ok(code) = u32::from_str_radix(&hex, 16)
-            && let Some(c) = char::from_u32(code)
+        if saw_digit
+            && !overflow
+            && let Some(c) = char::from_u32(val)
         {
             out.push(c);
         }
