@@ -3263,45 +3263,50 @@ pub unsafe extern "C" fn ironoak_tree_root(tree: *const Tree<'static>) -> u32 {
     unsafe { (*tree).root }
 }
 
-/// Returns a pointer to the contiguous [`Node`] arena of `tree` and writes the node count to `count_out` (if non-null).
+/// Returns a pointer to the contiguous [`Node`] arena of `tree` and writes the node count to `count_out` (if non-null and aligned).
 ///
 /// # Safety
-/// `tree` must be null or a valid pointer to a [`Tree`]. `count_out`, if non-null, must be writable.
+/// `tree` must be null or a valid, properly aligned pointer to a [`Tree`]. `count_out`, if non-null and aligned, must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ironoak_tree_nodes(
     tree: *const Tree<'static>,
     count_out: *mut u32,
 ) -> *const Node {
-    if tree.is_null() {
-        if !count_out.is_null() {
+    if tree.is_null() || !tree.is_aligned() {
+        if !count_out.is_null() && count_out.is_aligned() {
             unsafe { *count_out = 0 };
         }
         return std::ptr::null();
     }
     let t = unsafe { &*tree };
     let nodes = t.nodes();
-    if !count_out.is_null() {
+    if !count_out.is_null() && count_out.is_aligned() {
         unsafe { *count_out = nodes.len() as u32 };
     }
     nodes.as_ptr()
 }
 
-/// Returns `true` if `tree` is null or its root node contains syntax errors.
+/// Returns `true` if `tree` is null, unaligned, has an out-of-bounds root, or its root node contains syntax errors.
 ///
 /// # Safety
-/// `tree` must be null or a valid pointer to a [`Tree`].
+/// `tree` must be null or a valid, properly aligned pointer to a [`Tree`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ironoak_tree_has_error(tree: *const Tree<'static>) -> bool {
-    if tree.is_null() {
+    if tree.is_null() || !tree.is_aligned() {
         return true;
     }
-    unsafe { (*tree).root().has_error() }
+    let t = unsafe { &*tree };
+    let root = t.root as usize;
+    if root >= t.node_count || root >= t.nodes.len() {
+        return true;
+    }
+    t.root().has_error()
 }
 
-/// Resolves `byte` into zero-based `(row, column)` coordinates and writes them to `row_out` and `col_out`.
+/// Resolves `byte` into zero-based `(row, column)` coordinates and writes them to `row_out` and `col_out` (if non-null and aligned).
 ///
 /// # Safety
-/// `tree` must be a valid pointer to a [`Tree`], and `row_out` / `col_out` (if non-null) must be writable.
+/// `tree` must be null or a valid, properly aligned pointer to a [`Tree`], and `row_out` / `col_out` (if non-null and aligned) must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ironoak_tree_point_for_byte(
     tree: *const Tree<'static>,
@@ -3309,20 +3314,20 @@ pub unsafe extern "C" fn ironoak_tree_point_for_byte(
     row_out: *mut usize,
     col_out: *mut usize,
 ) {
-    if tree.is_null() {
-        if !row_out.is_null() {
+    if tree.is_null() || !tree.is_aligned() {
+        if !row_out.is_null() && row_out.is_aligned() {
             unsafe { *row_out = 0 };
         }
-        if !col_out.is_null() {
+        if !col_out.is_null() && col_out.is_aligned() {
             unsafe { *col_out = 0 };
         }
         return;
     }
     let point = unsafe { (*tree).point_for_byte(byte) };
-    if !row_out.is_null() {
+    if !row_out.is_null() && row_out.is_aligned() {
         unsafe { *row_out = point.row };
     }
-    if !col_out.is_null() {
+    if !col_out.is_null() && col_out.is_aligned() {
         unsafe { *col_out = point.column };
     }
 }
@@ -3496,5 +3501,56 @@ mod dos_unit_tests {
         assert!(!parser.try_grow_for_status(abi::INVALID_TABLE, &ambig));
         assert!(!parser.try_grow_for_status(STATUS_RESUME_FALLBACK, &ambig));
         assert_eq!(parser.node_capacity, MAX_AUTO_NODES);
+    }
+
+    #[test]
+    fn tree_ffi_checks_alignment_and_root_bounds() {
+        let root_sym = Language::json().symbol_for_name("document").unwrap();
+        let bad_root_tree = synthetic_tree(
+            vec![Node {
+                symbol: root_sym,
+                flags: NODE_NAMED,
+                start_byte: 0,
+                end_byte: 2,
+                first_child: abi::NONE,
+                last_child: abi::NONE,
+                next_sibling: abi::NONE,
+                parent: abi::NONE,
+            }],
+            99,
+        );
+        assert!(unsafe { ironoak_tree_has_error(&bad_root_tree) });
+
+        let unaligned_tree = std::ptr::without_provenance::<Tree<'static>>(1);
+        assert!(unsafe { ironoak_tree_has_error(unaligned_tree) });
+
+        let mut buf_u32 = [0xAAu8; 16];
+        let unaligned_count = unsafe { buf_u32.as_mut_ptr().add(1).cast::<u32>() };
+        assert!(!unaligned_count.is_aligned());
+        let ptr = unsafe { ironoak_tree_nodes(&bad_root_tree, unaligned_count) };
+        assert!(!ptr.is_null());
+        assert!(buf_u32.iter().all(|&b| b == 0xAA));
+
+        let ptr_null = unsafe { ironoak_tree_nodes(unaligned_tree, unaligned_count) };
+        assert!(ptr_null.is_null());
+        assert!(buf_u32.iter().all(|&b| b == 0xAA));
+
+        let mut buf_row = [0xBBu8; 32];
+        let mut buf_col = [0xCCu8; 32];
+        let unaligned_row = unsafe { buf_row.as_mut_ptr().add(1).cast::<usize>() };
+        let unaligned_col = unsafe { buf_col.as_mut_ptr().add(1).cast::<usize>() };
+        assert!(!unaligned_row.is_aligned());
+        assert!(!unaligned_col.is_aligned());
+        unsafe { ironoak_tree_point_for_byte(&bad_root_tree, 1, unaligned_row, unaligned_col) };
+        assert!(buf_row.iter().all(|&b| b == 0xBB));
+        assert!(buf_col.iter().all(|&b| b == 0xCC));
+        unsafe { ironoak_tree_point_for_byte(unaligned_tree, 1, unaligned_row, unaligned_col) };
+        assert!(buf_row.iter().all(|&b| b == 0xBB));
+        assert!(buf_col.iter().all(|&b| b == 0xCC));
+
+        let mut row = usize::MAX;
+        let mut col = usize::MAX;
+        unsafe { ironoak_tree_point_for_byte(unaligned_tree, 1, &mut row, &mut col) };
+        assert_eq!((row, col), (0, 0));
     }
 }

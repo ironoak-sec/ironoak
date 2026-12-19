@@ -585,8 +585,12 @@ impl OwnedGrammar {
             validate_prefix_alternatives(
                 &alternatives,
                 &symbol_flags,
-                classifiers.as_deref().expect("ABI5 classifiers"),
-                reductions.as_deref().expect("ABI5 reduction actions"),
+                classifiers
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing ABI5 classifiers"))?,
+                reductions
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing ABI5 reduction actions"))?,
                 mode_actions.as_deref(),
             )?;
             Some(alternatives.into_boxed_slice())
@@ -1059,7 +1063,9 @@ impl OwnedGrammar {
             {
                 return Err(invalid("invalid context metadata entry"));
             }
-            let scope_actions = scope_actions.as_ref().expect("ABI3 scope table");
+            let scope_actions = scope_actions
+                .as_ref()
+                .ok_or_else(|| invalid("missing ABI3 scope table"))?;
             if scope_actions
                 .iter()
                 .zip(parse_actions.iter())
@@ -1101,8 +1107,12 @@ impl OwnedGrammar {
             validate_prefix_alternatives(
                 alternatives,
                 &symbol_flags,
-                classifiers.as_deref().expect("ABI5 classifiers"),
-                reductions.as_deref().expect("ABI5 reduction actions"),
+                classifiers
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing ABI5 classifiers"))?,
+                reductions
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing ABI5 reduction actions"))?,
                 mode_actions.as_deref(),
             )?;
         }

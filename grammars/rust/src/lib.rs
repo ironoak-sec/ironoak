@@ -1828,6 +1828,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(condition_top, [condition_expr]);
     g.production(condition_top, [condition_and, andand, let_tail]);
     g.production(condition_top, [let_tail]);
+    g.production(condition_top, [block]);
+    g.production(condition_top, [block, andand, let_tail]);
     for (
         expression,
         assignment,
@@ -2107,78 +2109,80 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             g.production(atom, [loop_expr]);
             g.production(atom, [while_expr]);
             g.production(atom, [for_expr]);
-            // Allow `block` as a non-left-edge operand/subexpression without creating
-            // conflicts against `block_initializer`, `block_argument`, or
-            // `block_match_arm`. Left-edge block operator chains live in `block_left_expr`.
-            g.production(atom, [lp, block, rp]);
-            g.production(atom, [ls, expr, semi, block, rs]);
-            g.production(atom, [ls, block, semi, expr, rs]);
-            g.production(atom, [ls, block, semi, block, rs]);
-            for op in [minus, bang, star, amp] {
-                g.production(prefix, [op, block]);
+            g.production(assignment, [yield_kw, block]);
+        }
+        // Allow `block` as a non-left-edge operand/subexpression without creating
+        // conflicts against `block_initializer`, `block_argument`, or
+        // `block_match_arm`. Left-edge block operator chains live in `block_left_expr`.
+        g.production(atom, [lp, block, rp]);
+        g.production(atom, [ls, expr, semi, block, rs]);
+        g.production(atom, [ls, block, semi, expr, rs]);
+        g.production(atom, [ls, block, semi, block, rs]);
+        for op in [minus, bang, star, amp] {
+            g.production(prefix, [op, block]);
+        }
+        g.production(prefix, [amp, mut_kw, block]);
+        g.production(prefix, [amp, raw_kw, const_kw, block]);
+        g.production(prefix, [amp, raw_kw, mut_kw, block]);
+        for op_rhs in [
+            vec![andand, block],
+            vec![andand, mut_kw, block],
+            vec![andand, raw_kw, const_kw, block],
+            vec![andand, raw_kw, mut_kw, block],
+        ] {
+            let shift_rule = g.production_id(prefix, op_rhs);
+            for &reduce_rule in &range_from_reduces {
+                g.commit_shift(reduce_rule, shift_rule, andand);
             }
-            g.production(prefix, [amp, mut_kw, block]);
-            g.production(prefix, [amp, raw_kw, const_kw, block]);
-            g.production(prefix, [amp, raw_kw, mut_kw, block]);
-            for op_rhs in [
-                vec![andand, block],
-                vec![andand, mut_kw, block],
-                vec![andand, raw_kw, const_kw, block],
-                vec![andand, raw_kw, mut_kw, block],
-            ] {
-                let shift_rule = g.production_id(prefix, op_rhs);
-                for &reduce_rule in &range_from_reduces {
-                    g.commit_shift(reduce_rule, shift_rule, andand);
-                }
+            if expression == expr {
                 expr_andand_shifts.push(shift_rule);
             }
-            g.production(suffix, [suffix, ls, block, rs]);
-            for (normal, trailing, _lower, _lower_tail, ops) in [
-                (bitor, bitor_tail, bitxor, bitxor_tail, vec![pipe]),
-                (bitxor, bitxor_tail, bitand, bitand_tail, vec![caret]),
-                (bitand, bitand_tail, shift_nt, shift_nt_tail, vec![amp]),
-                (shift_nt, shift_nt_tail, add, additive_tail, vec![shl]),
-                (
-                    add,
-                    additive_tail,
-                    mul,
-                    multiplicative_tail,
-                    vec![plus, minus],
-                ),
-                (
-                    mul,
-                    multiplicative_tail,
-                    conversion,
-                    conversion_tail,
-                    vec![star, slash, percent],
-                ),
-            ] {
-                for op in ops {
-                    for left in [normal, trailing] {
-                        if op == shl && left == trailing {
-                            continue;
-                        }
-                        g.production(normal, [left, op, block]);
+        }
+        g.production(suffix, [suffix, ls, block, rs]);
+        for (normal, trailing, _lower, _lower_tail, ops) in [
+            (bitor, bitor_tail, bitxor, bitxor_tail, vec![pipe]),
+            (bitxor, bitxor_tail, bitand, bitand_tail, vec![caret]),
+            (bitand, bitand_tail, shift_nt, shift_nt_tail, vec![amp]),
+            (shift_nt, shift_nt_tail, add, additive_tail, vec![shl]),
+            (
+                add,
+                additive_tail,
+                mul,
+                multiplicative_tail,
+                vec![plus, minus],
+            ),
+            (
+                mul,
+                multiplicative_tail,
+                conversion,
+                conversion_tail,
+                vec![star, slash, percent],
+            ),
+        ] {
+            for op in ops {
+                for left in [normal, trailing] {
+                    if op == shl && left == trailing {
+                        continue;
                     }
+                    g.production(normal, [left, op, block]);
                 }
             }
-            for op in [lt, gt, le, ge, eqeq, ne] {
-                g.production(operand, [operand, op, block]);
-                if op != lt {
-                    g.production(operand, [operand_tail, op, block]);
-                }
+        }
+        for op in [lt, gt, le, ge, eqeq, ne] {
+            g.production(operand, [operand, op, block]);
+            if op != lt {
+                g.production(operand, [operand_tail, op, block]);
             }
-            g.production(operand, [operand, gt, gt, block]);
-            g.production(operand, [operand_tail, gt, gt, block]);
-            g.production(and, [and, andand, block]);
-            g.production(or, [or, oror, block]);
-            for op in [
-                eq, add_eq, sub_eq, mul_eq, div_eq, rem_eq, bit_and_eq, bit_xor_eq, bit_or_eq,
-                shl_eq, shr_eq,
-            ] {
-                g.production(assignment, [or, op, block]);
-            }
-            g.production(assignment, [yield_kw, block]);
+        }
+        g.production(operand, [operand, gt, gt, block]);
+        g.production(operand, [operand_tail, gt, gt, block]);
+        g.production(and, [and, andand, block]);
+        g.production(or, [or, oror, block]);
+        for op in [
+            eq, add_eq, sub_eq, mul_eq, div_eq, rem_eq, bit_and_eq, bit_xor_eq, bit_or_eq, shl_eq,
+            shr_eq,
+        ] {
+            g.production(assignment, [or, op, block]);
         }
         g.production(lambda, [pipe, closure_params, pipe, expression]);
         g.production(lambda, [move_kw, pipe, closure_params, pipe, expression]);
@@ -2823,7 +2827,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     // `ExpressionWithBlock` in iterator position (`match`, `if`, `loop`, `while`, `for`).
     // `gen_block` is excluded here because `gen` is a contextual identifier in editions <= 2021
     // (`for x in gen { ... }` must parse `gen` as the iterator variable).
-    for iter_expr in [match_expr, if_expr, loop_expr, while_expr, for_expr] {
+    for iter_expr in [block, match_expr, if_expr, loop_expr, while_expr, for_expr] {
         g.production(for_expr, [for_kw, let_pattern, in_kw, iter_expr, block]);
         g.production(
             for_expr,
@@ -2861,6 +2865,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             match_arms,
             rb,
         ],
+    );
+    g.production(
+        match_expr,
+        [match_kw, block, lb, opt_inner_attributes, match_arms, rb],
     );
     g.production(match_arms, []);
     g.production(match_arms, [match_arm_list]);

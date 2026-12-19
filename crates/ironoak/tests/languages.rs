@@ -4691,6 +4691,40 @@ fn rust_struct_expressions_keep_condition_bodies_separate() {
 }
 
 #[test]
+fn rust_condition_blocks_parse_in_conditions_and_let_chains() {
+    let language = Language::rust();
+    for source in [
+        "fn f(a: bool, c: Option<i32>) { let mut b = 0; if a && { b = 1; true } && let Some(v) = c { use_v(v, b); } }",
+        "fn f() { if { true } {} }",
+        "fn f(a: bool) { if a || { false } {} }",
+        "fn f() { while { next() } {} }",
+        "fn f(xs: Vec<i32>) { for x in { xs } { use_x(x); } }",
+        "fn f(v: i32) { match { v } { _ => () } }",
+        "fn f(a: usize) { for x in a.. {} }",
+        "fn f(x: i32, a: bool) { match x { p if a && { ok(p) } => () , _ => () } }",
+    ] {
+        let tree = Parser::new(language).parse(source).unwrap();
+        assert_eq!(
+            tree.statistics().errors,
+            0,
+            "failed to parse `{source}`: {}",
+            tree.sexp()
+        );
+        assert_tree(&tree);
+    }
+    // Struct literals remain rejected in unparenthesized condition position.
+    for source in [
+        "fn f() { if Foo { a: 1 } {} }",
+        "fn f() { while Foo { a: 1 } {} }",
+        "fn f() { for x in Foo { a: 1 } {} }",
+    ] {
+        let tree = Parser::new(language).parse(source).unwrap();
+        assert!(tree.root().has_error(), "accepted `{source}`");
+        assert_tree(&tree);
+    }
+}
+
+#[test]
 fn rust_tuple_function_types_and_macro_items_keep_trees() {
     let source = "#![doc = include_str!(\"guide.md\")] \
         struct Value { #[doc = \"field\"] field: i32 } \
