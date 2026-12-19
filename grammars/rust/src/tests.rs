@@ -501,3 +501,28 @@ fn prefix_inclusive_range_expressions_and_precedence() {
         assert_invalid(invalid);
     }
 }
+
+#[test]
+fn macro_logical_rep_separators_and_for_block_iterators() {
+    for source in [
+        "macro_rules! m { ($( $($f:ident)||* ),*) => { $( $(true)&&* );* }; }",
+        "macro_rules! eq { ($($f:ident)*) => { $($f == &other.$f)&&* }; }",
+        "macro_rules! opt { ($($f:expr)||?) => { $($f)||+ }; }",
+        "fn f(x: u8) { for v in match x { 0 => [1], _ => [2] } { let _ = v; } }",
+        "fn f(c: bool) { for v in if c { [1] } else { [2] } { let _ = v; } }",
+        "fn f(gen: [u8; 1]) { for v in gen { let _ = v; } }",
+        "fn f() { 'outer: for v in match 1 { _ => [1] } { break 'outer; } }",
+    ] {
+        assert_valid(source);
+    }
+    for invalid in [
+        "macro_rules! bad { ($($f:ident)||) => {}; }",
+        "macro_rules! bad { ($($f:ident)&&) => {}; }",
+        "macro_rules! bad { ($($f:ident)&& &&*) => {}; }",
+        "fn bad(x: u8) { for v in match x { 0 => } {} }",
+        "fn bad(c: bool) { for v in if c { [1] } { let _ = v; } }",
+        "fn bad() { for v in S { a: 1 } { let _ = v; } }",
+    ] {
+        assert_invalid(invalid);
+    }
+}

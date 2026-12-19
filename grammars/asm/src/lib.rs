@@ -237,6 +237,9 @@ fn build() -> OwnedGrammar {
             ci_word("label"),
         ]),
     );
+    // SuperH SH64 GAS unary relocation operator (`datalabel sym`).
+    // Restricted to GAS mid-statement modes so a line-start label `datalabel:` stays valid.
+    let datalabel_kw = token(&mut g, "datalabel", ci_word("datalabel"));
     let nasm_data_kw = token(
         &mut g,
         "data_keyword",
@@ -331,6 +334,11 @@ fn build() -> OwnedGrammar {
     // --- Post-increment `+` / `++` (SH `@r4+`, m68k `(%sp)+`, AVR32 `sp++`, MetaG `[A0StP++]`) ---
     let plus_plus = token(&mut g, "++", Regex::literal("++"));
     let post_inc_plus = token(&mut g, "post_inc_plus", post_inc_plus_pattern());
+    let post_inc_bracket_plus = token(
+        &mut g,
+        "post_inc_bracket_plus",
+        post_inc_bracket_plus_pattern(),
+    );
     let rparen_post_inc = token(&mut g, "rparen_post_inc", rparen_post_inc_pattern());
 
     // --- Multi-char operators ---
@@ -391,8 +399,10 @@ fn build() -> OwnedGrammar {
     g.set_token_modes(reloc_op, &mid_modes);
     g.set_token_modes(plus_plus, &gas_mid_modes);
     g.set_token_modes(post_inc_plus, &gas_mid_modes);
+    g.set_token_modes(post_inc_bracket_plus, &mid_modes);
     g.set_token_modes(rparen_post_inc, &gas_mid_modes);
     g.set_token_modes(shift_kw, &gas_mid_modes);
+    g.set_token_modes(datalabel_kw, &gas_mid_modes);
     g.set_token_modes(masm_start_kw, &[LexerMode::DEFAULT, nasm_start, nasm_body]);
     g.set_token_modes(nasm_equ_kw, &nasm_modes);
     g.set_token_modes(nasm_times_kw, &nasm_modes);
@@ -503,6 +513,13 @@ fn build() -> OwnedGrammar {
         );
     }
     // `post_inc_plus` / `rparen_post_inc` / `nasm_empty_comma` emit only 1 byte while keeping lookahead.
+    for mode in mid_modes {
+        g.mode_action(
+            mode,
+            post_inc_bracket_plus,
+            ModeAction::default().with_prefix(1),
+        );
+    }
     for mode in gas_mid_modes {
         g.mode_action(mode, post_inc_plus, ModeAction::default().with_prefix(1));
         g.mode_action(mode, rparen_post_inc, ModeAction::default().with_prefix(1));
@@ -956,6 +973,9 @@ fn build() -> OwnedGrammar {
     g.production(bracket_item, [immediate]);
     g.production(bracket_item, [shift_operand]);
     g.production(bracket_item, [nasm_size_kw, expr]);
+    g.production(bracket_item, [nasm_seg_kw]);
+    g.production(bracket_item, [nasm_seg_kw, plus, expr]);
+    g.production(bracket_item, [nasm_seg_kw, minus, expr]);
     g.production(bracket_items, [bracket_item]);
     g.production(bracket_items, [bracket_items, comma, bracket_item]);
     g.production(bracket_mem, [lbracket, bracket_items, rbracket]);
@@ -1011,6 +1031,15 @@ fn build() -> OwnedGrammar {
     // AVR32 `sp++` and MetaG `[A0StP++]`
     g.production(memory_operand, [lbracket, word_ident, plus_plus, rbracket]);
     g.production(memory_operand, [word_ident, plus_plus]);
+    // CRIS post-increment memory operand: `[$sp+]`, `[$r10+]`, `[r0+]`
+    g.production(
+        memory_operand,
+        [lbracket, expr, post_inc_bracket_plus, rbracket],
+    );
+    g.production(
+        memory_operand,
+        [lbracket, immediate, post_inc_bracket_plus, rbracket],
+    );
     // SuperH `@` pre-decrement, post-increment, and indexed addressing (`@-r4`, `@r4+`, `@(4+8,r6)`).
     g.production(memory_operand, [at, minus, expr]);
     g.production(memory_operand, [at, ident, post_inc_plus]);
@@ -1037,6 +1066,7 @@ fn build() -> OwnedGrammar {
     g.production(shift_operand, [ident, immediate]);
     g.production(shift_operand, [shift_kw, immediate]);
     g.production(shift_operand, [ident, ident]);
+    g.production(shift_operand, [ident, nasm_seg_kw]);
     g.production(shift_operand, [shift_kw, ident]);
     g.production(shift_operand, [ident, dot_ident]);
     g.production(shift_operand, [ident, ident, colon, expr]);
@@ -1104,6 +1134,7 @@ fn build() -> OwnedGrammar {
     g.production(unary_node, [plus, unary_expr]);
     g.production(unary_node, [tilde, unary_expr]);
     g.production(unary_node, [bang, unary_expr]);
+    g.production(unary_node, [datalabel_kw, unary_expr]);
     g.production(unary_expr, [unary_node]);
 
     // Relocation prefixes (`@progbits`, `@function`, `:lo12:sym`, `:got_lo12:sym`)
@@ -1421,6 +1452,14 @@ fn post_inc_plus_pattern() -> Regex {
     ])
 }
 
+fn post_inc_bracket_plus_pattern() -> Regex {
+    Regex::sequence([
+        Regex::byte(b'+'),
+        Regex::bytes(b" \t").zero_or_more(),
+        Regex::byte(b']'),
+    ])
+}
+
 fn rparen_post_inc_pattern() -> Regex {
     Regex::sequence([
         Regex::byte(b')'),
@@ -1682,6 +1721,7 @@ mod tests {
         let nasm_pp = find_sym("nasm_preprocessor_directive");
         let masm_kw = find_sym("masm_directive_keyword");
         let post_inc = find_sym("post_inc_plus");
+        let post_inc_bracket = find_sym("post_inc_bracket_plus");
         let empty_comma = find_sym("nasm_empty_comma");
 
         // Line-start `;` and `%include`/`%define` switch persistently from DEFAULT (0) to nasm_start (4).
@@ -1723,6 +1763,13 @@ mod tests {
             actions[tcount + post_inc].operation >> ironoak_abi::MODE_PREFIX_SHIFT,
             1
         );
+        for mid in [1usize, 2, 3, 5] {
+            assert_eq!(
+                actions[mid * tcount + post_inc_bracket].operation
+                    >> ironoak_abi::MODE_PREFIX_SHIFT,
+                1
+            );
+        }
         assert_eq!(
             actions[5 * tcount + empty_comma].operation >> ironoak_abi::MODE_PREFIX_SHIFT,
             1

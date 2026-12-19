@@ -2759,7 +2759,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     }
     for repeat in [star, plus, question] {
         for separator in [
-            comma, semi, path_sep, pipe, colon, dot, slash, minus, arrow, fat_arrow,
+            comma, semi, path_sep, pipe, colon, dot, slash, minus, arrow, fat_arrow, andand, oror,
         ] {
             g.production(
                 macro_matcher_repetition,
@@ -2819,6 +2819,17 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(loop_expr, [label_prefix, loop_kw, block]);
     g.production(while_expr, [while_kw, condition_top, block]);
     g.production(while_expr, [label_prefix, while_kw, condition_top, block]);
+    // Per Rust Reference `ExpressionExceptStruct`, `for` allows brace-delimited
+    // `ExpressionWithBlock` in iterator position (`match`, `if`, `loop`, `while`, `for`).
+    // `gen_block` is excluded here because `gen` is a contextual identifier in editions <= 2021
+    // (`for x in gen { ... }` must parse `gen` as the iterator variable).
+    for iter_expr in [match_expr, if_expr, loop_expr, while_expr, for_expr] {
+        g.production(for_expr, [for_kw, let_pattern, in_kw, iter_expr, block]);
+        g.production(
+            for_expr,
+            [label_prefix, for_kw, let_pattern, in_kw, iter_expr, block],
+        );
+    }
     g.production(
         for_expr,
         [for_kw, let_pattern, in_kw, condition_expr, block],

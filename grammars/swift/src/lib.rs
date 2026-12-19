@@ -350,9 +350,29 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     // -------------------------------------------------------------------------
     // Swift Strings (`"..."`, `"""..."""`, `#"..."#`, `##"..."##`, `#"""..."""#`, `##"""..."""##`)
     // -------------------------------------------------------------------------
-    let raw2_ml_open = g.terminal("raw2_ml_open", Regex::literal("##\"\"\""), false);
-    let raw1_ml_open = g.terminal("raw1_ml_open", Regex::literal("#\"\"\""), false);
-    let ml_str_open = g.terminal("ml_str_open", Regex::literal("\"\"\""), false);
+    // Per Swift Language Reference (Lexical Structure -> String Literals), a multiline
+    // string literal opening delimiter must be followed by optional horizontal whitespace
+    // and a newline. Requiring this prevents single-line extended raw strings like `#"""#`
+    // or `##"""##` from being mis-lexed as the start of a multiline string.
+    let ml_open_eol = Regex::sequence([
+        Regex::bytes(b" \t").zero_or_more(),
+        Regex::choice([Regex::literal("\n"), Regex::literal("\r\n")]),
+    ]);
+    let raw2_ml_open = g.terminal(
+        "raw2_ml_open",
+        Regex::sequence([Regex::literal("##\"\"\""), ml_open_eol.clone()]),
+        false,
+    );
+    let raw1_ml_open = g.terminal(
+        "raw1_ml_open",
+        Regex::sequence([Regex::literal("#\"\"\""), ml_open_eol.clone()]),
+        false,
+    );
+    let ml_str_open = g.terminal(
+        "ml_str_open",
+        Regex::sequence([Regex::literal("\"\"\""), ml_open_eol]),
+        false,
+    );
     let raw2_str_open = g.terminal("raw2_str_open", Regex::literal("##\""), false);
     let raw1_str_open = g.terminal("raw1_str_open", Regex::literal("#\""), false);
     let str_open = g.terminal("str_open", Regex::byte(b'"'), false);
@@ -825,5 +845,100 @@ mod tests {
         assert_eq!(compiled.as_abi().abi_version, ironoak_abi::MODE_ABI_VERSION);
         assert!(compiled.as_abi().state_count > 0);
         assert!(compiled.as_abi().lexer_state_count > 0);
+    }
+
+    #[test]
+    fn multiline_open_requires_eol_so_single_line_raw_quote_strings_lex_cleanly() {
+        let compiled = tables();
+        let names = compiled.symbol_names();
+        let find_sym = |name: &str| {
+            names
+                .iter()
+                .position(|s| s.as_ref() == name)
+                .unwrap_or_else(|| panic!("missing symbol {name}")) as u32
+        };
+        let ml_open = find_sym("ml_str_open");
+        let raw1_ml_open = find_sym("raw1_ml_open");
+        let raw2_ml_open = find_sym("raw2_ml_open");
+        let raw1_str_open = find_sym("raw1_str_open");
+        let raw1_str_close = find_sym("raw1_str_close");
+        let raw2_str_open = find_sym("raw2_str_open");
+        let raw2_str_close = find_sym("raw2_str_close");
+
+        let lex = |input: &[u8]| -> Vec<u32> {
+            let mut mode_stack = vec![0usize];
+            let mut pos = 0usize;
+            let mut out = Vec::new();
+            let mg = compiled.as_mode_abi().unwrap();
+            let tcount = mg.common.terminal_count as usize;
+            let actions = unsafe {
+                std::slice::from_raw_parts(mg.mode_actions, mg.mode_count as usize * tcount)
+            };
+            let lex_start =
+                |m: usize| -> usize { unsafe { *mg.mode_start_states.add(m) as usize } };
+            let accepts = mg.common.lex_accepts;
+            let trans = mg.common.lex_transitions;
+            while pos < input.len() {
+                let mode = *mode_stack.last().unwrap();
+                let mut state = lex_start(mode);
+                let mut best: Option<(usize, u32)> = None;
+                let mut i = pos;
+                while i < input.len() {
+                    let b = input[i] as usize;
+                    let next = unsafe { *trans.add(state * 256 + b) };
+                    if next == u32::MAX {
+                        break;
+                    }
+                    state = next as usize;
+                    i += 1;
+                    let tok = unsafe { *accepts.add(state) };
+                    if tok != u32::MAX {
+                        best = Some((i, tok));
+                    }
+                }
+                let (end, tok) = best.unwrap_or_else(|| panic!("no token at {pos}"));
+                let act = actions[mode * tcount + tok as usize];
+                let op = act.operation & ironoak_abi::MODE_OPERATION_MASK;
+                let prefix = (act.operation >> ironoak_abi::MODE_PREFIX_SHIFT) as usize;
+                let advance = if prefix > 0 { prefix } else { end - pos };
+                out.push(tok);
+                match op {
+                    ironoak_abi::MODE_PUSH => mode_stack.push(act.target as usize),
+                    ironoak_abi::MODE_POP => {
+                        if mode_stack.len() > 1 {
+                            mode_stack.pop();
+                        }
+                    }
+                    ironoak_abi::MODE_SWITCH => {
+                        *mode_stack.last_mut().unwrap() = act.target as usize;
+                    }
+                    _ => {}
+                }
+                pos += advance;
+            }
+            out
+        };
+
+        // Positive: `#"""#` and `##"""##` stay single-line raw strings.
+        let r1 = lex(br###"#"""#"###);
+        assert_eq!(r1.first(), Some(&raw1_str_open));
+        assert_eq!(r1.last(), Some(&raw1_str_close));
+        assert!(!r1.contains(&raw1_ml_open));
+
+        let r2 = lex(br###"##"""##"###);
+        assert_eq!(r2.first(), Some(&raw2_str_open));
+        assert_eq!(r2.last(), Some(&raw2_str_close));
+        assert!(!r2.contains(&raw2_ml_open));
+
+        // Positive: newline-followed triple quotes still open multiline strings.
+        assert_eq!(lex(b"\"\"\"\nhi\n\"\"\"").first(), Some(&ml_open));
+        assert_eq!(lex(b"#\"\"\"  \nhi\n\"\"\"#").first(), Some(&raw1_ml_open));
+        assert_eq!(
+            lex(b"##\"\"\"\r\nhi\r\n\"\"\"##").first(),
+            Some(&raw2_ml_open)
+        );
+
+        // Negative: same-line `"""x` must not be accepted as a multiline opener.
+        assert_ne!(lex(b"\"\"\"x").first(), Some(&ml_open));
     }
 }
