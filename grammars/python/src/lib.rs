@@ -220,6 +220,10 @@ fn build() -> OwnedGrammar {
         Regex::choice([Regex::literal("{{"), Regex::literal("}}")]),
         true,
     );
+    // Single-byte fallback for a lone backslash immediately before `{` or `}`
+    // (e.g. `rf"\{x}"` or `f"\}"`). Keeping it out of `fstring_text` prevents
+    // `\\"` from splitting into `\` + `\"` and swallowing the closing quote.
+    let fbackslash = b.terminal("fstring_backslash", Regex::byte(b'\\'), true);
     let fconversion = b.terminal(
         "fstring_conversion",
         Regex::choice([
@@ -347,6 +351,15 @@ fn build() -> OwnedGrammar {
     b.set_token_modes(fquote_single, &[ftriple_single_mode]);
     b.set_token_modes(
         fbrace_escape,
+        &[
+            ftext_mode,
+            fsingle_mode,
+            ftriple_double_mode,
+            ftriple_single_mode,
+        ],
+    );
+    b.set_token_modes(
+        fbackslash,
         &[
             ftext_mode,
             fsingle_mode,
@@ -1402,6 +1415,7 @@ fn build() -> OwnedGrammar {
     b.production(formatted_part, [fquote_double]);
     b.production(formatted_part, [fquote_single]);
     b.production(formatted_part, [fbrace_escape]);
+    b.production(formatted_part, [fbackslash]);
     b.production(formatted_part, [formatted_field]);
 
     b.production(formatted_field_expr, [star_exprs]);
@@ -1653,7 +1667,6 @@ fn fstring_text(quote: u8) -> Regex {
     let escaped = Regex::choice([
         named_unicode,
         Regex::sequence([Regex::byte(b'\\'), not_bytes(b"{}\r\n")]),
-        Regex::byte(b'\\'),
     ]);
     Regex::choice([safe, escaped]).one_or_more()
 }
@@ -1672,7 +1685,6 @@ fn fstring_triple_text(quote: u8) -> Regex {
     let escaped = Regex::choice([
         named_unicode,
         Regex::sequence([Regex::byte(b'\\'), not_bytes(b"{}")]),
-        Regex::byte(b'\\'),
     ]);
     Regex::choice([safe, escaped]).one_or_more()
 }

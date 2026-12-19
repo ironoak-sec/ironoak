@@ -473,3 +473,146 @@ fn template_interpolation_regex_vs_division_and_reparse() {
     assert!(!reparsed.root().has_error());
     assert_eq!(reparsed.nodes(), fresh.nodes());
 }
+
+#[test]
+fn multiline_binary_operators_and_throw_singleline_comment() {
+    for src in [
+        "const a = x >\n  y;\n",
+        "const a = x >=\n  y;\n",
+        "const a = x >>\n  1;\n",
+        "const a = x >>>\n  1;\n",
+        "const a = x /\n  y;\n",
+        "if (a >\n  b) {}\n",
+        "const a = x >\n  /** @type {number} */ (y);\n",
+        "const a = [x >\n  y, x /\n  z];\n",
+        "const a = (x >\n  y);\n",
+        "throw /** @type {Error} */ (err).cause;\n",
+        "function f() { return /* inline */ 1; }\n",
+    ] {
+        assert_js_ok(src);
+        assert_ts_ok(src);
+    }
+
+    for invalid in [
+        "const a = x >\n;\n",
+        "const a = x >>\n;\n",
+        "const a = x >>>\n;\n",
+        "const a = x /\n;\n",
+        "throw /* a\nb */ (err);\n",
+    ] {
+        assert_js_err(invalid);
+        assert_ts_err(invalid);
+    }
+}
+
+#[test]
+fn new_parenthesized_member_targets() {
+    for src in [
+        "const s = new (a ?? b).C();\n",
+        "const s = new (a ?? b)[k](1);\n",
+        "function f() { return new /** @type {T} */ (a ?? b).C(1); }\n",
+    ] {
+        assert_js_ok(src);
+        assert_ts_ok(src);
+    }
+
+    for invalid in [
+        "const s = new (a ?? b.)(1);\n",
+        "const s = new (a ?? b).;\n",
+    ] {
+        assert_js_err(invalid);
+        assert_ts_err(invalid);
+    }
+}
+
+#[test]
+fn yield_expressions_in_parens_and_arrays() {
+    for src in [
+        "function* g() { return (yield* f()).map(x => x); }\n",
+        "function* g() { return (yield* f()) ?? ''; }\n",
+        "function* g() { return [yield* f()]; }\n",
+        "function* g() { return (yield f()); }\n",
+        "function* g() { return [yield f(), yield* h()]; }\n",
+    ] {
+        assert_js_ok(src);
+        assert_ts_ok(src);
+    }
+
+    for invalid in [
+        "function* g() { return (yield* ); }\n",
+        "function* g() { return [yield* ]; }\n",
+    ] {
+        assert_js_err(invalid);
+        assert_ts_err(invalid);
+    }
+}
+
+#[test]
+fn jsx_boolean_attributes_entities_and_switch_in_container() {
+    for src in [
+        "const x = <div aria-hidden className=\"a\" />;\n",
+        "const x = <div aria-hidden className='a' />;\n",
+        "const x = <div aria-hidden className={cls} />;\n",
+        "const x = <span>&nbsp;</span>;\n",
+        "const x = <code>&lt;form action=&#123;fn&#125;&gt;</code>;\n",
+        "const x = (<div>{(() => { switch (s) {\n  case 'a': return <span />;\n} })()}</div>);\n",
+        "export const serveStatic = <E extends Env = Env>(opts: E) => opts;\n",
+        "export const handle = <E extends Env = Env, S extends Schema = {}>(e: E, s: S) => [e, s];\n",
+    ] {
+        assert_ts_ok(src);
+    }
+
+    for invalid in [
+        "const x = <div aria-hidden className=\"a\";\n",
+        "const x = <span>&nbsp;</span>\n  <div;\n",
+        "export const f = <E extends Env = >(e: E) => e;\n",
+    ] {
+        assert_ts_err(invalid);
+    }
+}
+
+#[test]
+fn ts_mapped_type_assertions_decorators_readonly_and_heritage_calls() {
+    for src in [
+        "@Dec({ a: 1 })\nexport default class Foo {}\n",
+        "const x = a as { [K in keyof T]: R };\n",
+        "class A extends B.C<A>()('x', {}) {}\n",
+        "import { readonly } from 'vue';\n",
+        "import { readonly as ro } from 'vue';\n",
+        "export function readonly<T>(x: T): T { return x; }\n",
+    ] {
+        assert_ts_ok(src);
+    }
+
+    for invalid in [
+        "const x = a as { [K in ]: R };\n",
+        "class A extends B.C<A>()( {}\n",
+    ] {
+        assert_ts_err(invalid);
+    }
+}
+
+#[test]
+fn contextual_keywords_as_async_readonly_in_js() {
+    for src in [
+        "const as = 1;\n",
+        "var as = 1;\n",
+        "const { as } = x;\n",
+        "const f = (a, as, b) => as;\n",
+        "const x = new a.as();\n",
+        "function f({ a, readonly }) { return readonly; }\n",
+        "function f({ readonly = 1 }) { return readonly; }\n",
+        "async.series([1]);\n",
+        "const r = [name, async.map(code)];\n",
+    ] {
+        assert_js_ok(src);
+    }
+
+    // `async.series` / `async.map` also valid in TS.
+    assert_ts_ok("async.series([1]);\n");
+    assert_ts_ok("const r = [name, async.map(code)];\n");
+
+    // `as` remains a TS assertion operator and cannot be used as a plain variable name in TS.
+    assert_ts_err("const as = 1;\n");
+    assert_ts_err("var as = 1;\n");
+}
