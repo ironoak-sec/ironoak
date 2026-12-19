@@ -73,12 +73,27 @@ pub struct HirImport {
     pub span: Span,
 }
 
+/// Pure syntactic visibility modifier extracted from CST tokens.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HirVisibility {
+    Public,
+    Private,
+    Protected,
+    Internal,
+    #[default]
+    Unknown,
+}
+
 /// Class, struct, interface, trait, record, or module type declaration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HirClass {
     pub name: String,
     pub bases: Vec<String>,
     pub annotations: Vec<String>,
+    pub visibility: HirVisibility,
+    pub is_static: bool,
+    pub is_exported: bool,
+    pub is_extern: bool,
     pub fields: Vec<HirField>,
     pub methods: Vec<HirFn>,
     pub span: Span,
@@ -112,6 +127,10 @@ pub struct HirFn {
     pub params: Vec<HirParam>,
     pub return_ty: Option<String>,
     pub annotations: Vec<String>,
+    pub visibility: HirVisibility,
+    pub is_static: bool,
+    pub is_exported: bool,
+    pub is_extern: bool,
     pub is_method: bool,
     pub is_constructor: bool,
     pub is_async: bool,

@@ -128,7 +128,10 @@ fn extract_modifiers<'t, 'g>(
 fn extract_import<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
     let raw = ctx.text(node).trim().trim_end_matches(';').trim();
     let (kind, rest) = if let Some(r) = raw.strip_prefix("using ") {
-        (ImportKind::Using, r.trim())
+        (
+            ImportKind::Using,
+            r.trim().trim_start_matches("static ").trim(),
+        )
     } else if let Some(r) = raw.strip_prefix("import ") {
         (
             ImportKind::Import,
@@ -137,14 +140,21 @@ fn extract_import<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
     } else {
         (ImportKind::Import, raw)
     };
-    let is_wildcard = rest.ends_with(".*");
-    let leaf = rest.rsplit('.').next().unwrap_or(rest).to_string();
+    let (module, alias) = if kind == ImportKind::Using
+        && let Some((a, m)) = rest.split_once('=')
+    {
+        (m.trim(), Some(a.trim().to_string()))
+    } else {
+        (rest, None)
+    };
+    let is_wildcard = module.ends_with(".*");
+    let leaf = module.rsplit('.').next().unwrap_or(module).to_string();
     ctx.emit_import(
         kind,
-        rest.to_string(),
+        module.to_string(),
         vec![ImportedName {
             name: leaf,
-            alias: None,
+            alias,
             is_wildcard,
         }],
         ctx.span(node),

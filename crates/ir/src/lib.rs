@@ -23,9 +23,9 @@ pub use dsl::{
 };
 pub use extract::lower_tree;
 pub use model::{
-    ArgExpr, Binding, BindingId, BindingKind, CallId, CallSite, FileId, FileIr, Import, ImportId,
-    ImportKind, ImportedName, Scope, ScopeId, ScopeKind, Span, StringLiteral, Symbol, SymbolId,
-    SymbolKind, SymbolModifiers, Visibility, WorkspaceIr,
+    ArgExpr, Binding, BindingId, BindingKind, CallId, CallSite, CallTarget, FileId, FileIr, Import,
+    ImportId, ImportKind, ImportTarget, ImportedName, Scope, ScopeId, ScopeKind, Span,
+    StringLiteral, Symbol, SymbolId, SymbolKind, SymbolModifiers, Visibility, WorkspaceIr,
 };
 
 /// Default directory names skipped by [`lower_directory`].

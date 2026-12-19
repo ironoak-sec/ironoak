@@ -222,6 +222,63 @@ fn extract_use<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
     if cleaned.is_empty() {
         return;
     }
+    if let Some(brace_pos) = cleaned.find("::{")
+        && let Some(inner) = cleaned[brace_pos + 3..].strip_suffix('}')
+    {
+        let prefix = cleaned[..brace_pos].trim();
+        let prefix_leaf = prefix.rsplit("::").next().unwrap_or(prefix).trim();
+        let mut names = Vec::new();
+        for part in inner.split(',') {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if p == "*" {
+                names.push(ImportedName {
+                    name: "*".to_string(),
+                    alias: None,
+                    is_wildcard: true,
+                });
+                continue;
+            }
+            let (item, alias) = match p.split_once(" as ") {
+                Some((n, a)) => (n.trim(), Some(a.trim().to_string())),
+                None => (p, None),
+            };
+            if item == "self" {
+                names.push(ImportedName {
+                    name: prefix_leaf.to_string(),
+                    alias,
+                    is_wildcard: false,
+                });
+            } else {
+                let leaf = item.rsplit("::").next().unwrap_or(item).trim();
+                names.push(ImportedName {
+                    name: leaf.to_string(),
+                    alias,
+                    is_wildcard: false,
+                });
+            }
+        }
+        ctx.emit_import(ImportKind::Use, prefix.to_string(), names, ctx.span(node));
+        return;
+    }
+    if let Some((path, alias)) = cleaned.split_once(" as ") {
+        let path = path.trim();
+        let alias = alias.trim();
+        let leaf = path.rsplit("::").next().unwrap_or(path).trim();
+        ctx.emit_import(
+            ImportKind::Use,
+            path.to_string(),
+            vec![ImportedName {
+                name: leaf.to_string(),
+                alias: (!alias.is_empty()).then(|| alias.to_string()),
+                is_wildcard: false,
+            }],
+            ctx.span(node),
+        );
+        return;
+    }
     let is_wildcard = cleaned.ends_with("::*") || cleaned == "*";
     let leaf = cleaned
         .rsplit("::")

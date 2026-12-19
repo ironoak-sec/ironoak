@@ -93,6 +93,37 @@ fn extract_import<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
         .unwrap_or_else(|| ctx.text(node).trim().to_string());
     let is_require = ctx.text(node).contains("require(");
     let mut names = Vec::new();
+    if let Some(clause) = find_first(node, |n| n.kind() == "import_clause") {
+        let kids: Vec<_> = clause.children().collect();
+        let mut i = 0;
+        while i < kids.len() {
+            let k = kids[i];
+            let kt = ctx.text(k).trim();
+            if kt == "*" && i + 2 < kids.len() && ctx.text(kids[i + 1]).trim() == "as" {
+                let alias = ctx.text(kids[i + 2]).trim().to_string();
+                if !alias.is_empty() {
+                    names.push(ImportedName {
+                        name: "*".to_string(),
+                        alias: Some(alias),
+                        is_wildcard: true,
+                    });
+                }
+                i += 3;
+                continue;
+            }
+            if k.kind() == "identifier"
+                && !kt.is_empty()
+                && !(i > 0 && ctx.text(kids[i - 1]).trim() == "as")
+            {
+                names.push(ImportedName {
+                    name: "default".to_string(),
+                    alias: Some(kt.to_string()),
+                    is_wildcard: false,
+                });
+            }
+            i += 1;
+        }
+    }
     let mut stack = vec![node];
     while let Some(cur) = stack.pop() {
         if cur.kind() == "import_name" {
@@ -395,6 +426,26 @@ fn extract_var_declarator<'t, 'g>(
     } else {
         (String::new(), Vec::new(), None, None)
     };
+    if let Some(cid) = rhs_call
+        && let Some(req_mod) = ctx.ir.call(cid).and_then(|c| {
+            if c.callee == "require" && c.args.len() == 1 {
+                c.args[0].literal_value.clone()
+            } else {
+                None
+            }
+        })
+    {
+        ctx.emit_import(
+            ImportKind::Require,
+            req_mod,
+            vec![ImportedName {
+                name: "default".to_string(),
+                alias: Some(name.clone()),
+                is_wildcard: false,
+            }],
+            ctx.span(node),
+        );
+    }
     ctx.emit_binding(
         name,
         BindingKind::Local,

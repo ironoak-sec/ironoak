@@ -70,16 +70,30 @@ fn extract_use<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
         .trim()
         .trim_end_matches(';')
         .trim();
+    let raw = raw
+        .strip_prefix("function ")
+        .or_else(|| raw.strip_prefix("const "))
+        .unwrap_or(raw)
+        .trim();
     if raw.is_empty() {
         return;
     }
-    let leaf = raw.rsplit('\\').next().unwrap_or(raw).to_string();
+    let (module, alias) = match raw.split_once(" as ") {
+        Some((m, a)) => (m.trim(), Some(a.trim().to_string())),
+        None => (raw, None),
+    };
+    let leaf = module
+        .rsplit('\\')
+        .next()
+        .unwrap_or(module)
+        .trim()
+        .to_string();
     ctx.emit_import(
         ImportKind::Use,
-        raw.to_string(),
+        module.to_string(),
         vec![ImportedName {
             name: leaf,
-            alias: None,
+            alias,
             is_wildcard: false,
         }],
         ctx.span(node),

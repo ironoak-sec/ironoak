@@ -9,7 +9,8 @@ use ironoak::{NodeRef, Tree};
 
 use crate::ir::{
     AssignOp, BinOp, HirArg, HirCatch, HirClass, HirExpr, HirField, HirFile, HirFn, HirImport,
-    HirLiteral, HirParam, HirStmt, HirSwitchArm, HirTarget, HirTemplatePart, Span, UnaryOp,
+    HirLiteral, HirParam, HirStmt, HirSwitchArm, HirTarget, HirTemplatePart, HirVisibility, Span,
+    UnaryOp,
 };
 use crate::roles::{SyntaxRole, classify_role, in_words};
 use crate::unescape::{parse_regex_literal, unescape_string};
@@ -18,7 +19,7 @@ pub(crate) const MAX_DEPTH: usize = 128;
 type N<'t, 'g> = NodeRef<'t, 'g>;
 
 const PHP_SG: &str = "$_GET $_POST $_REQUEST $_COOKIE $_SERVER $_FILES $_ENV $_SESSION $GLOBALS";
-const MODS: &str = "async export public private protected static const final readonly abstract override virtual sealed extern unsafe pub inline default partial volatile synchronized";
+const MODS: &str = "async export public private protected internal static const final readonly abstract override virtual sealed extern unsafe pub inline default partial volatile synchronized";
 const TRIVIA: &str = "NEWLINE INDENT DEDENT newline_semicolon optional_asi statement_end member_end preprocessor_newline preprocessor_lines conditional_directive preproc_conditional php_tag_whitespace php_open_tag php_close_tag optional_close_tag empty_statement";
 const BASH_TRIVIA: &str = "linebreak spacing optional_spacing horizontal_space newline separator";
 const SKIP_SCOPE_K: &str =
@@ -27,7 +28,7 @@ const STMT_WRAP: &str = "statement matched_statement closed_statement open_state
 const EXPR_STMT: &str = "expression_statement statement_expression top_level_expression_statement coroutine_expression_statement stmt_star_exprs starred_expressions expression top_expression bare_match_expression";
 const STMT_KW: &str = "if for foreach while do try switch match return throw raise break continue import from echo assert del pass defer go using with yield lock fixed global nonlocal print exec <?=";
 const FN_SIG_FLAT: &str = "function_tail fn_sig_tail fn_method_tail scoped_function_definition function_header function_declarator parenthesized_function_declarator parenthesized_definition_header parenthesized_function_header old_style_function_header";
-const FN_SKIP_KW: &str = "def fn func function void async static public private protected final override virtual inline const extern pub get set";
+const FN_SKIP_KW: &str = "def fn func function void async static public private protected internal final override virtual inline const extern pub get set";
 const PARAM_LIST_FLAT: &str = "parameters parameter_list parameter_items runtime_parameter_list parameter_declaration_list positional_parameter_suffix variadic_parameter_suffix keyword_only_parameter_suffix post_slash_parameter_suffix trailing_parameter_list trailing_runtime_parameter_list opt_params opt_primary_params closure_parameters lambda_parameters typed_arrow_parameters";
 const PARAM_FLAT: &str = "parameter parameter_core parameter_ref_variable parameter_variable named_parameter_declarator declarator pattern binding_pattern parameter_ending optional_initializer optional_type";
 const PARAM_TY_K: &str =
@@ -35,7 +36,7 @@ const PARAM_TY_K: &str =
 const ID_K: &str = "name ident stmt_ident ident_name declarator_name variable_name identifier_name contextual_identifier identifier identifier_token member_name path";
 const CLS_BODY_K: &str = "class_body class_members class_members_body type_body field_declaration_list field_declarations fields trait_members suite strict_suite block struct_type interface_type enum_body";
 const CLS_BASE_K: &str = "class_extends class_expression_extends opt_extends_ty opt_extends_list opt_implements implements_list base_list optional_base_class_clause base_class_clause";
-const CLS_SKIP_KW: &str = "class struct interface record enum trait union type public private protected abstract final sealed partial static export default pub";
+const CLS_SKIP_KW: &str = "class struct interface record enum trait union type public private protected internal abstract final sealed partial static export default pub";
 const VAR_FLAT: &str = "variable_declarators var_decls init_declarator_list field_declarator_list constant_specs variable_specs const_declaration_list property_declarations static_variables using_declarators";
 const DECL_FLAT: &str =
     "optional_initializer var_init initializer_value local_initializer optional_type";
@@ -240,6 +241,89 @@ fn walk_scope(cx: Ctx<'_>, root: N<'_, '_>, sc: &mut Scope<'_>) {
             anns_mods(cx, n, &mut anns, &mut mods);
             continue;
         }
+        if k == "linkage_specification" {
+            let fn_start = match sc {
+                Scope::Top(f) => f.functions.len(),
+                _ => 0,
+            };
+            let cls_start = match sc {
+                Scope::Top(f) => f.classes.len(),
+                _ => 0,
+            };
+            let blk_start = match sc {
+                Scope::Block(b) => b.len(),
+                _ => 0,
+            };
+            let meth_start = match sc {
+                Scope::Class(_, _, ms, _) => ms.len(),
+                _ => 0,
+            };
+            let body_kids: Vec<_> = cx
+                .ne(n)
+                .into_iter()
+                .filter(|ch| {
+                    ch.kind() != "keyword_extern"
+                        && ch.kind() != "string_literal"
+                        && !matches!(cx.trim(*ch), "extern" | "{" | "}")
+                })
+                .collect();
+            for ch in body_kids {
+                if cx.role(ch) == SyntaxRole::FnDecl {
+                    let mut hm = std::mem::take(&mut mods);
+                    hm.push("extern".into());
+                    let a = std::mem::take(&mut anns);
+                    match sc {
+                        Scope::Top(f) => f.functions.push(fn_decl(c, ch, None, a, hm)),
+                        Scope::Class(cl, _, ms, _) => ms.push(fn_decl(c, ch, Some(cl), a, hm)),
+                        Scope::Block(b) => b.push(HirStmt::LocalFn(fn_decl(c, ch, None, a, hm))),
+                    }
+                } else {
+                    walk_scope(c, ch, sc);
+                }
+            }
+            match sc {
+                Scope::Top(f) => {
+                    for fn_item in &mut f.functions[fn_start..] {
+                        fn_item.is_extern = true;
+                    }
+                    for cls_item in &mut f.classes[cls_start..] {
+                        cls_item.is_extern = true;
+                    }
+                }
+                Scope::Block(b) => {
+                    for s in &mut b[blk_start..] {
+                        if let HirStmt::LocalFn(fn_item) = s {
+                            fn_item.is_extern = true;
+                        }
+                    }
+                }
+                Scope::Class(_, _, ms, _) => {
+                    for fn_item in &mut ms[meth_start..] {
+                        fn_item.is_extern = true;
+                    }
+                }
+            }
+            anns.clear();
+            mods.clear();
+            continue;
+        }
+        if matches!(cx.lang, "javascript" | "typescript")
+            && k == "expression"
+            && mods.iter().any(|m| m == "export")
+        {
+            let u = cx.unwrap(n);
+            if cx.role(u) == SyntaxRole::ClassDecl {
+                work.push(u);
+                continue;
+            }
+            if u.kind() == "function_expression"
+                && let Scope::Top(f) = sc
+            {
+                let (a, m) = (std::mem::take(&mut anns), std::mem::take(&mut mods));
+                f.functions.push(fn_decl(c, u, None, a, m));
+                continue;
+            }
+        }
         if in_words("namespace_declaration namespace_definition module_item", k) {
             work.extend(rev(cx.ne(n)));
             anns.clear();
@@ -279,24 +363,24 @@ fn walk_scope(cx: Ctx<'_>, root: N<'_, '_>, sc: &mut Scope<'_>) {
                 Scope::Top(f) if k == "impl_item" => rust_impl(c, n, f),
                 Scope::Top(f) => {
                     let mut nested = Vec::new();
-                    let cls = class_decl(c, n, a, &mut nested);
+                    let cls = class_decl(c, n, a, m, &mut nested);
                     f.classes.push(cls);
                     f.classes.extend(nested);
                 }
                 Scope::Block(b) => {
                     let mut nested = Vec::new();
-                    let cls = class_decl(c, n, a, &mut nested);
-                    for m in cls.methods {
-                        b.push(HirStmt::LocalFn(m));
+                    let cls = class_decl(c, n, a, m, &mut nested);
+                    for meth in cls.methods {
+                        b.push(HirStmt::LocalFn(meth));
                     }
                     for nc in nested {
-                        for m in nc.methods {
-                            b.push(HirStmt::LocalFn(m));
+                        for meth in nc.methods {
+                            b.push(HirStmt::LocalFn(meth));
                         }
                     }
                 }
                 Scope::Class(_, _, _, nested) => {
-                    let cls = class_decl(c, n, a, nested);
+                    let cls = class_decl(c, n, a, m, nested);
                     nested.push(cls);
                 }
             },
@@ -631,6 +715,14 @@ fn anns_mods(cx: Ctx<'_>, n: N<'_, '_>, anns: &mut Vec<String>, mods: &mut Vec<S
         if t.is_empty() {
             continue;
         }
+        if matches!(k, "visibility" | "pub_visibility") {
+            if t == "pub" {
+                mods.push("pub".into());
+            } else if t.starts_with("pub(") {
+                mods.push("internal".into());
+            }
+            continue;
+        }
         if in_words(ANN_K, k) {
             let s = if t.starts_with(['@', '#', '[']) {
                 t.into()
@@ -681,12 +773,36 @@ fn fn_decl(
         f.body = body;
         return f;
     }
+    // C++ nests modifier keywords around an inner `function_definition` node.
+    let mut fn_root = n;
+    for _ in 0..8 {
+        let kids = cx.ne(fn_root);
+        let Some(inner) = kids
+            .iter()
+            .copied()
+            .find(|x| x.kind() == "function_definition")
+        else {
+            break;
+        };
+        for x in kids {
+            if x.byte_range() == inner.byte_range() && x.kind() == inner.kind() {
+                continue;
+            }
+            let t = cx.trim(x);
+            if cx.role(x) == SyntaxRole::Decorator {
+                anns_mods(cx, x, &mut anns, &mut mods);
+            } else if in_words(MODS, t) && x.children().next().is_none() {
+                mods.push(t.into());
+            }
+        }
+        fn_root = inner;
+    }
     let mut is_async = mods.iter().any(|m| m == "async");
-    let mut is_ctor = in_words(CTOR_K, n.kind());
+    let mut is_ctor = in_words(CTOR_K, fn_root.kind());
     let (mut recv, mut name, mut params) = (cls.map(str::to_string), String::new(), Vec::new());
     let (mut ret_ty, mut prev_ty, mut body, mut saw_p, mut exp_ret) =
         (None, None, Vec::new(), false, false);
-    for x in cx.flat(cx.ne(n), FN_SIG_FLAT) {
+    for x in cx.flat(cx.ne(fn_root), FN_SIG_FLAT) {
         let (k, t, r) = (x.kind(), cx.trim(x), cx.role(x));
         match (k, t, r) {
             ("receiver", _, _) => {
@@ -698,7 +814,13 @@ fn fn_decl(
                 anns_mods(cx, x, &mut anns, &mut mods);
                 is_async |= mods.iter().any(|m| m == "async");
             }
-            (_, "async", _) => is_async = true,
+            (_, "async", _) => {
+                is_async = true;
+                mods.push("async".into());
+            }
+            _ if !saw_p && in_words(MODS, t) && x.children().next().is_none() => {
+                mods.push(t.into());
+            }
             (_, "->" | ":", _) if saw_p && body.is_empty() => exp_ret = true,
             (_, _, SyntaxRole::ParamList) if !saw_p => {
                 params = params_list(c, x);
@@ -716,7 +838,17 @@ fn fn_decl(
                 ret_ty = Some(t.into());
                 exp_ret = false;
             }
-            (_, _, SyntaxRole::TypeNode) if !saw_p => prev_ty = Some(t.into()),
+            (_, _, SyntaxRole::TypeNode) if !saw_p => {
+                if k == "declaration_specifiers" {
+                    for sc_node in collect_matching(x, |y| y.kind() == "storage_class_specifier") {
+                        let st = cx.trim(sc_node);
+                        if in_words(MODS, st) {
+                            mods.push(st.into());
+                        }
+                    }
+                }
+                prev_ty = Some(t.into());
+            }
             _ if !saw_p && !in_words(FN_SKIP_KW, t) => {
                 let clean = t.rsplit("::").next().unwrap_or(t).trim();
                 if is_ident_text(clean) {
@@ -734,9 +866,14 @@ fn fn_decl(
     }
     is_ctor |= matches!(name.as_str(), "constructor" | "__init__" | "__construct")
         || recv.as_deref() == Some(name.as_str());
+    let (visibility, is_static, is_exported, is_extern) = extract_mod_flags(&mods);
     let mut f = fn_new(name, recv.as_deref(), sp);
     f.params = params;
     f.return_ty = ret_ty.or_else(|| (!is_ctor).then_some(prev_ty).flatten());
+    f.visibility = visibility;
+    f.is_static = is_static;
+    f.is_exported = is_exported;
+    f.is_extern = is_extern;
     f.is_constructor = is_ctor;
     f.is_async = is_async;
     f.is_test = is_test_fn(cx.lang, &anns, &f.params);
@@ -824,6 +961,7 @@ fn class_decl(
     cx: Ctx<'_>,
     n: N<'_, '_>,
     mut anns: Vec<String>,
+    mut mods: Vec<String>,
     nested_out: &mut Vec<HirClass>,
 ) -> HirClass {
     let (sp, c, root) = (
@@ -842,7 +980,7 @@ fn class_decl(
     for x in cx.ne(root) {
         let (k, t, r) = (x.kind(), cx.trim(x), cx.role(x));
         match r {
-            SyntaxRole::Decorator => anns_mods(cx, x, &mut anns, &mut Vec::new()),
+            SyntaxRole::Decorator => anns_mods(cx, x, &mut anns, &mut mods),
             SyntaxRole::ParamList => {
                 for p in params_list(c, x) {
                     flds.push(field_new(p.name, p.ty, p.default, true, p.span));
@@ -856,6 +994,9 @@ fn class_decl(
                         bases.push(b);
                     }
                 }
+            }
+            _ if name.is_empty() && in_words(MODS, t) && x.children().next().is_none() => {
+                mods.push(t.into());
             }
             _ if in_words(CLS_BODY_K, k)
                 || (k == "type" && cx.child(x, "struct_type").is_some()) =>
@@ -892,7 +1033,13 @@ fn class_decl(
             &mut Scope::Class(&name, &mut flds, &mut meths, nested_out),
         );
     }
-    class_new(name, bases, anns, flds, meths, sp)
+    let (visibility, is_static, is_exported, is_extern) = extract_mod_flags(&mods);
+    let mut cls = class_new(name, bases, anns, flds, meths, sp);
+    cls.visibility = visibility;
+    cls.is_static = is_static;
+    cls.is_exported = is_exported;
+    cls.is_extern = is_extern;
+    cls
 }
 
 fn var_decl(
@@ -3157,6 +3304,26 @@ pub(crate) fn field_new(
         span,
     }
 }
+pub(crate) fn extract_mod_flags(mods: &[String]) -> (HirVisibility, bool, bool, bool) {
+    let mut vis = HirVisibility::Unknown;
+    let mut is_static = false;
+    let mut is_exported = false;
+    let mut is_extern = false;
+    for m in mods {
+        match m.as_str() {
+            "public" | "pub" => vis = HirVisibility::Public,
+            "private" => vis = HirVisibility::Private,
+            "protected" => vis = HirVisibility::Protected,
+            "internal" => vis = HirVisibility::Internal,
+            "static" => is_static = true,
+            "export" => is_exported = true,
+            "extern" => is_extern = true,
+            _ => {}
+        }
+    }
+    (vis, is_static, is_exported, is_extern)
+}
+
 pub(crate) fn class_new(
     name: String,
     bases: Vec<String>,
@@ -3169,6 +3336,10 @@ pub(crate) fn class_new(
         name,
         bases,
         annotations,
+        visibility: HirVisibility::Unknown,
+        is_static: false,
+        is_exported: false,
+        is_extern: false,
         fields,
         methods,
         span,
@@ -3181,6 +3352,10 @@ pub(crate) fn fn_new(name: String, cls: Option<&str>, span: Span) -> HirFn {
         params: Vec::new(),
         return_ty: None,
         annotations: Vec::new(),
+        visibility: HirVisibility::Unknown,
+        is_static: false,
+        is_exported: false,
+        is_extern: false,
         is_method: cls.is_some(),
         is_constructor: false,
         is_async: false,

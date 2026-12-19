@@ -68,7 +68,7 @@ fn walk<'t, 'g>(
                 return;
             }
         }
-        "postfix" | "stmt_postfix" if extract_call_if_present(ctx, node) => {
+        "postfix" | "stmt_postfix" | "call_postfix" if extract_call_if_present(ctx, node) => {
             return;
         }
         _ => {}

@@ -8,9 +8,10 @@ use crate::ir::{
 };
 use crate::unescape::{parse_regex_literal, unescape_string};
 use crate::universal::{
-    Ctx, MAX_DEPTH, bin_e, call_e, class_new, expr_stmt, expr_to_target, field_new, find_first,
-    flatten_kinds, fld_e, fn_new, id_e, idx_e, is_ident_text, is_test_annotation, lit_e, loop_new,
-    param_new, parse_assign_op, parse_bin_op, parse_unary_op, pos_arg, raw_e, un_e,
+    Ctx, MAX_DEPTH, bin_e, call_e, class_new, expr_stmt, expr_to_target, extract_mod_flags,
+    field_new, find_first, flatten_kinds, fld_e, fn_new, id_e, idx_e, is_ident_text,
+    is_test_annotation, lit_e, loop_new, param_new, parse_assign_op, parse_bin_op, parse_unary_op,
+    pos_arg, raw_e, un_e,
 };
 
 const FLAT_SPINE: &[&str] = &[
@@ -23,23 +24,17 @@ const FLAT_SPINE: &[&str] = &[
     "_body_items",
     "_body_item",
 ];
-const SKIP_MODS: &[&str] = &[
-    "",
-    ";",
-    "\n",
+const CAPTURE_MODS: &[&str] = &[
     "public",
     "private",
     "protected",
     "internal",
-    "open",
-    "final",
-    "override",
-    "data",
-    "sealed",
-    "abstract",
-    "suspend",
     "static",
-    "mutating",
+    "export",
+    "extern",
+];
+const SKIP_MODS: &[&str] = &[
+    "", ";", "\n", "open", "final", "override", "data", "sealed", "abstract", "suspend", "mutating",
 ];
 const TYPE_KWS: &[&str] = &["class", "struct", "interface", "object", "protocol", "enum"];
 const PRECS: &[&[&str]] = &[
@@ -81,9 +76,14 @@ fn lower_top(cx: Ctx<'_>, items: &[NodeRef<'_, '_>], file: &mut HirFile, d: usiz
     if d >= MAX_DEPTH {
         return;
     }
-    let (mut i, mut anns) = (0, Vec::new());
+    let (mut i, mut anns, mut mods) = (0, Vec::new(), Vec::new());
     while i < items.len() {
         let (cur, k, t) = (items[i], items[i].kind(), cx.trim(items[i]));
+        if CAPTURE_MODS.contains(&t) {
+            mods.push(t.into());
+            i += 1;
+            continue;
+        }
         if SKIP_MODS.contains(&t) {
             i += 1;
             continue;
@@ -110,6 +110,7 @@ fn lower_top(cx: Ctx<'_>, items: &[NodeRef<'_, '_>], file: &mut HirFile, d: usiz
             }
             i = ni;
             anns.clear();
+            mods.clear();
             continue;
         }
         if cx.lang == "ruby" && ["require", "require_relative"].contains(&t) && i + 1 < items.len()
@@ -123,28 +124,46 @@ fn lower_top(cx: Ctx<'_>, items: &[NodeRef<'_, '_>], file: &mut HirFile, d: usiz
             });
             i += 2;
             anns.clear();
+            mods.clear();
             continue;
         }
         if ["class_definition", "module_definition"].contains(&k) {
             file.classes.push(lower_rb_class(cx, cur, d + 1));
             i += 1;
             anns.clear();
+            mods.clear();
             continue;
         }
         if k == "method_definition" {
             file.functions.push(lower_rb_method(cx, cur, None, d + 1));
             i += 1;
             anns.clear();
+            mods.clear();
             continue;
         }
         if TYPE_KWS.contains(&t) && i + 1 < items.len() && is_ident_text(cx.trim(items[i + 1])) {
-            let (cls, ni) = lower_flat_class(cx, items, i, std::mem::take(&mut anns), d + 1);
+            let (cls, ni) = lower_flat_class(
+                cx,
+                items,
+                i,
+                std::mem::take(&mut anns),
+                std::mem::take(&mut mods),
+                d + 1,
+            );
             file.classes.push(cls);
             i = ni;
             continue;
         }
         if ["fun", "func"].contains(&t) {
-            let (f, ni) = lower_flat_fn(cx, items, i, None, std::mem::take(&mut anns), d + 1);
+            let (f, ni) = lower_flat_fn(
+                cx,
+                items,
+                i,
+                None,
+                std::mem::take(&mut anns),
+                std::mem::take(&mut mods),
+                d + 1,
+            );
             file.functions.push(f);
             i = ni;
             continue;
@@ -155,6 +174,7 @@ fn lower_top(cx: Ctx<'_>, items: &[NodeRef<'_, '_>], file: &mut HirFile, d: usiz
         }
         i = ni.max(i + 1);
         anns.clear();
+        mods.clear();
     }
 }
 
@@ -225,6 +245,7 @@ fn lower_rb_method(cx: Ctx<'_>, n: NodeRef<'_, '_>, cls: Option<&str>, d: usize)
         .unwrap_or(target)
         .into();
     let mut f = fn_new(name, cls, cx.span(n));
+    f.is_static = target.starts_with("self.");
     f.is_constructor = f.is_method && f.name == "initialize";
     f.is_test = false;
     if let Some(pn) = find_first(n, |c| c.kind() == "method_parameters") {
@@ -249,6 +270,7 @@ fn lower_flat_class(
     items: &[NodeRef<'_, '_>],
     start: usize,
     anns: Vec<String>,
+    mods: Vec<String>,
     d: usize,
 ) -> (HirClass, usize) {
     let name = cx.trim(items[start + 1]).trim_matches('`').to_string();
@@ -268,17 +290,29 @@ fn lower_flat_class(
         (Vec::new(), Vec::new(), cx.span(items[j.saturating_sub(1)]));
     if j < items.len() && items[j].kind() == "block" {
         end_sp = cx.span(items[j]);
-        let (body, mut bi, mut ma) = (inner_items(items[j]), 0, Vec::new());
+        let (body, mut bi, mut ma, mut mm) = (inner_items(items[j]), 0, Vec::new(), Vec::new());
         while bi < body.len() {
             let bt = cx.trim(body[bi]);
+            if CAPTURE_MODS.contains(&bt) {
+                mm.push(bt.into());
+                bi += 1;
+                continue;
+            }
             if bt == "@" && bi + 1 < body.len() {
                 ma.push(format!("@{}", cx.trim(body[bi + 1])));
                 bi += 2;
                 continue;
             }
             if ["fun", "func", "init", "constructor"].contains(&bt) {
-                let (m, nbi) =
-                    lower_flat_fn(cx, &body, bi, Some(&name), std::mem::take(&mut ma), d + 1);
+                let (m, nbi) = lower_flat_fn(
+                    cx,
+                    &body,
+                    bi,
+                    Some(&name),
+                    std::mem::take(&mut ma),
+                    std::mem::take(&mut mm),
+                    d + 1,
+                );
                 methods.push(m);
                 bi = nbi;
                 continue;
@@ -297,23 +331,31 @@ fn lower_flat_class(
                 }
                 bi = nbi.max(bi + 1);
                 ma.clear();
+                mm.clear();
                 continue;
+            }
+            if !SKIP_MODS.contains(&bt) {
+                ma.clear();
+                mm.clear();
             }
             bi += 1;
         }
         j += 1;
     }
-    (
-        class_new(
-            name,
-            bases,
-            anns,
-            fields,
-            methods,
-            cx.span(items[start]).merge(end_sp),
-        ),
-        j,
-    )
+    let (visibility, is_static, is_exported, is_extern) = extract_mod_flags(&mods);
+    let mut cls = class_new(
+        name,
+        bases,
+        anns,
+        fields,
+        methods,
+        cx.span(items[start]).merge(end_sp),
+    );
+    cls.visibility = visibility;
+    cls.is_static = is_static;
+    cls.is_exported = is_exported;
+    cls.is_extern = is_extern;
+    (cls, j)
 }
 
 fn lower_flat_fn(
@@ -322,6 +364,7 @@ fn lower_flat_fn(
     start: usize,
     cls: Option<&str>,
     anns: Vec<String>,
+    mods: Vec<String>,
     d: usize,
 ) -> (HirFn, usize) {
     let kw = cx.trim(items[start]);
@@ -336,8 +379,13 @@ fn lower_flat_fn(
     } else {
         String::new()
     };
+    let (visibility, is_static, is_exported, is_extern) = extract_mod_flags(&mods);
     let mut f = fn_new(name, cls, cx.span(items[start]));
     f.annotations = anns;
+    f.visibility = visibility;
+    f.is_static = is_static;
+    f.is_exported = is_exported;
+    f.is_extern = is_extern;
     f.is_constructor = is_ctor;
     f.is_test = f.annotations.iter().any(|a| is_test_annotation(a));
     while j < items.len() && items[j].kind() != "block" {
@@ -633,7 +681,7 @@ fn lower_one_stmt(
         "break" => return (Some(HirStmt::Break { label: None, span }), i + 1),
         "continue" => return (Some(HirStmt::Continue { label: None, span }), i + 1),
         "fun" | "func" => {
-            let (f, ni) = lower_flat_fn(cx, items, i, None, Vec::new(), d + 1);
+            let (f, ni) = lower_flat_fn(cx, items, i, None, Vec::new(), Vec::new(), d + 1);
             return (Some(HirStmt::LocalFn(f)), ni);
         }
         _ => {}
