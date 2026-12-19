@@ -181,25 +181,28 @@ pub fn lower_directory(
     Ok(WorkspaceIr::new(files))
 }
 
-fn collect_files(path: &Path, options: &WalkOptions, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    if path.is_file() {
-        out.push(path.to_path_buf());
+fn collect_files(root: &Path, options: &WalkOptions, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if root.is_file() {
+        out.push(root.to_path_buf());
         return Ok(());
     }
-    let read_dir = fs::read_dir(path)
-        .map_err(|e| format!("failed to read directory {}: {e}", path.display()))?;
-    for entry in read_dir {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let p = entry.path();
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        if p.is_dir() {
-            if options.skip_dirs.iter().any(|s| s == name.as_ref()) {
-                continue;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let read_dir = fs::read_dir(&dir)
+            .map_err(|e| format!("failed to read directory {}: {e}", dir.display()))?;
+        for entry in read_dir {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let p = entry.path();
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            if p.is_dir() {
+                if options.skip_dirs.iter().any(|s| s == name.as_ref()) {
+                    continue;
+                }
+                stack.push(p);
+            } else if p.is_file() {
+                out.push(p);
             }
-            collect_files(&p, options, out)?;
-        } else if p.is_file() {
-            out.push(p);
         }
     }
     Ok(())

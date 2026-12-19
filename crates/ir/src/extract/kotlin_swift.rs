@@ -1,8 +1,10 @@
 //! Kotlin and Swift CST -> Unified Semantic IR extractors (iterative, stack-safe).
 
+use std::collections::HashSet;
+
 use ironoak::NodeRef;
 
-use super::{ExtractCtx, collect_identifiers, unquote_string};
+use super::{ExtractCtx, MAX_WALK_DEPTH, collect_identifiers, unquote_string};
 use crate::model::{
     ArgExpr, BindingKind, ImportKind, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
 };
@@ -35,15 +37,19 @@ fn extract_interpolations<'t, 'g>(
     ctx: &mut ExtractCtx<'t, 'g>,
     node: NodeRef<'t, 'g>,
     is_swift: bool,
+    depth: u32,
 ) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let mut walk = vec![node];
     while let Some(cur) = walk.pop() {
         if cur.kind() == "interpolation" {
             let inner = block_inner(cur);
             if is_swift {
-                extract_swift_items(ctx, &inner);
+                extract_swift_items(ctx, &inner, depth + 1);
             } else {
-                extract_kotlin_items(ctx, &inner);
+                extract_kotlin_items(ctx, &inner, depth + 1);
             }
             continue;
         }
@@ -59,10 +65,17 @@ fn extract_interpolations<'t, 'g>(
 
 pub(crate) fn extract_kotlin<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'t, 'g>) {
     let items = flatten_items(root);
-    extract_kotlin_items(ctx, &items);
+    extract_kotlin_items(ctx, &items, 0);
 }
 
-fn extract_kotlin_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]) {
+fn extract_kotlin_items<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    items: &[NodeRef<'t, 'g>],
+    depth: u32,
+) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let mut i = 0;
     while i < items.len() {
         let node = items[i];
@@ -121,7 +134,7 @@ fn extract_kotlin_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'
                         ctx.push_symbol_context(sym_id, name);
                         ctx.push_scope(ScopeKind::Type, Some(sym_id), ctx.span(items[body_idx]));
                         let inner = block_inner(items[body_idx]);
-                        extract_kotlin_items(ctx, &inner);
+                        extract_kotlin_items(ctx, &inner, depth + 1);
                         ctx.pop_scope();
                         ctx.pop_symbol_context();
                         i = body_idx + 1;
@@ -204,7 +217,7 @@ fn extract_kotlin_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'
                             );
                         }
                         let inner = block_inner(items[body_idx]);
-                        extract_kotlin_items(ctx, &inner);
+                        extract_kotlin_items(ctx, &inner, depth + 1);
                         ctx.build_function_cfg(sym_id, items[body_idx]);
                         ctx.pop_scope();
                         ctx.pop_symbol_context();
@@ -251,11 +264,11 @@ fn extract_kotlin_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'
             }
             "string_literal" | "raw_string_literal" => {
                 ctx.emit_string(node);
-                extract_interpolations(ctx, node, false);
+                extract_interpolations(ctx, node, false, depth + 1);
             }
             "block" | "parenthesized" | "bracketed" => {
                 let inner = block_inner(node);
-                extract_kotlin_items(ctx, &inner);
+                extract_kotlin_items(ctx, &inner, depth + 1);
             }
             "identifier" if i + 1 < items.len() && items[i + 1].kind() == "parenthesized" => {
                 let text = ctx.text(node).trim();
@@ -287,10 +300,17 @@ fn extract_kotlin_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'
 
 pub(crate) fn extract_swift<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'t, 'g>) {
     let items = flatten_items(root);
-    extract_swift_items(ctx, &items);
+    extract_swift_items(ctx, &items, 0);
 }
 
-fn extract_swift_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]) {
+fn extract_swift_items<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    items: &[NodeRef<'t, 'g>],
+    depth: u32,
+) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let mut i = 0;
     while i < items.len() {
         let node = items[i];
@@ -363,7 +383,7 @@ fn extract_swift_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t
                         ctx.push_symbol_context(sym_id, name);
                         ctx.push_scope(ScopeKind::Type, Some(sym_id), ctx.span(items[body_idx]));
                         let inner = block_inner(items[body_idx]);
-                        extract_swift_items(ctx, &inner);
+                        extract_swift_items(ctx, &inner, depth + 1);
                         ctx.pop_scope();
                         ctx.pop_symbol_context();
                         i = body_idx + 1;
@@ -434,7 +454,7 @@ fn extract_swift_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t
                         );
                     }
                     let inner = block_inner(items[bidx]);
-                    extract_swift_items(ctx, &inner);
+                    extract_swift_items(ctx, &inner, depth + 1);
                     ctx.build_function_cfg(sym_id, items[bidx]);
                     ctx.pop_scope();
                     ctx.pop_symbol_context();
@@ -480,11 +500,11 @@ fn extract_swift_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t
             }
             "string_literal" | "multiline_string_literal" => {
                 ctx.emit_string(node);
-                extract_interpolations(ctx, node, true);
+                extract_interpolations(ctx, node, true, depth + 1);
             }
             "block" | "parenthesized" | "bracketed" => {
                 let inner = block_inner(node);
-                extract_swift_items(ctx, &inner);
+                extract_swift_items(ctx, &inner, depth + 1);
             }
             "identifier" if i + 1 < items.len() && items[i + 1].kind() == "parenthesized" => {
                 let text = ctx.text(node).trim();
@@ -516,6 +536,7 @@ fn extract_colon_params<'t, 'g>(
 ) -> Vec<(String, crate::model::Span)> {
     let inner = block_inner(paren_node);
     let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for (idx, &item) in inner.iter().enumerate() {
         // Matches Kotlin `cmd: String` and Swift `label cmd: String` or `cmd: String`:
         // the identifier immediately preceding `:` is the internal parameter name.
@@ -524,7 +545,7 @@ fn extract_colon_params<'t, 'g>(
             && ctx.text(inner[idx + 1]).trim() == ":"
         {
             let name = ctx.text(item).trim().trim_matches('`').to_string();
-            if !name.is_empty() && !out.iter().any(|(n, _)| n == &name) {
+            if !name.is_empty() && seen.insert(name.clone()) {
                 out.push((name, ctx.span(item)));
             }
         }

@@ -1,8 +1,10 @@
 //! Ruby CST -> Unified Semantic IR extractor (iterative, stack-safe).
 
+use std::collections::HashSet;
+
 use ironoak::NodeRef;
 
-use super::{ExtractCtx, collect_identifiers, find_first, unquote_string};
+use super::{ExtractCtx, MAX_WALK_DEPTH, collect_identifiers, find_first, unquote_string};
 use crate::model::{
     ArgExpr, BindingKind, ImportKind, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
 };
@@ -25,10 +27,13 @@ fn flatten_body_items<'t, 'g>(node: NodeRef<'t, 'g>) -> Vec<NodeRef<'t, 'g>> {
 
 pub(crate) fn extract<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'t, 'g>) {
     let items = flatten_body_items(root);
-    extract_items(ctx, &items);
+    extract_items(ctx, &items, 0);
 }
 
-fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]) {
+fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>], depth: u32) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let mut i = 0;
     while i < items.len() {
         let node = items[i];
@@ -51,7 +56,7 @@ fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]
                 );
                 ctx.push_symbol_context(sym_id, name);
                 ctx.push_scope(ScopeKind::Module, Some(sym_id), ctx.span(node));
-                extract_items(ctx, &inner[body_start..]);
+                extract_items(ctx, &inner[body_start..], depth + 1);
                 ctx.pop_scope();
                 ctx.pop_symbol_context();
             }
@@ -72,7 +77,7 @@ fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]
                 );
                 ctx.push_symbol_context(sym_id, name);
                 ctx.push_scope(ScopeKind::Type, Some(sym_id), ctx.span(node));
-                extract_items(ctx, &inner[body_start..]);
+                extract_items(ctx, &inner[body_start..], depth + 1);
                 ctx.pop_scope();
                 ctx.pop_symbol_context();
             }
@@ -81,6 +86,7 @@ fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]
                 let mut name_span = ctx.span(node);
                 let mut modifiers = SymbolModifiers::NONE;
                 let mut params = Vec::new();
+                let mut seen_params: HashSet<String> = HashSet::new();
                 if let Some(target) = find_first(node, |n| n.kind() == "_def_target") {
                     let target_text = ctx.text(target).trim();
                     if target_text.starts_with("self.") || target_text.contains('.') {
@@ -99,7 +105,7 @@ fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]
                     for p in pitems {
                         if p.kind() == "identifier" {
                             let t = ctx.text(p).trim().to_string();
-                            if !params.contains(&t) {
+                            if seen_params.insert(t.clone()) {
                                 params.push(t.clone());
                                 param_nodes.push((t, ctx.span(p)));
                             }
@@ -137,7 +143,7 @@ fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]
                 }
                 if let Some(body) = node.children().find(|c| c.kind() == "_body_opt") {
                     let inner = flatten_body_items(body);
-                    extract_items(ctx, &inner);
+                    extract_items(ctx, &inner, depth + 1);
                     ctx.build_function_cfg(sym_id, body);
                 }
                 ctx.pop_scope();
@@ -150,7 +156,7 @@ fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]
                 while let Some(cur) = walk.pop() {
                     if cur.kind() == "interpolation" {
                         let inner = collect_block_inner(cur);
-                        extract_items(ctx, &inner);
+                        extract_items(ctx, &inner, depth + 1);
                         continue;
                     }
                     let mut kids: Vec<_> = cur.children().collect();
@@ -162,7 +168,7 @@ fn extract_items<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, items: &[NodeRef<'t, 'g>]
             | "until_expression" | "for_expression" | "begin_expression" | "do_block" | "block"
             | "parenthesized" | "array" => {
                 let inner = collect_block_inner(node);
-                extract_items(ctx, &inner);
+                extract_items(ctx, &inner, depth + 1);
             }
             "identifier" => {
                 let text = ctx.text(node).trim();

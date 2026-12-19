@@ -3,8 +3,9 @@
 use ironoak::NodeRef;
 
 use super::{
-    ExtractCtx, child_of_kind, collect_args_from_list, collect_identifiers, extract_literal,
-    find_first, flatten_spine, is_list_spine, is_string_kind, make_arg, unquote_string,
+    ExtractCtx, MAX_WALK_DEPTH, child_of_kind, collect_args_from_list, collect_identifiers,
+    extract_literal, find_first, flatten_spine, is_list_spine, is_string_kind, make_arg,
+    unquote_string,
 };
 use crate::model::{
     ArgExpr, BindingKind, ImportKind, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
@@ -63,7 +64,14 @@ pub(crate) fn extract_sql<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'t
 // HCL (Terraform / Packer / Nomad / Vault)
 // ============================================================================
 
-pub(crate) fn extract_hcl<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
+pub(crate) fn extract_hcl<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'t, 'g>) {
+    extract_hcl_bounded(ctx, root, 0);
+}
+
+fn extract_hcl_bounded<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let kind = node.kind();
     if is_string_kind(kind) {
         ctx.emit_string(node);
@@ -71,7 +79,7 @@ pub(crate) fn extract_hcl<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t
     }
     if is_list_spine(kind) {
         for child in flatten_spine(node) {
-            extract_hcl(ctx, child);
+            extract_hcl_bounded(ctx, child, depth + 1);
         }
         return;
     }
@@ -108,7 +116,7 @@ pub(crate) fn extract_hcl<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t
             ctx.push_scope(ScopeKind::Block, Some(sym_id), ctx.span(node));
             for child in node.children() {
                 if child.kind() == "body" {
-                    extract_hcl(ctx, child);
+                    extract_hcl_bounded(ctx, child, depth + 1);
                 }
             }
             ctx.pop_scope();
@@ -120,14 +128,15 @@ pub(crate) fn extract_hcl<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t
             if kids.len() >= 3 {
                 let lhs = kids[0];
                 let rhs = kids[2];
-                extract_hcl(ctx, rhs);
+                let call_mark = ctx.call_mark();
+                extract_hcl_bounded(ctx, rhs, depth + 1);
                 ctx.emit_binding(
                     ctx.text(lhs).trim().to_string(),
                     BindingKind::Assign,
                     ctx.text(rhs).trim().to_string(),
                     collect_identifiers(ctx, rhs),
                     extract_literal(ctx, rhs),
-                    ctx.last_call_in(rhs),
+                    ctx.last_call_in_since(call_mark, rhs),
                     ctx.span(node),
                 );
                 return;
@@ -145,7 +154,7 @@ pub(crate) fn extract_hcl<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t
         _ => {}
     }
     for child in node.children() {
-        extract_hcl(ctx, child);
+        extract_hcl_bounded(ctx, child, depth + 1);
     }
 }
 
@@ -298,17 +307,22 @@ fn unquote_yaml_scalar(raw: &str) -> String {
 }
 
 fn unwrap_yaml_line_inner<'t, 'g>(node: NodeRef<'t, 'g>) -> Option<NodeRef<'t, 'g>> {
-    for child in node.children() {
-        match child.kind() {
-            "block_mapping_pair" | "block_sequence_item" | "block_line" | "explicit_key_item" => {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        let mut kids: Vec<_> = cur.children().collect();
+        for &child in &kids {
+            if matches!(
+                child.kind(),
+                "block_mapping_pair" | "block_sequence_item" | "block_line" | "explicit_key_item"
+            ) {
                 return Some(child);
             }
-            "_line_content" => {
-                if let Some(found) = unwrap_yaml_line_inner(child) {
-                    return Some(found);
-                }
+        }
+        kids.reverse();
+        for child in kids {
+            if child.kind() == "_line_content" {
+                stack.push(child);
             }
-            _ => {}
         }
     }
     None
@@ -544,6 +558,7 @@ pub(crate) fn extract_yaml<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'
                         let is_block_scalar =
                             find_first(val_node, |n| n.kind() == "block_scalar_header").is_some();
 
+                        let call_mark = ctx.call_mark();
                         emit_gitlab_reference_if_present(ctx, val_node);
                         extract_yaml_expr_and_strings(ctx, val_node);
 
@@ -589,7 +604,7 @@ pub(crate) fn extract_yaml<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'
                             extract_literal(ctx, val_node)
                                 .or_else(|| Some(unquote_yaml_scalar(val_text)))
                         };
-                        let rhs_call = ctx.last_call_in(val_node);
+                        let rhs_call = ctx.last_call_in_since(call_mark, val_node);
                         ctx.emit_binding(
                             key.clone(),
                             BindingKind::Const,

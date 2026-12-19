@@ -219,6 +219,7 @@ fn extract_assignment<'t, 'g>(
     let lhs = kids[0];
     let rhs = kids[2];
     walk(ctx, lhs, depth + 1);
+    let call_mark = ctx.call_mark();
     walk(ctx, rhs, depth + 1);
     let var = ctx.text(lhs).trim().trim_start_matches('$').to_string();
     if !var.is_empty() {
@@ -228,7 +229,7 @@ fn extract_assignment<'t, 'g>(
             ctx.text(rhs).trim().to_string(),
             collect_identifiers(ctx, rhs),
             extract_literal(ctx, rhs),
-            ctx.last_call_in(rhs),
+            ctx.last_call_in_since(call_mark, rhs),
             ctx.span(node),
         );
     }

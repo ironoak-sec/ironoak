@@ -3,18 +3,21 @@
 use ironoak::NodeRef;
 
 use super::{
-    ExtractCtx, child_of_kind, collect_args_from_list, collect_identifiers, extract_literal,
-    find_first, flatten_spine, is_list_spine, is_string_kind, unquote_string,
+    ExtractCtx, MAX_WALK_DEPTH, child_of_kind, collect_args_from_list, collect_identifiers,
+    extract_literal, find_first, flatten_spine, is_list_spine, is_string_kind, unquote_string,
 };
 use crate::model::{
     BindingKind, ImportKind, ImportedName, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
 };
 
 pub(crate) fn extract<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
-    walk(ctx, node);
+    walk(ctx, node, 0);
 }
 
-fn walk<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
+fn walk<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let kind = node.kind();
     if is_string_kind(kind) {
         ctx.emit_string(node);
@@ -22,7 +25,7 @@ fn walk<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
     }
     if is_list_spine(kind) {
         for child in flatten_spine(node) {
-            walk(ctx, child);
+            walk(ctx, child, depth + 1);
         }
         return;
     }
@@ -33,31 +36,31 @@ fn walk<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
             return;
         }
         "function_declaration" => {
-            extract_function(ctx, node, false);
+            extract_function(ctx, node, false, depth + 1);
             return;
         }
         "method_declaration" => {
-            extract_function(ctx, node, true);
+            extract_function(ctx, node, true, depth + 1);
             return;
         }
         "type_spec" => {
-            extract_type_spec(ctx, node);
+            extract_type_spec(ctx, node, depth + 1);
             return;
         }
         "short_var_declaration" | "assignment_statement" => {
-            if extract_assignment(ctx, node) {
+            if extract_assignment(ctx, node, depth + 1) {
                 return;
             }
         }
         "call_expression" => {
-            extract_call(ctx, node);
+            extract_call(ctx, node, depth + 1);
             return;
         }
         _ => {}
     }
 
     for child in node.children() {
-        walk(ctx, child);
+        walk(ctx, child, depth + 1);
     }
 }
 
@@ -94,7 +97,12 @@ fn extract_import_spec<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, '
     );
 }
 
-fn extract_function<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, is_method: bool) {
+fn extract_function<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    node: NodeRef<'t, 'g>,
+    is_method: bool,
+    depth: u32,
+) {
     let Some(name_node) = child_of_kind(node, "identifier") else {
         return;
     };
@@ -163,7 +171,7 @@ fn extract_function<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>,
         );
     }
     if let Some(body) = child_of_kind(node, "block") {
-        walk(ctx, body);
+        walk(ctx, body, depth);
         ctx.build_function_cfg(sym_id, body);
     }
     ctx.pop_scope();
@@ -194,7 +202,7 @@ fn collect_go_params<'t, 'g>(
     }
 }
 
-fn extract_type_spec<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
+fn extract_type_spec<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
     let Some(name_node) = child_of_kind(node, "identifier") else {
         return;
     };
@@ -222,22 +230,27 @@ fn extract_type_spec<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>
     ctx.push_scope(ScopeKind::Type, Some(sym_id), ctx.span(node));
     for child in node.children() {
         if child.kind() != "identifier" {
-            walk(ctx, child);
+            walk(ctx, child, depth);
         }
     }
     ctx.pop_scope();
     ctx.pop_symbol_context();
 }
 
-fn extract_assignment<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) -> bool {
+fn extract_assignment<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    node: NodeRef<'t, 'g>,
+    depth: u32,
+) -> bool {
     let kids: Vec<_> = node.children().collect();
     if kids.len() < 3 {
         return false;
     }
     let lhs = kids[0];
     let rhs = kids[2];
-    walk(ctx, lhs);
-    walk(ctx, rhs);
+    walk(ctx, lhs, depth);
+    let call_mark = ctx.call_mark();
+    walk(ctx, rhs, depth);
     let kind = if node.kind() == "short_var_declaration" {
         BindingKind::Local
     } else {
@@ -247,7 +260,7 @@ fn extract_assignment<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g
     let rhs_text = ctx.text(rhs).trim().to_string();
     let rhs_ids = collect_identifiers(ctx, rhs);
     let rhs_lit = extract_literal(ctx, rhs);
-    let rhs_call = ctx.last_call_in(rhs);
+    let rhs_call = ctx.last_call_in_since(call_mark, rhs);
     for name in lhs_ids {
         if name == "_" {
             continue;
@@ -265,15 +278,15 @@ fn extract_assignment<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g
     true
 }
 
-fn extract_call<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
+fn extract_call<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
     let kids: Vec<_> = node.children().collect();
     if kids.len() < 2 {
         return;
     }
     let callee_node = kids[0];
     let args_node = kids[1];
-    walk(ctx, callee_node);
-    walk(ctx, args_node);
+    walk(ctx, callee_node, depth);
+    walk(ctx, args_node, depth);
     let callee = ctx.text(callee_node).trim().to_string();
     let args = collect_args_from_list(ctx, args_node, &["expression"]);
     let is_method = callee.contains('.');

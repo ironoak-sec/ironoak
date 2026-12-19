@@ -3,18 +3,26 @@
 use ironoak::NodeRef;
 
 use super::{
-    ExtractCtx, child_of_kind, collect_args_from_list, collect_identifiers, extract_literal,
-    find_first, flatten_spine, is_list_spine, is_string_kind,
+    ExtractCtx, MAX_WALK_DEPTH, child_of_kind, collect_args_from_list, collect_identifiers,
+    extract_literal, find_first, flatten_spine, is_list_spine, is_string_kind,
 };
 use crate::model::{
     BindingKind, ImportKind, ImportedName, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
 };
 
 pub(crate) fn extract<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
-    walk(ctx, node, &[]);
+    walk(ctx, node, &[], 0);
 }
 
-fn walk<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, pending_attrs: &[String]) {
+fn walk<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    node: NodeRef<'t, 'g>,
+    pending_attrs: &[String],
+    depth: u32,
+) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let kind = node.kind();
 
     if is_string_kind(kind) {
@@ -23,7 +31,7 @@ fn walk<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, pending_att
     }
     if is_list_spine(kind) {
         for child in flatten_spine(node) {
-            walk(ctx, child, &[]);
+            walk(ctx, child, &[], depth + 1);
         }
         return;
     }
@@ -33,7 +41,7 @@ fn walk<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, pending_att
             let attrs = extract_attributes(ctx, node);
             for child in node.children() {
                 if child.kind() != "outer_attributes" {
-                    walk(ctx, child, &attrs);
+                    walk(ctx, child, &attrs, depth + 1);
                 }
             }
             return;
@@ -43,72 +51,72 @@ fn walk<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, pending_att
             return;
         }
         "function_item" | "block_function_item" | "trait_method" | "const_function" => {
-            extract_function(ctx, node, pending_attrs);
+            extract_function(ctx, node, pending_attrs, depth + 1);
             return;
         }
         "struct_item" | "tuple_struct_item" | "unit_struct_item" => {
-            extract_type_decl(ctx, node, SymbolKind::Struct, pending_attrs);
+            extract_type_decl(ctx, node, SymbolKind::Struct, pending_attrs, depth + 1);
             return;
         }
         "enum_item" => {
-            extract_type_decl(ctx, node, SymbolKind::Enum, pending_attrs);
+            extract_type_decl(ctx, node, SymbolKind::Enum, pending_attrs, depth + 1);
             return;
         }
         "trait_item" => {
-            extract_type_decl(ctx, node, SymbolKind::Trait, pending_attrs);
+            extract_type_decl(ctx, node, SymbolKind::Trait, pending_attrs, depth + 1);
             return;
         }
         "impl_item" => {
-            extract_impl(ctx, node, pending_attrs);
+            extract_impl(ctx, node, pending_attrs, depth + 1);
             return;
         }
         "mod_item" | "module_item" => {
-            extract_mod(ctx, node, pending_attrs);
+            extract_mod(ctx, node, pending_attrs, depth + 1);
             return;
         }
         "type_alias" => {
-            extract_simple_item(ctx, node, SymbolKind::TypeAlias, pending_attrs);
+            extract_simple_item(ctx, node, SymbolKind::TypeAlias, pending_attrs, depth + 1);
             return;
         }
         "const_item" | "static_item" => {
-            extract_simple_item(ctx, node, SymbolKind::Constant, pending_attrs);
+            extract_simple_item(ctx, node, SymbolKind::Constant, pending_attrs, depth + 1);
             return;
         }
         "macro_definition" => {
-            extract_simple_item(ctx, node, SymbolKind::Macro, pending_attrs);
+            extract_simple_item(ctx, node, SymbolKind::Macro, pending_attrs, depth + 1);
             return;
         }
         "unsafe_block_expression" => {
             ctx.unsafe_depth += 1;
             for child in node.children() {
-                walk(ctx, child, &[]);
+                walk(ctx, child, &[], depth + 1);
             }
             ctx.unsafe_depth -= 1;
             return;
         }
         "let_statement" => {
-            extract_let(ctx, node);
+            extract_let(ctx, node, depth + 1);
             return;
         }
         "assignment_expression" | "statement_assignment_expression" => {
-            if extract_assignment(ctx, node) {
+            if extract_assignment(ctx, node, depth + 1) {
                 return;
             }
         }
         "postfix_expression" | "statement_postfix_expression" | "condition_postfix_expression" => {
-            if extract_call_if_present(ctx, node) {
+            if extract_call_if_present(ctx, node, depth + 1) {
                 return;
             }
         }
         "macro_invocation" => {
-            extract_macro_call(ctx, node);
+            extract_macro_call(ctx, node, depth + 1);
             return;
         }
         _ => {}
     }
 
     for child in node.children() {
-        walk(ctx, child, &[]);
+        walk(ctx, child, &[], depth + 1);
     }
 }
 
@@ -298,7 +306,12 @@ fn extract_use<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
     );
 }
 
-fn extract_function<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, attrs: &[String]) {
+fn extract_function<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    node: NodeRef<'t, 'g>,
+    attrs: &[String],
+    depth: u32,
+) {
     let Some(name_node) = find_ident_child(node) else {
         return;
     };
@@ -357,7 +370,7 @@ fn extract_function<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>,
         if was_unsafe {
             ctx.unsafe_depth += 1;
         }
-        walk(ctx, body, &[]);
+        walk(ctx, body, &[], depth);
         if was_unsafe {
             ctx.unsafe_depth -= 1;
         }
@@ -408,6 +421,7 @@ fn extract_type_decl<'t, 'g>(
     node: NodeRef<'t, 'g>,
     kind: SymbolKind,
     attrs: &[String],
+    depth: u32,
 ) {
     let Some(name_node) = find_ident_child(node) else {
         return;
@@ -444,14 +458,19 @@ fn extract_type_decl<'t, 'g>(
                 Vec::new(),
             );
         } else {
-            walk(ctx, child, &[]);
+            walk(ctx, child, &[], depth);
         }
     }
     ctx.pop_scope();
     ctx.pop_symbol_context();
 }
 
-fn extract_impl<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, attrs: &[String]) {
+fn extract_impl<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    node: NodeRef<'t, 'g>,
+    attrs: &[String],
+    depth: u32,
+) {
     // Pick the target type name (last type_path before `{` or `where`).
     let mut target_node = None;
     for child in node.children() {
@@ -464,7 +483,7 @@ fn extract_impl<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, att
     }
     let Some(t_node) = target_node else {
         for child in node.children() {
-            walk(ctx, child, &[]);
+            walk(ctx, child, &[], depth);
         }
         return;
     };
@@ -490,13 +509,18 @@ fn extract_impl<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, att
     ctx.push_symbol_context(sym_id, clean_name);
     ctx.push_scope(ScopeKind::Type, Some(sym_id), ctx.span(node));
     for child in node.children() {
-        walk(ctx, child, &[]);
+        walk(ctx, child, &[], depth);
     }
     ctx.pop_scope();
     ctx.pop_symbol_context();
 }
 
-fn extract_mod<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, attrs: &[String]) {
+fn extract_mod<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    node: NodeRef<'t, 'g>,
+    attrs: &[String],
+    depth: u32,
+) {
     let Some(name_node) = find_ident_child(node) else {
         return;
     };
@@ -517,7 +541,7 @@ fn extract_mod<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, attr
     ctx.push_symbol_context(sym_id, name);
     ctx.push_scope(ScopeKind::Module, Some(sym_id), ctx.span(node));
     for child in node.children() {
-        walk(ctx, child, &[]);
+        walk(ctx, child, &[], depth);
     }
     ctx.pop_scope();
     ctx.pop_symbol_context();
@@ -528,6 +552,7 @@ fn extract_simple_item<'t, 'g>(
     node: NodeRef<'t, 'g>,
     kind: SymbolKind,
     attrs: &[String],
+    depth: u32,
 ) {
     let Some(name_node) = find_ident_child(node) else {
         return;
@@ -547,16 +572,17 @@ fn extract_simple_item<'t, 'g>(
         attrs.to_vec(),
     );
     for child in node.children() {
-        walk(ctx, child, &[]);
+        walk(ctx, child, &[], depth);
     }
 }
 
-fn extract_let<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
+fn extract_let<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
     let pat_node = child_of_kind(node, "let_pattern").or_else(|| child_of_kind(node, "pattern"));
     let init_node = child_of_kind(node, "local_initializer");
     // Lower initializer first so any RHS calls are already recorded.
+    let call_mark = ctx.call_mark();
     if let Some(init) = init_node {
-        walk(ctx, init, &[]);
+        walk(ctx, init, &[], depth);
     }
     let Some(pat) = pat_node else {
         return;
@@ -571,7 +597,7 @@ fn extract_let<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
             ctx.text(expr_node).trim().to_string(),
             collect_identifiers(ctx, expr_node),
             extract_literal(ctx, expr_node),
-            ctx.last_call_in(expr_node),
+            ctx.last_call_in_since(call_mark, expr_node),
         )
     } else {
         (String::new(), Vec::new(), None, None)
@@ -587,7 +613,11 @@ fn extract_let<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
     );
 }
 
-fn extract_assignment<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) -> bool {
+fn extract_assignment<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    node: NodeRef<'t, 'g>,
+    depth: u32,
+) -> bool {
     let kids: Vec<_> = node.children().collect();
     if kids.len() < 3 {
         return false;
@@ -601,8 +631,9 @@ fn extract_assignment<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g
     }
     let lhs = kids[0];
     let rhs = kids[2];
-    walk(ctx, lhs, &[]);
-    walk(ctx, rhs, &[]);
+    walk(ctx, lhs, &[], depth);
+    let call_mark = ctx.call_mark();
+    walk(ctx, rhs, &[], depth);
     let lhs_text = ctx.text(lhs).trim();
     let kind = if lhs_text.contains('.') {
         BindingKind::FieldAssign
@@ -617,21 +648,25 @@ fn extract_assignment<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g
             ctx.text(rhs).trim().to_string(),
             collect_identifiers(ctx, rhs),
             extract_literal(ctx, rhs),
-            ctx.last_call_in(rhs),
+            ctx.last_call_in_since(call_mark, rhs),
             ctx.span(node),
         );
     }
     true
 }
 
-fn extract_call_if_present<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) -> bool {
+fn extract_call_if_present<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    node: NodeRef<'t, 'g>,
+    depth: u32,
+) -> bool {
     let kids: Vec<_> = node.children().collect();
     // Pattern 1: `callee(args)` -> [base, arguments]
     if kids.len() == 2 && kids[1].kind() == "arguments" {
         let base = kids[0];
         let args_node = kids[1];
-        walk(ctx, base, &[]);
-        walk(ctx, args_node, &[]);
+        walk(ctx, base, &[], depth);
+        walk(ctx, args_node, &[], depth);
         let callee_raw = ctx.text(base).trim();
         let callee = strip_turbofish(callee_raw);
         let args = collect_args_from_list(ctx, args_node, &["expression"]);
@@ -647,8 +682,8 @@ fn extract_call_if_present<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'
         let recv = kids[0];
         let method = kids[2];
         let args_node = *kids.last().unwrap();
-        walk(ctx, recv, &[]);
-        walk(ctx, args_node, &[]);
+        walk(ctx, recv, &[], depth);
+        walk(ctx, args_node, &[], depth);
         let callee = format!("{}.{}", ctx.text(recv).trim(), ctx.text(method).trim());
         let args = collect_args_from_list(ctx, args_node, &["expression"]);
         ctx.emit_call(callee, args, ctx.span(node), true);
@@ -657,7 +692,7 @@ fn extract_call_if_present<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'
     false
 }
 
-fn extract_macro_call<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
+fn extract_macro_call<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
     let text = ctx.text(node).trim();
     if let Some(bang_pos) = text.find('!') {
         let callee = format!("{}!", text[..bang_pos].trim());
@@ -671,7 +706,7 @@ fn extract_macro_call<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g
         ctx.emit_call(callee, args, ctx.span(node), false);
     }
     for child in node.children() {
-        walk(ctx, child, &[]);
+        walk(ctx, child, &[], depth);
     }
 }
 
@@ -684,6 +719,13 @@ fn strip_turbofish(s: &str) -> String {
 }
 
 fn find_ident_child<'t, 'g>(node: NodeRef<'t, 'g>) -> Option<NodeRef<'t, 'g>> {
+    find_ident_child_bounded(node, 0)
+}
+
+fn find_ident_child_bounded<'t, 'g>(node: NodeRef<'t, 'g>, depth: u32) -> Option<NodeRef<'t, 'g>> {
+    if depth > MAX_WALK_DEPTH {
+        return None;
+    }
     for child in node.children() {
         if matches!(child.kind(), "ident_name" | "member_ident") {
             return find_first(child, |n| n.kind() == "identifier").or(Some(child));
@@ -692,7 +734,7 @@ fn find_ident_child<'t, 'g>(node: NodeRef<'t, 'g>) -> Option<NodeRef<'t, 'g>> {
             return Some(child);
         }
         if child.kind() == "fn_sig_tail"
-            && let Some(found) = find_ident_child(child)
+            && let Some(found) = find_ident_child_bounded(child, depth + 1)
         {
             return Some(found);
         }

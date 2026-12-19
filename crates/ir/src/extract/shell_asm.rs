@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use ironoak::NodeRef;
 
 use super::{
-    ExtractCtx, collect_identifiers, find_first, flatten_spine, is_list_spine, is_string_kind,
-    make_arg, unquote_string,
+    ExtractCtx, MAX_WALK_DEPTH, collect_identifiers, find_first, flatten_spine, is_list_spine,
+    is_string_kind, make_arg, unquote_string,
 };
 use crate::model::{
     ArgExpr, BindingKind, ImportKind, ImportedName, ScopeKind, SymbolKind, SymbolModifiers,
@@ -18,10 +18,13 @@ use crate::model::{
 // ============================================================================
 
 pub(crate) fn extract_bash<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
-    walk_bash(ctx, node);
+    walk_bash(ctx, node, 0);
 }
 
-fn walk_bash<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
+fn walk_bash<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let kind = node.kind();
     if is_string_kind(kind) {
         ctx.emit_string(node);
@@ -29,20 +32,20 @@ fn walk_bash<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
     }
     if is_list_spine(kind) {
         for child in flatten_spine(node) {
-            walk_bash(ctx, child);
+            walk_bash(ctx, child, depth + 1);
         }
         return;
     }
 
     match kind {
         "function_definition" => {
-            extract_bash_function(ctx, node);
+            extract_bash_function(ctx, node, depth + 1);
             return;
         }
         "simple_command" => {
             // Only process top-level `simple_command` (the grammar nests `simple_command` left-recursively).
             if node.parent().is_none_or(|p| p.kind() != "simple_command") {
-                extract_bash_command(ctx, node);
+                extract_bash_command(ctx, node, depth + 1);
                 return;
             }
         }
@@ -54,11 +57,11 @@ fn walk_bash<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
     }
 
     for child in node.children() {
-        walk_bash(ctx, child);
+        walk_bash(ctx, child, depth + 1);
     }
 }
 
-fn extract_bash_function<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
+fn extract_bash_function<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
     let raw = ctx.text(node);
     let head = raw.split('(').next().unwrap_or(raw).trim();
     let name = head
@@ -83,7 +86,7 @@ fn extract_bash_function<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t,
     ctx.push_symbol_context(sym_id, name);
     ctx.push_scope(ScopeKind::Function, Some(sym_id), ctx.span(node));
     if let Some(body) = find_first(node, |n| n.kind() == "brace_group" || n.kind() == "block") {
-        walk_bash(ctx, body);
+        walk_bash(ctx, body, depth);
         ctx.build_function_cfg(sym_id, body);
     }
     ctx.pop_scope();
@@ -109,7 +112,7 @@ fn extract_bash_assignment<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'
     }
 }
 
-fn extract_bash_command<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
+fn extract_bash_command<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
     // Collect top-level words of the simple command.
     let mut words = Vec::new();
     collect_bash_words(node, &mut words);
@@ -159,7 +162,7 @@ fn extract_bash_command<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 
     ctx.emit_call(cmd_name, args, ctx.span(node), false);
     for child in node.children() {
         if child.kind() != "word" {
-            walk_bash(ctx, child);
+            walk_bash(ctx, child, depth);
         }
     }
 }
@@ -211,14 +214,18 @@ pub(crate) fn extract_asm<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, root: NodeRef<'t
         }
     }
 
-    walk_asm(ctx, root, &globals);
+    walk_asm(ctx, root, &globals, 0);
 }
 
 fn walk_asm<'t, 'g>(
     ctx: &mut ExtractCtx<'t, 'g>,
     node: NodeRef<'t, 'g>,
     globals: &HashSet<String>,
+    depth: u32,
 ) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let kind = node.kind();
     if is_string_kind(kind) {
         ctx.emit_string(node);
@@ -226,7 +233,7 @@ fn walk_asm<'t, 'g>(
     }
     if is_list_spine(kind) {
         for child in flatten_spine(node) {
-            walk_asm(ctx, child, globals);
+            walk_asm(ctx, child, globals, depth + 1);
         }
         return;
     }
@@ -365,6 +372,6 @@ fn walk_asm<'t, 'g>(
     }
 
     for child in node.children() {
-        walk_asm(ctx, child, globals);
+        walk_asm(ctx, child, globals, depth + 1);
     }
 }

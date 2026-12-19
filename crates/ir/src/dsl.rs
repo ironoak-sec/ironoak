@@ -5,10 +5,15 @@
 //! - `rule <name>: [severity <lvl>] [message "..."] match <target> [where <expr>]`
 //! - `rule <name>: [severity <lvl>] [message "..."] flow from <src> [through not <san>] to <sink>`
 
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::cfg::{TaintStep, analyze_intra_taint};
-use crate::model::{Binding, CallSite, FileIr, Import, Span, StringLiteral, Symbol, WorkspaceIr};
+use crate::model::{
+    Binding, CallSite, FileIr, Import, Span, StringLiteral, Symbol, SymbolId, WorkspaceIr,
+};
+
+const MAX_DSL_DEPTH: u32 = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DslError {
@@ -508,9 +513,26 @@ fn lex(src: &str) -> Result<Vec<Token>, DslError> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: u32,
 }
 
 impl Parser {
+    fn enter_depth(&mut self) -> Result<(), DslError> {
+        if self.depth >= MAX_DSL_DEPTH {
+            let tok = self.peek();
+            return Err(DslError {
+                line: tok.line,
+                col: tok.col,
+                message: "maximum expression nesting depth exceeded".into(),
+            });
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn exit_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn peek(&self) -> &Token {
         &self.tokens[self.pos]
     }
@@ -818,7 +840,10 @@ impl Parser {
 
     fn parse_not(&mut self) -> Result<Expr, DslError> {
         if self.eat_kw("not") {
-            Ok(Expr::Not(Box::new(self.parse_not()?)))
+            self.enter_depth()?;
+            let res = self.parse_not();
+            self.exit_depth();
+            Ok(Expr::Not(Box::new(res?)))
         } else {
             self.parse_atom_expr()
         }
@@ -827,7 +852,10 @@ impl Parser {
     fn parse_atom_expr(&mut self) -> Result<Expr, DslError> {
         if self.peek().kind == TokKind::LParen {
             self.advance();
-            let inner = self.parse_expr()?;
+            self.enter_depth()?;
+            let inner = self.parse_expr();
+            self.exit_depth();
+            let inner = inner?;
             self.expect_kind(&TokKind::RParen, ")")?;
             return Ok(inner);
         }
@@ -909,14 +937,23 @@ impl Parser {
                     self.advance();
                     let mut args = Vec::new();
                     if self.peek().kind != TokKind::RParen {
+                        self.enter_depth()?;
                         loop {
-                            args.push(self.parse_value()?);
+                            let arg = self.parse_value();
+                            match arg {
+                                Ok(v) => args.push(v),
+                                Err(e) => {
+                                    self.exit_depth();
+                                    return Err(e);
+                                }
+                            }
                             if self.peek().kind == TokKind::Comma {
                                 self.advance();
                             } else {
                                 break;
                             }
                         }
+                        self.exit_depth();
                     }
                     self.expect_kind(&TokKind::RParen, ")")?;
                     Ok(ValueExpr::Call { name, args })
@@ -936,7 +973,11 @@ impl Parser {
 /// Parse an Ironoak IR Query/Rule DSL program.
 pub fn parse_dsl(src: &str) -> Result<Program, DslError> {
     let tokens = lex(src)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     parser.parse_program()
 }
 
@@ -1063,6 +1104,48 @@ fn default_select(target: Target) -> &'static [&'static str] {
     }
 }
 
+fn expr_uses_sym_calls(expr: Option<&Expr>, select: &[String]) -> bool {
+    if select.iter().any(|s| s == "calls_count") {
+        return true;
+    }
+    let Some(root) = expr else {
+        return false;
+    };
+    let mut stack = vec![root];
+    let mut vstack: Vec<&ValueExpr> = Vec::new();
+    while let Some(e) = stack.pop() {
+        match e {
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            Expr::Not(inner) => stack.push(inner),
+            Expr::Predicate(v) => vstack.push(v),
+            Expr::InList { lhs, items, .. } => {
+                vstack.push(lhs);
+                vstack.extend(items.iter());
+            }
+            Expr::Compare { lhs, rhs, .. } => {
+                vstack.push(lhs);
+                vstack.push(rhs);
+            }
+        }
+    }
+    while let Some(v) = vstack.pop() {
+        match v {
+            ValueExpr::Field(f) if f == "calls_count" => return true,
+            ValueExpr::Call { name, args } => {
+                if name == "calls" {
+                    return true;
+                }
+                vstack.extend(args.iter());
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn collect_target_matches(
     ws: &WorkspaceIr,
     target: Target,
@@ -1072,8 +1155,22 @@ fn collect_target_matches(
 ) -> Vec<MatchRow> {
     let mut rows = Vec::new();
     let cap = limit.unwrap_or(usize::MAX);
+    let need_sym_calls = target == Target::Symbol && expr_uses_sym_calls(filter, select);
 
     for file in &ws.files {
+        let calls_by_sym: Option<HashMap<SymbolId, Vec<&CallSite>>> = if need_sym_calls {
+            let mut map: HashMap<SymbolId, Vec<&CallSite>> = HashMap::new();
+            for call in &file.calls {
+                if let Some(sid) = call.enclosing_symbol {
+                    map.entry(sid).or_default().push(call);
+                }
+            }
+            Some(map)
+        } else {
+            None
+        };
+        let sym_calls_ref = calls_by_sym.as_ref();
+
         match target {
             Target::Symbol => {
                 for sym in &file.symbols {
@@ -1081,8 +1178,16 @@ fn collect_target_matches(
                         return rows;
                     }
                     let entity = Entity::Symbol(sym);
-                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e)) {
-                        rows.push(build_row(ws, file, entity, sym.span, select, Vec::new()));
+                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, sym_calls_ref, 0)) {
+                        rows.push(build_row(
+                            ws,
+                            file,
+                            entity,
+                            sym.span,
+                            select,
+                            Vec::new(),
+                            sym_calls_ref,
+                        ));
                     }
                 }
             }
@@ -1092,8 +1197,16 @@ fn collect_target_matches(
                         return rows;
                     }
                     let entity = Entity::Call(call);
-                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e)) {
-                        rows.push(build_row(ws, file, entity, call.span, select, Vec::new()));
+                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, None, 0)) {
+                        rows.push(build_row(
+                            ws,
+                            file,
+                            entity,
+                            call.span,
+                            select,
+                            Vec::new(),
+                            None,
+                        ));
                     }
                 }
             }
@@ -1103,8 +1216,16 @@ fn collect_target_matches(
                         return rows;
                     }
                     let entity = Entity::Import(imp);
-                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e)) {
-                        rows.push(build_row(ws, file, entity, imp.span, select, Vec::new()));
+                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, None, 0)) {
+                        rows.push(build_row(
+                            ws,
+                            file,
+                            entity,
+                            imp.span,
+                            select,
+                            Vec::new(),
+                            None,
+                        ));
                     }
                 }
             }
@@ -1114,8 +1235,16 @@ fn collect_target_matches(
                         return rows;
                     }
                     let entity = Entity::Binding(b);
-                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e)) {
-                        rows.push(build_row(ws, file, entity, b.span, select, Vec::new()));
+                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, None, 0)) {
+                        rows.push(build_row(
+                            ws,
+                            file,
+                            entity,
+                            b.span,
+                            select,
+                            Vec::new(),
+                            None,
+                        ));
                     }
                 }
             }
@@ -1125,8 +1254,16 @@ fn collect_target_matches(
                         return rows;
                     }
                     let entity = Entity::StringLit(s);
-                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e)) {
-                        rows.push(build_row(ws, file, entity, s.span, select, Vec::new()));
+                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, None, 0)) {
+                        rows.push(build_row(
+                            ws,
+                            file,
+                            entity,
+                            s.span,
+                            select,
+                            Vec::new(),
+                            None,
+                        ));
                     }
                 }
             }
@@ -1144,8 +1281,8 @@ fn collect_target_matches(
                     end_line: 1,
                     end_col: 1,
                 };
-                if filter.is_none_or(|e| eval_expr(ws, file, entity, e)) {
-                    rows.push(build_row(ws, file, entity, span, select, Vec::new()));
+                if filter.is_none_or(|e| eval_expr(ws, file, entity, e, None, 0)) {
+                    rows.push(build_row(ws, file, entity, span, select, Vec::new(), None));
                 }
             }
         }
@@ -1169,14 +1306,19 @@ fn eval_flow_rule(
             file,
             &|binding| {
                 from_target == Target::Binding
-                    && from_filter.is_none_or(|e| eval_expr(ws, file, Entity::Binding(binding), e))
+                    && from_filter
+                        .is_none_or(|e| eval_expr(ws, file, Entity::Binding(binding), e, None, 0))
             },
             &|call| {
                 from_target == Target::Call
-                    && from_filter.is_none_or(|e| eval_expr(ws, file, Entity::Call(call), e))
+                    && from_filter
+                        .is_none_or(|e| eval_expr(ws, file, Entity::Call(call), e, None, 0))
             },
-            &|call| sanitizer_filter.is_some_and(|e| eval_expr(ws, file, Entity::Call(call), e)),
-            &|call| to_filter.is_none_or(|e| eval_expr(ws, file, Entity::Call(call), e)),
+            &|call| {
+                sanitizer_filter
+                    .is_some_and(|e| eval_expr(ws, file, Entity::Call(call), e, None, 0))
+            },
+            &|call| to_filter.is_none_or(|e| eval_expr(ws, file, Entity::Call(call), e, None, 0)),
         );
 
         for flow in flows {
@@ -1214,11 +1356,12 @@ fn build_row(
     span: Span,
     select: &[String],
     trace: Vec<TaintStep>,
+    calls_by_sym: Option<&HashMap<SymbolId, Vec<&CallSite>>>,
 ) -> MatchRow {
     let fields = select
         .iter()
         .map(|f| {
-            let val = eval_field(ws, file, entity, f).as_str();
+            let val = eval_field(ws, file, entity, f, calls_by_sym).as_str();
             (f.clone(), val)
         })
         .collect();
@@ -1231,26 +1374,46 @@ fn build_row(
     }
 }
 
-fn eval_expr(ws: &WorkspaceIr, file: &FileIr, entity: Entity<'_>, expr: &Expr) -> bool {
+fn eval_expr(
+    ws: &WorkspaceIr,
+    file: &FileIr,
+    entity: Entity<'_>,
+    expr: &Expr,
+    calls_by_sym: Option<&HashMap<SymbolId, Vec<&CallSite>>>,
+    depth: u32,
+) -> bool {
+    if depth >= MAX_DSL_DEPTH {
+        return false;
+    }
+    let next = depth + 1;
     match expr {
-        Expr::And(a, b) => eval_expr(ws, file, entity, a) && eval_expr(ws, file, entity, b),
-        Expr::Or(a, b) => eval_expr(ws, file, entity, a) || eval_expr(ws, file, entity, b),
-        Expr::Not(inner) => !eval_expr(ws, file, entity, inner),
-        Expr::Predicate(v) => eval_value(ws, file, entity, v, false).truthy(),
+        Expr::And(a, b) => {
+            eval_expr(ws, file, entity, a, calls_by_sym, next)
+                && eval_expr(ws, file, entity, b, calls_by_sym, next)
+        }
+        Expr::Or(a, b) => {
+            eval_expr(ws, file, entity, a, calls_by_sym, next)
+                || eval_expr(ws, file, entity, b, calls_by_sym, next)
+        }
+        Expr::Not(inner) => !eval_expr(ws, file, entity, inner, calls_by_sym, next),
+        Expr::Predicate(v) => eval_value(ws, file, entity, v, false, calls_by_sym, next).truthy(),
         Expr::InList {
             lhs,
             items,
             negated,
         } => {
-            let lv = eval_value(ws, file, entity, lhs, false);
-            let found = items
-                .iter()
-                .any(|item| values_eq(&lv, &eval_value(ws, file, entity, item, true)));
+            let lv = eval_value(ws, file, entity, lhs, false, calls_by_sym, next);
+            let found = items.iter().any(|item| {
+                values_eq(
+                    &lv,
+                    &eval_value(ws, file, entity, item, true, calls_by_sym, next),
+                )
+            });
             if *negated { !found } else { found }
         }
         Expr::Compare { lhs, op, rhs } => {
-            let lv = eval_value(ws, file, entity, lhs, false);
-            let rv = eval_value(ws, file, entity, rhs, true);
+            let lv = eval_value(ws, file, entity, lhs, false, calls_by_sym, next);
+            let rv = eval_value(ws, file, entity, rhs, true, calls_by_sym, next);
             match op {
                 CmpOp::Eq => values_eq(&lv, &rv),
                 CmpOp::Ne => !values_eq(&lv, &rv),
@@ -1289,13 +1452,18 @@ fn eval_value(
     entity: Entity<'_>,
     expr: &ValueExpr,
     bare_ident_as_literal: bool,
+    calls_by_sym: Option<&HashMap<SymbolId, Vec<&CallSite>>>,
+    depth: u32,
 ) -> RuntimeVal {
+    if depth >= MAX_DSL_DEPTH {
+        return RuntimeVal::Null;
+    }
     match expr {
         ValueExpr::Str(s) => RuntimeVal::Str(s.clone()),
         ValueExpr::Int(n) => RuntimeVal::Int(*n),
         ValueExpr::Bool(b) => RuntimeVal::Bool(*b),
         ValueExpr::Field(name) => {
-            let v = eval_field(ws, file, entity, name);
+            let v = eval_field(ws, file, entity, name, calls_by_sym);
             if v == RuntimeVal::Null && bare_ident_as_literal {
                 // Allow unquoted enum names on RHS like `kind == function` or `visibility == public`.
                 RuntimeVal::Str(name.clone())
@@ -1303,11 +1471,19 @@ fn eval_value(
                 v
             }
         }
-        ValueExpr::Call { name, args } => eval_fn(ws, file, entity, name, args),
+        ValueExpr::Call { name, args } => {
+            eval_fn(ws, file, entity, name, args, calls_by_sym, depth + 1)
+        }
     }
 }
 
-fn eval_field(ws: &WorkspaceIr, file: &FileIr, entity: Entity<'_>, field: &str) -> RuntimeVal {
+fn eval_field(
+    ws: &WorkspaceIr,
+    file: &FileIr,
+    entity: Entity<'_>,
+    field: &str,
+    calls_by_sym: Option<&HashMap<SymbolId, Vec<&CallSite>>>,
+) -> RuntimeVal {
     // Common file/span fields
     match field {
         "lang" | "language" => return RuntimeVal::Str(file.language.to_string()),
@@ -1333,13 +1509,18 @@ fn eval_field(ws: &WorkspaceIr, file: &FileIr, entity: Entity<'_>, field: &str) 
                     .map(|p| p.qualified_name.clone())
                     .unwrap_or_default(),
             ),
-            "calls_count" => RuntimeVal::Int(
-                file.calls
-                    .iter()
-                    .filter(|c| c.enclosing_symbol == Some(sym.id))
-                    .count() as i64,
-            ),
-            "caller_count" => RuntimeVal::Int(ws.callers(&sym.name).len() as i64),
+            "calls_count" => {
+                let count = match calls_by_sym {
+                    Some(map) => map.get(&sym.id).map_or(0, Vec::len),
+                    None => file
+                        .calls
+                        .iter()
+                        .filter(|c| c.enclosing_symbol == Some(sym.id))
+                        .count(),
+                };
+                RuntimeVal::Int(count as i64)
+            }
+            "caller_count" => RuntimeVal::Int(ws.callers_raw(&sym.name).len() as i64),
             "is_unsafe" => RuntimeVal::Bool(sym.modifiers.has_name("unsafe")),
             "is_async" => RuntimeVal::Bool(sym.modifiers.has_name("async")),
             "is_test" => RuntimeVal::Bool(sym.modifiers.has_name("test")),
@@ -1445,10 +1626,15 @@ fn eval_fn(
     entity: Entity<'_>,
     name: &str,
     args: &[ValueExpr],
+    calls_by_sym: Option<&HashMap<SymbolId, Vec<&CallSite>>>,
+    depth: u32,
 ) -> RuntimeVal {
+    if depth >= MAX_DSL_DEPTH {
+        return RuntimeVal::Bool(false);
+    }
     let arg0 = args
         .first()
-        .map(|a| eval_value(ws, file, entity, a, true))
+        .map(|a| eval_value(ws, file, entity, a, true, calls_by_sym, depth + 1))
         .unwrap_or(RuntimeVal::Null);
     match (name, entity) {
         ("has_modifier", Entity::Symbol(sym)) => {
@@ -1460,18 +1646,26 @@ fn eval_fn(
         }
         ("calls", Entity::Symbol(sym)) => {
             let needle = arg0.as_str();
-            RuntimeVal::Bool(
-                file.calls
+            let found = match calls_by_sym {
+                Some(map) => map
+                    .get(&sym.id)
+                    .is_some_and(|list| list.iter().any(|c| c.callee_name == needle)),
+                None => file
+                    .calls
                     .iter()
                     .any(|c| c.enclosing_symbol == Some(sym.id) && c.callee_name == needle),
-            )
+            };
+            RuntimeVal::Bool(found)
         }
         ("called_by", Entity::Symbol(sym)) => {
             let needle = arg0.as_str();
-            RuntimeVal::Bool(ws.callers(&sym.name).iter().any(|(cf, call)| {
-                call.enclosing_symbol
-                    .and_then(|sid| cf.symbol(sid))
-                    .is_some_and(|s| s.name == needle || s.qualified_name == needle)
+            RuntimeVal::Bool(ws.callers_raw(&sym.name).iter().any(|&(fid, cid)| {
+                ws.file(fid).is_some_and(|cf| {
+                    cf.call(cid)
+                        .and_then(|c| c.enclosing_symbol)
+                        .and_then(|sid| cf.symbol(sid))
+                        .is_some_and(|s| s.name == needle || s.qualified_name == needle)
+                })
             }))
         }
         ("enclosing_has_attr", Entity::Call(call)) => {

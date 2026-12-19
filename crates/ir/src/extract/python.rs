@@ -1,24 +1,30 @@
 //! Deep Python CST -> Unified Semantic IR extractor.
 
+use std::collections::HashSet;
+
 use ironoak::NodeRef;
 
 use super::{
-    ExtractCtx, child_of_kind, collect_args_from_list, collect_identifiers, extract_literal,
-    find_first, flatten_spine, is_list_spine, is_string_kind,
+    ExtractCtx, MAX_WALK_DEPTH, child_of_kind, collect_args_from_list, collect_identifiers,
+    extract_literal, find_first, flatten_spine, is_list_spine, is_string_kind,
 };
 use crate::model::{
     BindingKind, ImportKind, ImportedName, ScopeKind, SymbolKind, SymbolModifiers, Visibility,
 };
 
 pub(crate) fn extract<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) {
-    walk(ctx, node, &[]);
+    walk(ctx, node, &[], 0);
 }
 
 fn walk<'t, 'g>(
     ctx: &mut ExtractCtx<'t, 'g>,
     node: NodeRef<'t, 'g>,
     pending_decorators: &[String],
+    depth: u32,
 ) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
     let kind = node.kind();
     if is_string_kind(kind) {
         ctx.emit_string(node);
@@ -26,7 +32,7 @@ fn walk<'t, 'g>(
     }
     if is_list_spine(kind) {
         for child in flatten_spine(node) {
-            walk(ctx, child, &[]);
+            walk(ctx, child, &[], depth + 1);
         }
         return;
     }
@@ -43,17 +49,17 @@ fn walk<'t, 'g>(
                         }
                     }
                 } else {
-                    walk(ctx, child, &decs);
+                    walk(ctx, child, &decs, depth + 1);
                 }
             }
             return;
         }
         "function_definition" | "async_function_definition" => {
-            extract_function(ctx, node, pending_decorators);
+            extract_function(ctx, node, pending_decorators, depth + 1);
             return;
         }
         "class_definition" => {
-            extract_class(ctx, node, pending_decorators);
+            extract_class(ctx, node, pending_decorators, depth + 1);
             return;
         }
         "simple_statement" => {
@@ -64,18 +70,20 @@ fn walk<'t, 'g>(
             }
         }
         "assignment" | "annotated_assignment" | "augmented_assignment" => {
-            if extract_assignment(ctx, node) {
+            if extract_assignment(ctx, node, depth + 1) {
                 return;
             }
         }
-        "postfix" | "stmt_postfix" | "call_postfix" if extract_call_if_present(ctx, node) => {
+        "postfix" | "stmt_postfix" | "call_postfix"
+            if extract_call_if_present(ctx, node, depth + 1) =>
+        {
             return;
         }
         _ => {}
     }
 
     for child in node.children() {
-        walk(ctx, child, &[]);
+        walk(ctx, child, &[], depth + 1);
     }
 }
 
@@ -144,6 +152,7 @@ fn extract_function<'t, 'g>(
     ctx: &mut ExtractCtx<'t, 'g>,
     node: NodeRef<'t, 'g>,
     decorators: &[String],
+    depth: u32,
 ) {
     let Some(name_node) = child_of_kind(node, "name")
         .and_then(|n| find_first(n, |c| c.kind() == "identifier"))
@@ -213,7 +222,7 @@ fn extract_function<'t, 'g>(
     }
 
     if let Some(suite) = find_first(node, |n| n.kind() == "suite") {
-        walk(ctx, suite, &[]);
+        walk(ctx, suite, &[], depth);
         ctx.build_function_cfg(sym_id, suite);
     }
 
@@ -228,13 +237,14 @@ fn collect_py_params<'t, 'g>(
     spans: &mut Vec<(String, crate::model::Span)>,
 ) {
     // Parse parameter names from parameter children without recursing into type annotations/defaults.
+    let mut seen: HashSet<String> = names.iter().cloned().collect();
     let mut stack = vec![pnode];
     while let Some(cur) = stack.pop() {
         let k = cur.kind();
         if k.ends_with("parameter") || k == "typed_parameter" || k == "default_parameter" {
             if let Some(id_node) = find_first(cur, |n| n.kind() == "identifier") {
                 let pname = ctx.text(id_node).trim().to_string();
-                if !names.contains(&pname) {
+                if seen.insert(pname.clone()) {
                     names.push(pname.clone());
                     spans.push((pname, ctx.span(id_node)));
                 }
@@ -251,6 +261,7 @@ fn extract_class<'t, 'g>(
     ctx: &mut ExtractCtx<'t, 'g>,
     node: NodeRef<'t, 'g>,
     decorators: &[String],
+    depth: u32,
 ) {
     let Some(name_node) = child_of_kind(node, "name")
         .and_then(|n| find_first(n, |c| c.kind() == "identifier"))
@@ -282,21 +293,26 @@ fn extract_class<'t, 'g>(
     ctx.push_symbol_context(sym_id, name);
     ctx.push_scope(ScopeKind::Type, Some(sym_id), ctx.span(node));
     if let Some(suite) = find_first(node, |n| n.kind() == "suite") {
-        walk(ctx, suite, &[]);
+        walk(ctx, suite, &[], depth);
     }
     ctx.pop_scope();
     ctx.pop_symbol_context();
 }
 
-fn extract_assignment<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) -> bool {
+fn extract_assignment<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    node: NodeRef<'t, 'g>,
+    depth: u32,
+) -> bool {
     let kids: Vec<_> = node.children().collect();
     if kids.len() < 2 {
         return false;
     }
     let lhs = kids[0];
     let rhs = *kids.last().unwrap();
-    walk(ctx, lhs, &[]);
-    walk(ctx, rhs, &[]);
+    walk(ctx, lhs, &[], depth);
+    let call_mark = ctx.call_mark();
+    walk(ctx, rhs, &[], depth);
     let lhs_text = ctx.text(lhs).trim();
     let kind = if lhs_text.contains('.') {
         BindingKind::FieldAssign
@@ -322,22 +338,26 @@ fn extract_assignment<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g
             rhs_text,
             collect_identifiers(ctx, rhs),
             extract_literal(ctx, rhs),
-            ctx.last_call_in(rhs),
+            ctx.last_call_in_since(call_mark, rhs),
             ctx.span(node),
         );
     }
     true
 }
 
-fn extract_call_if_present<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>) -> bool {
+fn extract_call_if_present<'t, 'g>(
+    ctx: &mut ExtractCtx<'t, 'g>,
+    node: NodeRef<'t, 'g>,
+    depth: u32,
+) -> bool {
     let kids: Vec<_> = node.children().collect();
     // Python call: `[callee, "(", arguments?, ")"]` or `[callee, "(", ")"]`
     if kids.len() >= 3 && ctx.text(kids[1]) == "(" && ctx.text(*kids.last().unwrap()) == ")" {
         let callee_node = kids[0];
-        walk(ctx, callee_node, &[]);
+        walk(ctx, callee_node, &[], depth);
         let mut args = Vec::new();
         for &arg_child in &kids[2..kids.len() - 1] {
-            walk(ctx, arg_child, &[]);
+            walk(ctx, arg_child, &[], depth);
             args.extend(collect_args_from_list(ctx, arg_child, &["argument"]));
         }
         let callee = ctx.text(callee_node).trim().to_string();

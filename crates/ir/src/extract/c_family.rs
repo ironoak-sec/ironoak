@@ -261,6 +261,7 @@ fn extract_init_declarator<'t, 'g>(
     if kids.len() >= 3 && ctx.text(kids[1]).trim() == "=" {
         let lhs = kids[0];
         let rhs = kids[2];
+        let call_mark = ctx.call_mark();
         walk(ctx, rhs, depth);
         if let Some(id) = find_first(lhs, |n| {
             matches!(n.kind(), "identifier" | "ordinary_identifier")
@@ -271,7 +272,7 @@ fn extract_init_declarator<'t, 'g>(
                 ctx.text(rhs).trim().to_string(),
                 collect_identifiers(ctx, rhs),
                 extract_literal(ctx, rhs),
-                ctx.last_call_in(rhs),
+                ctx.last_call_in_since(call_mark, rhs),
                 ctx.span(node),
             );
         }
@@ -290,6 +291,7 @@ fn extract_init_declarator<'t, 'g>(
             .find(|n| n.kind() == "initializer_value")
             .or_else(|| (init_kids.len() >= 2).then(|| init_kids[1]))
         {
+            let call_mark = ctx.call_mark();
             walk(ctx, rhs, depth);
             if let Some(id) = find_first(kids[0], |n| {
                 matches!(n.kind(), "identifier" | "ordinary_identifier")
@@ -300,7 +302,7 @@ fn extract_init_declarator<'t, 'g>(
                     ctx.text(rhs).trim().to_string(),
                     collect_identifiers(ctx, rhs),
                     extract_literal(ctx, rhs),
-                    ctx.last_call_in(rhs),
+                    ctx.last_call_in_since(call_mark, rhs),
                     ctx.span(node),
                 );
             }
@@ -328,6 +330,7 @@ fn extract_assignment<'t, 'g>(
     let lhs = kids[0];
     let rhs = kids[2];
     walk(ctx, lhs, depth);
+    let call_mark = ctx.call_mark();
     walk(ctx, rhs, depth);
     let var = ctx.text(lhs).trim().to_string();
     if !var.is_empty() {
@@ -342,7 +345,7 @@ fn extract_assignment<'t, 'g>(
             ctx.text(rhs).trim().to_string(),
             collect_identifiers(ctx, rhs),
             extract_literal(ctx, rhs),
-            ctx.last_call_in(rhs),
+            ctx.last_call_in_since(call_mark, rhs),
             ctx.span(node),
         );
     }

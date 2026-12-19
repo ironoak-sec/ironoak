@@ -12,6 +12,9 @@ mod rust;
 mod shell_asm;
 mod typescript;
 
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
+
 use ironoak::{NodeRef, Tree};
 
 use crate::cfg::{BlockId, BlockKind, EdgeKind, FunctionCfg};
@@ -56,6 +59,9 @@ pub fn lower_tree(
     ctx.finish()
 }
 
+/// Shared maximum CST walk / CFG lowering recursion depth to prevent stack overflows.
+pub(crate) const MAX_WALK_DEPTH: u32 = 256;
+
 /// Shared mutable lowering context passed through every language extractor.
 pub(crate) struct ExtractCtx<'t, 'g> {
     pub(crate) file: FileId,
@@ -64,6 +70,8 @@ pub(crate) struct ExtractCtx<'t, 'g> {
     scope_stack: Vec<ScopeId>,
     symbol_stack: Vec<SymbolId>,
     qualifier_stack: Vec<String>,
+    bindings_by_symbol: HashMap<SymbolId, Vec<(u32, u32, BindingId)>>,
+    calls_by_symbol: HashMap<SymbolId, Vec<(u32, u32, CallId)>>,
     pub(crate) unsafe_depth: u32,
     sep: &'static str,
 }
@@ -103,6 +111,8 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
             scope_stack: vec![ScopeId(0)],
             symbol_stack: Vec::new(),
             qualifier_stack: Vec::new(),
+            bindings_by_symbol: HashMap::new(),
+            calls_by_symbol: HashMap::new(),
             unsafe_depth: 0,
             sep,
         }
@@ -110,22 +120,62 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
 
     fn finish(mut self) -> FileIr {
         // Attach enclosing calls to string literals that fall directly inside a call's byte span.
-        for s in &mut self.ir.strings {
-            if s.enclosing_call.is_none() {
-                // Pick the innermost call containing this string literal.
-                let mut best: Option<(u32, CallId)> = None;
-                for call in &self.ir.calls {
-                    if call.span.start_byte <= s.span.start_byte
-                        && s.span.end_byte <= call.span.end_byte
-                    {
-                        let len = call.span.byte_len();
-                        if best.is_none_or(|(b_len, _)| len < b_len) {
-                            best = Some((len, call.id));
-                        }
+        // Sweep line in O((S + C) log C) picking the innermost enclosing call (breaking ties by
+        // earliest CallId to match the original linear scan).
+        if !self.ir.strings.is_empty() && !self.ir.calls.is_empty() {
+            let mut calls_sorted: Vec<(u32, u32, u32, u32)> = self
+                .ir
+                .calls
+                .iter()
+                .map(|c| {
+                    (
+                        c.span.start_byte,
+                        c.span.end_byte,
+                        c.span.byte_len(),
+                        c.id.0,
+                    )
+                })
+                .collect();
+            calls_sorted.sort_unstable_by_key(|&(s, e, _, id)| (s, Reverse(e), id));
+
+            let mut string_indices: Vec<usize> = self
+                .ir
+                .strings
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.enclosing_call.is_none())
+                .map(|(i, _)| i)
+                .collect();
+            string_indices.sort_unstable_by_key(|&i| (self.ir.strings[i].span.start_byte, i));
+
+            // Active calls keyed by (byte_len, call_id, end_byte) for innermost-first lookup.
+            let mut active: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
+            // Min-heap of (Reverse(end_byte), byte_len, call_id) to retire calls ending before s.start_byte.
+            let mut expiring: BinaryHeap<(Reverse<u32>, u32, u32)> = BinaryHeap::new();
+            let mut ci = 0usize;
+
+            for si in string_indices {
+                let s_start = self.ir.strings[si].span.start_byte;
+                let s_end = self.ir.strings[si].span.end_byte;
+
+                while ci < calls_sorted.len() && calls_sorted[ci].0 <= s_start {
+                    let (_, c_end, c_len, c_id) = calls_sorted[ci];
+                    ci += 1;
+                    if c_end >= s_start {
+                        active.insert((c_len, c_id, c_end));
+                        expiring.push((Reverse(c_end), c_len, c_id));
                     }
                 }
-                if let Some((_, cid)) = best {
-                    s.enclosing_call = Some(cid);
+                while let Some(&(Reverse(c_end), c_len, c_id)) = expiring.peek() {
+                    if c_end < s_start {
+                        expiring.pop();
+                        active.remove(&(c_len, c_id, c_end));
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(&(_, cid, _)) = active.iter().find(|&&(_, _, c_end)| c_end >= s_end) {
+                    self.ir.strings[si].enclosing_call = Some(CallId(cid));
                 }
             }
         }
@@ -261,13 +311,20 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
     ) -> CallId {
         let (receiver, callee_name) = split_callee(&callee);
         let id = CallId(self.ir.calls.len() as u32);
+        let enclosing_symbol = self.current_symbol();
+        if let Some(sym) = enclosing_symbol {
+            self.calls_by_symbol
+                .entry(sym)
+                .or_default()
+                .push((span.start_byte, span.end_byte, id));
+        }
         self.ir.calls.push(CallSite {
             id,
             callee,
             callee_name,
             receiver,
             args,
-            enclosing_symbol: self.current_symbol(),
+            enclosing_symbol,
             scope: self.current_scope(),
             span,
             in_unsafe: self.unsafe_depth > 0,
@@ -288,6 +345,16 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
         span: Span,
     ) -> BindingId {
         let id = BindingId(self.ir.bindings.len() as u32);
+        let enclosing_symbol = self.current_symbol();
+        if kind != BindingKind::Param
+            && let Some(sym) = enclosing_symbol
+        {
+            self.bindings_by_symbol.entry(sym).or_default().push((
+                span.start_byte,
+                span.end_byte,
+                id,
+            ));
+        }
         self.ir.bindings.push(Binding {
             id,
             name,
@@ -296,7 +363,7 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
             rhs_identifiers,
             rhs_literal,
             rhs_call,
-            enclosing_symbol: self.current_symbol(),
+            enclosing_symbol,
             scope: self.current_scope(),
             span,
         });
@@ -323,37 +390,44 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
         let start_block = cfg.add_block(BlockKind::Basic, body_span);
         cfg.connect(cfg.entry, start_block, EdgeKind::Fallthrough);
 
-        // Collect all bindings & calls belonging to this symbol, sorted by byte offset.
-        let sym_bindings: Vec<(u32, u32, BindingId)> = self
-            .ir
-            .bindings
-            .iter()
-            .filter(|b| b.enclosing_symbol == Some(symbol) && b.kind != BindingKind::Param)
-            .map(|b| (b.span.start_byte, b.span.end_byte, b.id))
-            .collect();
-        let sym_calls: Vec<(u32, u32, CallId)> = self
-            .ir
-            .calls
-            .iter()
-            .filter(|c| c.enclosing_symbol == Some(symbol))
-            .map(|c| (c.span.start_byte, c.span.end_byte, c.id))
-            .collect();
+        // Look up pre-grouped bindings & calls for this symbol and sort by byte offset.
+        let mut sym_bindings: Vec<(u32, u32, BindingId)> = self
+            .bindings_by_symbol
+            .get(&symbol)
+            .cloned()
+            .unwrap_or_default();
+        sym_bindings.sort_unstable_by_key(|&(s, e, id)| (s, e, id.0));
+        let mut sym_calls: Vec<(u32, u32, CallId)> = self
+            .calls_by_symbol
+            .get(&symbol)
+            .cloned()
+            .unwrap_or_default();
+        sym_calls.sort_unstable_by_key(|&(s, e, id)| (s, e, id.0));
 
-        let last_block =
-            self.lower_cfg_node(&mut cfg, start_block, body, &sym_bindings, &sym_calls);
+        let mut lowerer = CfgLowerer {
+            ctx: self,
+            cfg: &mut cfg,
+            bindings: &sym_bindings,
+            calls: &sym_calls,
+            attached_bindings: HashSet::new(),
+            attached_calls: HashSet::new(),
+        };
+        let last_block = lowerer.lower(start_block, body, 0);
         if let Some(last) = last_block {
             cfg.connect(last, cfg.exit, EdgeKind::Fallthrough);
         }
 
-        // Populate per-block defs/uses summary from attached bindings/calls.
+        // Populate per-block defs/uses summary from attached bindings/calls in O(total).
         for block in &mut cfg.blocks {
+            let mut seen_defs: HashSet<&str> = HashSet::new();
+            let mut seen_uses: HashSet<&str> = HashSet::new();
             for &bid in &block.bindings {
                 if let Some(b) = self.ir.bindings.get(bid.0 as usize) {
-                    if !block.defs.contains(&b.name) {
+                    if seen_defs.insert(b.name.as_str()) {
                         block.defs.push(b.name.clone());
                     }
                     for id in &b.rhs_identifiers {
-                        if !block.uses.contains(id) {
+                        if seen_uses.insert(id.as_str()) {
                             block.uses.push(id.clone());
                         }
                     }
@@ -363,7 +437,7 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
                 if let Some(c) = self.ir.calls.get(cid.0 as usize) {
                     for arg in &c.args {
                         for id in &arg.identifiers {
-                            if !block.uses.contains(id) {
+                            if seen_uses.insert(id.as_str()) {
                                 block.uses.push(id.clone());
                             }
                         }
@@ -375,21 +449,61 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
         self.ir.cfgs.push(cfg);
     }
 
-    fn lower_cfg_node(
-        &self,
-        cfg: &mut FunctionCfg,
-        cur: BlockId,
-        node: NodeRef<'t, 'g>,
-        bindings: &[(u32, u32, BindingId)],
-        calls: &[(u32, u32, CallId)],
-    ) -> Option<BlockId> {
+    /// Capture the current call count before walking an RHS expression so [`Self::last_call_in_since`]
+    /// only inspects calls emitted within that RHS subtree.
+    #[inline]
+    pub(crate) fn call_mark(&self) -> usize {
+        self.ir.calls.len()
+    }
+
+    /// Find the most recent CallId emitted at or after `mark` inside a CST node's byte range.
+    pub(crate) fn last_call_in_since(&self, mark: usize, node: NodeRef<'t, 'g>) -> Option<CallId> {
+        let range = node.byte_range();
+        let start = range.start as u32;
+        let end = range.end as u32;
+        let slice = self.ir.calls.get(mark..)?;
+        slice
+            .iter()
+            .rev()
+            .find(|c| c.span.start_byte >= start && c.span.end_byte <= end)
+            .map(|c| c.id)
+    }
+}
+
+struct CfgLowerer<'a, 't, 'g> {
+    ctx: &'a ExtractCtx<'t, 'g>,
+    cfg: &'a mut FunctionCfg,
+    bindings: &'a [(u32, u32, BindingId)],
+    calls: &'a [(u32, u32, CallId)],
+    attached_bindings: HashSet<(BlockId, BindingId)>,
+    attached_calls: HashSet<(BlockId, CallId)>,
+}
+
+impl<'t, 'g> CfgLowerer<'_, 't, 'g> {
+    fn attach(&mut self, block_id: BlockId, span: Span) {
+        attach_events_in_span(
+            self.cfg.block_mut(block_id),
+            span,
+            self.bindings,
+            self.calls,
+            &mut self.attached_bindings,
+            &mut self.attached_calls,
+        );
+    }
+
+    fn lower(&mut self, cur: BlockId, node: NodeRef<'t, 'g>, depth: u32) -> Option<BlockId> {
         let kind = node.kind();
-        let span = self.span(node);
+        let span = self.ctx.span(node);
+
+        if depth > MAX_WALK_DEPTH {
+            self.attach(cur, span);
+            return Some(cur);
+        }
 
         if is_branch_kind(kind) {
-            let cond_blk = cfg.add_block(BlockKind::Branch, span);
-            cfg.connect(cur, cond_blk, EdgeKind::Fallthrough);
-            let merge_blk = cfg.add_block(BlockKind::Basic, span);
+            let cond_blk = self.cfg.add_block(BlockKind::Branch, span);
+            self.cfg.connect(cur, cond_blk, EdgeKind::Fallthrough);
+            let merge_blk = self.cfg.add_block(BlockKind::Basic, span);
 
             let mut branch_bodies = Vec::new();
             let mut has_else = false;
@@ -407,9 +521,9 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
                 }
             }
             if branch_bodies.is_empty() {
-                attach_events_in_span(cfg.block_mut(cond_blk), span, bindings, calls);
-                cfg.connect(cond_blk, merge_blk, EdgeKind::TrueBranch);
-                cfg.connect(cond_blk, merge_blk, EdgeKind::FalseBranch);
+                self.attach(cond_blk, span);
+                self.cfg.connect(cond_blk, merge_blk, EdgeKind::TrueBranch);
+                self.cfg.connect(cond_blk, merge_blk, EdgeKind::FalseBranch);
                 return Some(merge_blk);
             }
             // Attach condition events (before first branch body).
@@ -418,44 +532,44 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
                 end_byte: first_body_start,
                 ..span
             };
-            attach_events_in_span(cfg.block_mut(cond_blk), cond_span, bindings, calls);
+            self.attach(cond_blk, cond_span);
 
             for (i, body) in branch_bodies.into_iter().enumerate() {
-                let b_span = self.span(body);
-                let b_blk = cfg.add_block(BlockKind::Basic, b_span);
+                let b_span = self.ctx.span(body);
+                let b_blk = self.cfg.add_block(BlockKind::Basic, b_span);
                 let edge = if i == 0 {
                     EdgeKind::TrueBranch
                 } else {
                     EdgeKind::FalseBranch
                 };
-                cfg.connect(cond_blk, b_blk, edge);
-                if let Some(end_blk) = self.lower_cfg_node(cfg, b_blk, body, bindings, calls) {
-                    cfg.connect(end_blk, merge_blk, EdgeKind::Fallthrough);
+                self.cfg.connect(cond_blk, b_blk, edge);
+                if let Some(end_blk) = self.lower(b_blk, body, depth + 1) {
+                    self.cfg.connect(end_blk, merge_blk, EdgeKind::Fallthrough);
                 }
             }
             if !has_else {
-                cfg.connect(cond_blk, merge_blk, EdgeKind::FalseBranch);
+                self.cfg.connect(cond_blk, merge_blk, EdgeKind::FalseBranch);
             }
             return Some(merge_blk);
         }
 
         if is_loop_kind(kind) {
-            let hdr = cfg.add_block(BlockKind::LoopHeader, span);
-            cfg.connect(cur, hdr, EdgeKind::Fallthrough);
-            let body_blk = cfg.add_block(BlockKind::Basic, span);
-            let exit_blk = cfg.add_block(BlockKind::Basic, span);
-            cfg.connect(hdr, body_blk, EdgeKind::TrueBranch);
-            cfg.connect(hdr, exit_blk, EdgeKind::FalseBranch);
-            attach_events_in_span(cfg.block_mut(body_blk), span, bindings, calls);
-            cfg.connect(body_blk, hdr, EdgeKind::LoopBack);
+            let hdr = self.cfg.add_block(BlockKind::LoopHeader, span);
+            self.cfg.connect(cur, hdr, EdgeKind::Fallthrough);
+            let body_blk = self.cfg.add_block(BlockKind::Basic, span);
+            let exit_blk = self.cfg.add_block(BlockKind::Basic, span);
+            self.cfg.connect(hdr, body_blk, EdgeKind::TrueBranch);
+            self.cfg.connect(hdr, exit_blk, EdgeKind::FalseBranch);
+            self.attach(body_blk, span);
+            self.cfg.connect(body_blk, hdr, EdgeKind::LoopBack);
             return Some(exit_blk);
         }
 
         if is_return_node(node) {
-            let ret_blk = cfg.add_block(BlockKind::Return, span);
-            cfg.connect(cur, ret_blk, EdgeKind::Fallthrough);
-            attach_events_in_span(cfg.block_mut(ret_blk), span, bindings, calls);
-            cfg.connect(ret_blk, cfg.exit, EdgeKind::Return);
+            let ret_blk = self.cfg.add_block(BlockKind::Return, span);
+            self.cfg.connect(cur, ret_blk, EdgeKind::Fallthrough);
+            self.attach(ret_blk, span);
+            self.cfg.connect(ret_blk, self.cfg.exit, EdgeKind::Return);
             return None;
         }
 
@@ -464,27 +578,14 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
         if is_stmt_wrapper_kind(kind) {
             let mut active = cur;
             for child in flatten_stmt_wrappers(node) {
-                active = self.lower_cfg_node(cfg, active, child, bindings, calls)?;
+                active = self.lower(active, child, depth + 1)?;
             }
             return Some(active);
         }
 
         // Leaf statement/expression: attach any bindings and calls contained in this node.
-        attach_events_in_span(cfg.block_mut(cur), span, bindings, calls);
+        self.attach(cur, span);
         Some(cur)
-    }
-
-    /// Find the most recent CallId emitted inside a CST node's byte range (used to link `rhs_call`).
-    pub(crate) fn last_call_in(&self, node: NodeRef<'t, 'g>) -> Option<CallId> {
-        let range = node.byte_range();
-        let start = range.start as u32;
-        let end = range.end as u32;
-        self.ir
-            .calls
-            .iter()
-            .rev()
-            .find(|c| c.span.start_byte >= start && c.span.end_byte <= end)
-            .map(|c| c.id)
     }
 }
 
@@ -493,14 +594,23 @@ fn attach_events_in_span(
     span: Span,
     bindings: &[(u32, u32, BindingId)],
     calls: &[(u32, u32, CallId)],
+    attached_bindings: &mut HashSet<(BlockId, BindingId)>,
+    attached_calls: &mut HashSet<(BlockId, CallId)>,
 ) {
-    for &(s, e, bid) in bindings {
-        if s >= span.start_byte && e <= span.end_byte && !block.bindings.contains(&bid) {
+    if span.end_byte < span.start_byte {
+        return;
+    }
+    let b_start = bindings.partition_point(|x| x.0 < span.start_byte);
+    let b_end = bindings.partition_point(|x| x.0 <= span.end_byte);
+    for &(_, e, bid) in &bindings[b_start..b_end] {
+        if e <= span.end_byte && attached_bindings.insert((block.id, bid)) {
             block.bindings.push(bid);
         }
     }
-    for &(s, e, cid) in calls {
-        if s >= span.start_byte && e <= span.end_byte && !block.calls.contains(&cid) {
+    let c_start = calls.partition_point(|x| x.0 < span.start_byte);
+    let c_end = calls.partition_point(|x| x.0 <= span.end_byte);
+    for &(_, e, cid) in &calls[c_start..c_end] {
+        if e <= span.end_byte && attached_calls.insert((block.id, cid)) {
             block.calls.push(cid);
         }
     }
@@ -830,6 +940,7 @@ pub(crate) fn collect_identifiers<'t, 'g>(
     node: NodeRef<'t, 'g>,
 ) -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen: HashSet<&'t str> = HashSet::new();
     let mut stack = vec![node];
     while let Some(cur) = stack.pop() {
         let kind = cur.kind();
@@ -838,7 +949,7 @@ pub(crate) fn collect_identifiers<'t, 'g>(
         }
         if is_ident_kind(kind) {
             let text = ctx.text(cur).trim();
-            if !text.is_empty() && !out.iter().any(|s| s == text) {
+            if !text.is_empty() && seen.insert(text) {
                 out.push(text.to_string());
             }
             continue;

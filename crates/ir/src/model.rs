@@ -543,6 +543,9 @@ impl WorkspaceIr {
             let meta = path_index.meta_for(file.file);
             let mut scope_file_set: HashSet<FileId> = HashSet::new();
             let mut scope_files: Vec<FileId> = Vec::new();
+            let mut imports_by_local: HashMap<&str, (usize, &Import, &ImportedName)> =
+                HashMap::new();
+            let mut imp_order = 0usize;
             for imp in &file.imports {
                 let qualifies = imp.kind == ImportKind::Include
                     || imp.kind == ImportKind::Using
@@ -557,9 +560,36 @@ impl WorkspaceIr {
                         }
                     }
                 }
+                if imp.kind != ImportKind::Include {
+                    for n in &imp.names {
+                        if !(n.is_wildcard && n.alias.is_none()) {
+                            let local = n.alias.as_deref().unwrap_or(&n.name);
+                            imports_by_local.entry(local).or_insert((imp_order, imp, n));
+                            imp_order += 1;
+                        }
+                    }
+                }
             }
+            let mut file_types: HashSet<&str> = HashSet::new();
+            let mut file_symbols_by_name: HashMap<&str, Vec<&Symbol>> = HashMap::new();
+            for sym in &file.symbols {
+                if is_type_kind(sym.kind) {
+                    file_types.insert(sym.name.as_str());
+                }
+                file_symbols_by_name
+                    .entry(sym.name.as_str())
+                    .or_default()
+                    .push(sym);
+            }
+            let file_idx = FileCallIndex {
+                scope_files: &scope_files,
+                scope_file_set: &scope_file_set,
+                imports_by_local: &imports_by_local,
+                types: &file_types,
+                symbols_by_name: &file_symbols_by_name,
+            };
             for call in &file.calls {
-                let target = resolver.resolve_call(file, meta, &scope_files, &scope_file_set, call);
+                let target = resolver.resolve_call(file, meta, &file_idx, call);
                 match &target {
                     CallTarget::Internal(tf, ts) => {
                         self.resolved_callers_by_sym
@@ -684,6 +714,13 @@ impl WorkspaceIr {
             .unwrap_or_default()
     }
 
+    pub(crate) fn callers_raw(&self, name: &str) -> &[(FileId, CallId)] {
+        self.calls_by_callee
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     /// All call sites inside a given symbol.
     pub fn callees_of(&self, file_id: FileId, sym_id: SymbolId) -> Vec<&CallSite> {
         self.file(file_id)
@@ -707,6 +744,12 @@ struct FileMeta {
     language: &'static str,
 }
 
+#[derive(Default)]
+struct RustCrateEntry {
+    crate_dirs: Vec<String>,
+    lib_rs: Option<FileId>,
+}
+
 struct PathIndex {
     metas: HashMap<FileId, FileMeta>,
     lang_by_id: HashMap<FileId, &'static str>,
@@ -719,6 +762,7 @@ struct PathIndex {
     by_dir: HashMap<String, Vec<FileId>>,
     by_dir_suffix: HashMap<String, Vec<FileId>>,
     by_module_symbol: HashMap<String, Vec<FileId>>,
+    rust_crates: HashMap<String, RustCrateEntry>,
 }
 
 impl PathIndex {
@@ -735,6 +779,7 @@ impl PathIndex {
             by_dir: HashMap::new(),
             by_dir_suffix: HashMap::new(),
             by_module_symbol: HashMap::new(),
+            rust_crates: HashMap::new(),
         };
 
         for file in files {
@@ -753,23 +798,41 @@ impl PathIndex {
                 },
             );
 
+            if file.language == "rust" {
+                let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+                if let Some(src_pos) = segs.iter().rposition(|&s| s == "src")
+                    && src_pos > 0
+                {
+                    let crate_name = segs[src_pos - 1].replace('-', "_");
+                    let crate_dir = segs[..=src_pos].join("/");
+                    let entry = idx.rust_crates.entry(crate_name).or_default();
+                    entry.crate_dirs.push(crate_dir);
+                    if segs.ends_with(&["src", "lib.rs"]) {
+                        match entry.lib_rs {
+                            Some(existing) if existing <= file.file => {}
+                            _ => entry.lib_rs = Some(file.file),
+                        }
+                    }
+                }
+            }
+
             if !norm.is_empty() {
-                push_unique(&mut idx.by_exact, norm.clone(), file.file);
+                push_raw(&mut idx.by_exact, norm.clone(), file.file);
                 for suffix in segment_suffixes(&norm) {
-                    push_unique(&mut idx.by_exact_suffix, suffix, file.file);
+                    push_raw(&mut idx.by_exact_suffix, suffix, file.file);
                 }
             }
 
             if !stem.is_empty() {
-                push_unique(&mut idx.by_stem, stem.clone(), file.file);
-                push_unique(&mut idx.by_stem_ci, stem.to_ascii_lowercase(), file.file);
+                push_raw(&mut idx.by_stem, stem.clone(), file.file);
+                push_raw(&mut idx.by_stem_ci, stem.to_ascii_lowercase(), file.file);
                 for suffix in segment_suffixes(&stem) {
-                    push_unique(
+                    push_raw(
                         &mut idx.by_stem_suffix_ci,
                         suffix.to_ascii_lowercase(),
                         file.file,
                     );
-                    push_unique(&mut idx.by_stem_suffix, suffix, file.file);
+                    push_raw(&mut idx.by_stem_suffix, suffix, file.file);
                 }
             }
 
@@ -791,22 +854,22 @@ impl PathIndex {
                 || (file.language == "rust" && file_name == "mod.rs");
 
             if is_dir_index && !dir.is_empty() {
-                push_unique(&mut idx.by_stem, dir.clone(), file.file);
-                push_unique(&mut idx.by_stem_ci, dir.to_ascii_lowercase(), file.file);
+                push_raw(&mut idx.by_stem, dir.clone(), file.file);
+                push_raw(&mut idx.by_stem_ci, dir.to_ascii_lowercase(), file.file);
                 for suffix in segment_suffixes(&dir) {
-                    push_unique(
+                    push_raw(
                         &mut idx.by_stem_suffix_ci,
                         suffix.to_ascii_lowercase(),
                         file.file,
                     );
-                    push_unique(&mut idx.by_stem_suffix, suffix, file.file);
+                    push_raw(&mut idx.by_stem_suffix, suffix, file.file);
                 }
             }
 
             if !dir.is_empty() {
-                push_unique(&mut idx.by_dir, dir.clone(), file.file);
+                push_raw(&mut idx.by_dir, dir.clone(), file.file);
                 for suffix in segment_suffixes(&dir) {
-                    push_unique(&mut idx.by_dir_suffix, suffix, file.file);
+                    push_raw(&mut idx.by_dir_suffix, suffix, file.file);
                 }
             }
 
@@ -814,14 +877,29 @@ impl PathIndex {
                 if sym.kind == SymbolKind::Module {
                     let mod_key = normalize_module_key(&sym.qualified_name);
                     if !mod_key.is_empty() {
-                        push_unique(&mut idx.by_module_symbol, mod_key, file.file);
+                        push_raw(&mut idx.by_module_symbol, mod_key, file.file);
                     }
                     let leaf_key = normalize_module_key(&sym.name);
                     if !leaf_key.is_empty() {
-                        push_unique(&mut idx.by_module_symbol, leaf_key, file.file);
+                        push_raw(&mut idx.by_module_symbol, leaf_key, file.file);
                     }
                 }
             }
+        }
+
+        // Sort & deduplicate each bucket once in O(K log K) instead of O(K^2) Vec::contains.
+        dedup_map(&mut idx.by_exact);
+        dedup_map(&mut idx.by_exact_suffix);
+        dedup_map(&mut idx.by_stem);
+        dedup_map(&mut idx.by_stem_suffix);
+        dedup_map(&mut idx.by_stem_ci);
+        dedup_map(&mut idx.by_stem_suffix_ci);
+        dedup_map(&mut idx.by_dir);
+        dedup_map(&mut idx.by_dir_suffix);
+        dedup_map(&mut idx.by_module_symbol);
+        for entry in idx.rust_crates.values_mut() {
+            entry.crate_dirs.sort();
+            entry.crate_dirs.dedup();
         }
 
         idx
@@ -914,10 +992,14 @@ impl PathIndex {
     }
 }
 
-fn push_unique(map: &mut HashMap<String, Vec<FileId>>, key: String, id: FileId) {
-    let entry = map.entry(key).or_default();
-    if !entry.contains(&id) {
-        entry.push(id);
+fn push_raw(map: &mut HashMap<String, Vec<FileId>>, key: String, id: FileId) {
+    map.entry(key).or_default().push(id);
+}
+
+fn dedup_map(map: &mut HashMap<String, Vec<FileId>>) {
+    for ids in map.values_mut() {
+        ids.sort_unstable();
+        ids.dedup();
     }
 }
 
@@ -1070,14 +1152,10 @@ fn resolve_python_import(
                 if sm.is_empty() {
                     sm = idx.dir_compat(&sub, "python", self_id);
                 }
-                for fid in sm {
-                    if !found.contains(&fid) {
-                        found.push(fid);
-                    }
-                }
+                found.extend(sm);
             }
         }
-        found.sort();
+        found.sort_unstable();
         found.dedup();
         return found;
     }
@@ -1101,14 +1179,10 @@ fn resolve_python_import(
                 if sm.is_empty() {
                     sm = idx.stem_suffix_compat(&sub, "python");
                 }
-                for fid in sm {
-                    if !found.contains(&fid) {
-                        found.push(fid);
-                    }
-                }
+                found.extend(sm);
             }
         }
-        found.sort();
+        found.sort_unstable();
         found.dedup();
     }
     found
@@ -1262,19 +1336,11 @@ fn resolve_rust_import(idx: &PathIndex, meta: &FileMeta, module: &str) -> Vec<Fi
             return m;
         }
     }
-    // Check workspace crate root `<crate>/src/lib.rs` (normalizing `-` and `_`).
+    // Check workspace crate root `<crate>/src/lib.rs` (normalizing `-` and `_`) via pre-built index.
     let first_norm = raw_segs[0].replace('-', "_");
-    for (fid, fm) in &idx.metas {
-        if fm.language != "rust" {
-            continue;
-        }
-        let segs: Vec<&str> = fm.norm_path.split('/').filter(|s| !s.is_empty()).collect();
-        if let Some(src_pos) = segs.iter().rposition(|&s| s == "src")
-            && src_pos > 0
-            && segs[src_pos - 1].replace('-', "_") == first_norm
-        {
-            if raw_segs.len() >= 2 {
-                let crate_dir = segs[..=src_pos].join("/");
+    if let Some(entry) = idx.rust_crates.get(&first_norm) {
+        if raw_segs.len() >= 2 {
+            for crate_dir in &entry.crate_dirs {
                 for len in (2..=raw_segs.len()).rev() {
                     let candidate = format!("{}/{}", crate_dir, raw_segs[1..len].join("/"));
                     let m = idx.stem_compat(&candidate, "rust");
@@ -1283,9 +1349,9 @@ fn resolve_rust_import(idx: &PathIndex, meta: &FileMeta, module: &str) -> Vec<Fi
                     }
                 }
             }
-            if segs.ends_with(&["src", "lib.rs"]) {
-                return vec![*fid];
-            }
+        }
+        if let Some(lib_fid) = entry.lib_rs {
+            return vec![lib_fid];
         }
     }
     Vec::new()
@@ -1592,17 +1658,14 @@ fn enclosing_type_name(file: &FileIr, enclosing_sym: Option<SymbolId>) -> Option
     None
 }
 
-fn callables_in_file(
+fn callables_in_list(
     file: &FileIr,
-    name: &str,
+    syms: &[&Symbol],
     parent_filter: Option<&str>,
 ) -> Vec<(FileId, SymbolId)> {
     let mut primary = Vec::new();
     let mut secondary = Vec::new();
-    for sym in &file.symbols {
-        if sym.name != name {
-            continue;
-        }
+    for &sym in syms {
         if let Some(pf) = parent_filter
             && !symbol_matches_parent_name(file, sym, pf)
         {
@@ -1678,23 +1741,38 @@ fn collect_in_files(
     }
 }
 
-fn receiver_shadowed_by_import(file: &FileIr, recv: &str) -> bool {
-    let root = receiver_root(recv);
-    for imp in &file.imports {
-        if imp.kind == ImportKind::Include {
-            continue;
-        }
-        for n in &imp.names {
-            if n.is_wildcard && n.alias.is_none() {
-                continue;
+struct FileCallIndex<'a> {
+    scope_files: &'a [FileId],
+    scope_file_set: &'a HashSet<FileId>,
+    imports_by_local: &'a HashMap<&'a str, (usize, &'a Import, &'a ImportedName)>,
+    types: &'a HashSet<&'a str>,
+    symbols_by_name: &'a HashMap<&'a str, Vec<&'a Symbol>>,
+}
+
+impl<'a> FileCallIndex<'a> {
+    fn first_import_matching(
+        &self,
+        recv: &str,
+        root: &str,
+    ) -> Option<(&'a Import, &'a ImportedName)> {
+        let a = self.imports_by_local.get(recv);
+        let b = if root != recv {
+            self.imports_by_local.get(root)
+        } else {
+            None
+        };
+        match (a, b) {
+            (Some(&(ia, imp_a, na)), Some(&(ib, imp_b, nb))) => {
+                if ia <= ib {
+                    Some((imp_a, na))
+                } else {
+                    Some((imp_b, nb))
+                }
             }
-            let local = n.alias.as_deref().unwrap_or(&n.name);
-            if local == recv || local == root {
-                return true;
-            }
+            (Some(&(_, imp, n)), None) | (None, Some(&(_, imp, n))) => Some((imp, n)),
+            (None, None) => None,
         }
     }
-    false
 }
 
 struct Resolver<'a> {
@@ -1711,8 +1789,7 @@ impl<'a> Resolver<'a> {
         &self,
         file: &FileIr,
         meta: &FileMeta,
-        scope_files: &[FileId],
-        scope_file_set: &HashSet<FileId>,
+        file_idx: &FileCallIndex<'_>,
         call: &CallSite,
     ) -> CallTarget {
         let files = self.files;
@@ -1720,23 +1797,31 @@ impl<'a> Resolver<'a> {
         let symbols_by_name = self.symbols_by_name;
         let import_targets = self.import_targets;
         let path_index = self.path_index;
+        let scope_files = file_idx.scope_files;
+        let scope_file_set = file_idx.scope_file_set;
+        let same_name_syms = file_idx
+            .symbols_by_name
+            .get(call.callee_name.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         // Tier 1: Same-file lexical definition.
         if let Some(ref recv) = call.receiver {
+            let root = receiver_root(recv);
             if matches!(recv.as_str(), "self" | "this" | "$this" | "Self" | "cls") {
                 if let Some(type_name) = enclosing_type_name(file, call.enclosing_symbol) {
-                    let cands = callables_in_file(file, &call.callee_name, Some(type_name));
+                    let cands = callables_in_list(file, same_name_syms, Some(type_name));
                     if !cands.is_empty() {
                         return finalize_candidates(cands);
                     }
                 }
-            } else if !receiver_shadowed_by_import(file, recv) {
-                let root = receiver_root(recv);
-                let same_type = file
-                    .symbols
-                    .iter()
-                    .any(|s| is_type_kind(s.kind) && (s.name == recv.as_str() || s.name == root));
+            } else if file_idx
+                .first_import_matching(recv.as_str(), root)
+                .is_none()
+            {
+                let same_type =
+                    file_idx.types.contains(recv.as_str()) || file_idx.types.contains(root);
                 if same_type {
-                    let cands = callables_in_file(file, &call.callee_name, Some(root));
+                    let cands = callables_in_list(file, same_name_syms, Some(root));
                     if !cands.is_empty() {
                         return finalize_candidates(cands);
                     }
@@ -1746,10 +1831,7 @@ impl<'a> Resolver<'a> {
             let enclosing_type = enclosing_type_name(file, call.enclosing_symbol);
             let mut primary = Vec::new();
             let mut secondary = Vec::new();
-            for sym in &file.symbols {
-                if sym.name != call.callee_name {
-                    continue;
-                }
+            for &sym in same_name_syms {
                 let same_lexical = sym.parent.is_none()
                     || sym.parent == call.enclosing_symbol
                     || (enclosing_type.is_some()
@@ -1779,57 +1861,44 @@ impl<'a> Resolver<'a> {
         // Tier 2: Explicitly imported symbol or alias.
         if let Some(ref recv) = call.receiver {
             let root = receiver_root(recv);
-            for imp in &file.imports {
-                if imp.kind == ImportKind::Include {
-                    continue;
-                }
-                for n in &imp.names {
-                    if n.is_wildcard && n.alias.is_none() {
-                        continue;
-                    }
-                    let local = n.alias.as_deref().unwrap_or(&n.name);
-                    if local != recv.as_str() && local != root {
-                        continue;
-                    }
-                    match import_targets.get(&(file.file, imp.id)) {
-                        Some(ImportTarget::Internal(target_files)) => {
-                            let parent_hint =
-                                (!n.is_wildcard && n.name != "default" && n.name != "*")
-                                    .then_some(n.name.as_str());
-                            let mut cands = parent_hint
-                                .map(|pf| {
-                                    collect_in_files(
-                                        files,
-                                        file_pos_by_id,
-                                        target_files,
-                                        &call.callee_name,
-                                        Some(pf),
-                                    )
-                                })
-                                .unwrap_or_default();
-                            if cands.is_empty() {
-                                cands = collect_in_files(
+            if let Some((imp, n)) = file_idx.first_import_matching(recv.as_str(), root) {
+                match import_targets.get(&(file.file, imp.id)) {
+                    Some(ImportTarget::Internal(target_files)) => {
+                        let parent_hint = (!n.is_wildcard && n.name != "default" && n.name != "*")
+                            .then_some(n.name.as_str());
+                        let mut cands = parent_hint
+                            .map(|pf| {
+                                collect_in_files(
                                     files,
                                     file_pos_by_id,
                                     target_files,
                                     &call.callee_name,
-                                    None,
-                                );
-                            }
-                            if cands.is_empty() {
-                                return CallTarget::External {
-                                    import: Some(imp.id),
-                                    module: Some(imp.module.clone()),
-                                };
-                            }
-                            return finalize_candidates(cands);
+                                    Some(pf),
+                                )
+                            })
+                            .unwrap_or_default();
+                        if cands.is_empty() {
+                            cands = collect_in_files(
+                                files,
+                                file_pos_by_id,
+                                target_files,
+                                &call.callee_name,
+                                None,
+                            );
                         }
-                        Some(ImportTarget::External) | None => {
+                        if cands.is_empty() {
                             return CallTarget::External {
                                 import: Some(imp.id),
                                 module: Some(imp.module.clone()),
                             };
                         }
+                        return finalize_candidates(cands);
+                    }
+                    Some(ImportTarget::External) | None => {
+                        return CallTarget::External {
+                            import: Some(imp.id),
+                            module: Some(imp.module.clone()),
+                        };
                     }
                 }
             }
@@ -1858,43 +1927,29 @@ impl<'a> Resolver<'a> {
                     module: Some(recv.clone()),
                 };
             }
-        } else {
-            for imp in &file.imports {
-                if imp.kind == ImportKind::Include {
-                    continue;
+        } else if let Some(&(_, imp, n)) = file_idx.imports_by_local.get(call.callee_name.as_str())
+        {
+            match import_targets.get(&(file.file, imp.id)) {
+                Some(ImportTarget::Internal(target_files)) => {
+                    let lookup = if n.name == "default" {
+                        call.callee_name.as_str()
+                    } else {
+                        n.name.as_str()
+                    };
+                    let cands = collect_in_files(files, file_pos_by_id, target_files, lookup, None);
+                    if cands.is_empty() {
+                        return CallTarget::External {
+                            import: Some(imp.id),
+                            module: Some(imp.module.clone()),
+                        };
+                    }
+                    return finalize_candidates(cands);
                 }
-                for n in &imp.names {
-                    if n.is_wildcard && n.alias.is_none() {
-                        continue;
-                    }
-                    let local = n.alias.as_deref().unwrap_or(&n.name);
-                    if local != call.callee_name {
-                        continue;
-                    }
-                    match import_targets.get(&(file.file, imp.id)) {
-                        Some(ImportTarget::Internal(target_files)) => {
-                            let lookup = if n.name == "default" {
-                                call.callee_name.as_str()
-                            } else {
-                                n.name.as_str()
-                            };
-                            let cands =
-                                collect_in_files(files, file_pos_by_id, target_files, lookup, None);
-                            if cands.is_empty() {
-                                return CallTarget::External {
-                                    import: Some(imp.id),
-                                    module: Some(imp.module.clone()),
-                                };
-                            }
-                            return finalize_candidates(cands);
-                        }
-                        Some(ImportTarget::External) | None => {
-                            return CallTarget::External {
-                                import: Some(imp.id),
-                                module: Some(imp.module.clone()),
-                            };
-                        }
-                    }
+                Some(ImportTarget::External) | None => {
+                    return CallTarget::External {
+                        import: Some(imp.id),
+                        module: Some(imp.module.clone()),
+                    };
                 }
             }
         }
