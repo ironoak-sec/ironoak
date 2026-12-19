@@ -3,12 +3,12 @@
 use ironoak::{NodeRef, Tree};
 
 use crate::ir::{
-    HirArg, HirClass, HirExpr, HirFile, HirFn, HirImport, HirLiteral, HirParam, HirStmt,
-    HirSwitchArm, HirTarget, HirTemplatePart, Span, UnaryOp,
+    BinOp, HirArg, HirClass, HirExpr, HirFile, HirFn, HirImport, HirLiteral, HirParam,
+    HirParamMode, HirStmt, HirSwitchArm, HirTarget, HirTemplatePart, HirVisibility, Span, UnaryOp,
 };
 use crate::unescape::{parse_regex_literal, unescape_string};
 use crate::universal::{
-    Ctx, MAX_DEPTH, bin_e, call_e, class_new, expr_stmt, expr_to_target, extract_mod_flags,
+    Ctx, MAX_DEPTH, bin_e, call_e, class_new, expr_stmt, expr_to_target, extract_decl_flags,
     field_new, find_first, flatten_kinds, fld_e, fn_new, id_e, idx_e, is_ident_text,
     is_test_annotation, lit_e, loop_new, param_new, parse_assign_op, parse_bin_op, parse_unary_op,
     pos_arg, raw_e, un_e,
@@ -24,17 +24,25 @@ const FLAT_SPINE: &[&str] = &[
     "_body_items",
     "_body_item",
 ];
-const CAPTURE_MODS: &[&str] = &[
+const TRIVIA_TOKS: &[&str] = &["", ";", "\n"];
+const MOD_KWS: &[&str] = &[
     "public",
     "private",
     "protected",
     "internal",
+    "fileprivate",
+    "open",
+    "final",
+    "override",
+    "data",
+    "sealed",
+    "abstract",
+    "suspend",
+    "async",
     "static",
     "export",
     "extern",
-];
-const SKIP_MODS: &[&str] = &[
-    "", ";", "\n", "open", "final", "override", "data", "sealed", "abstract", "suspend", "mutating",
+    "mutating",
 ];
 const TYPE_KWS: &[&str] = &["class", "struct", "interface", "object", "protocol", "enum"];
 const PRECS: &[&[&str]] = &[
@@ -79,12 +87,12 @@ fn lower_top(cx: Ctx<'_>, items: &[NodeRef<'_, '_>], file: &mut HirFile, d: usiz
     let (mut i, mut anns, mut mods) = (0, Vec::new(), Vec::new());
     while i < items.len() {
         let (cur, k, t) = (items[i], items[i].kind(), cx.trim(items[i]));
-        if CAPTURE_MODS.contains(&t) {
-            mods.push(t.into());
+        if TRIVIA_TOKS.contains(&t) {
             i += 1;
             continue;
         }
-        if SKIP_MODS.contains(&t) {
+        if MOD_KWS.contains(&t) {
+            mods.push(t.into());
             i += 1;
             continue;
         }
@@ -135,7 +143,13 @@ fn lower_top(cx: Ctx<'_>, items: &[NodeRef<'_, '_>], file: &mut HirFile, d: usiz
             continue;
         }
         if k == "method_definition" {
-            file.functions.push(lower_rb_method(cx, cur, None, d + 1));
+            file.functions.push(lower_rb_method(
+                cx,
+                cur,
+                None,
+                HirVisibility::Unknown,
+                d + 1,
+            ));
             i += 1;
             anns.clear();
             mods.clear();
@@ -227,25 +241,42 @@ fn lower_rb_class(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirClass {
             start = 3;
         }
     }
-    let methods = inner[start..]
-        .iter()
-        .filter(|c| c.kind() == "method_definition")
-        .map(|&m| lower_rb_method(cx, m, Some(&name), d + 1))
-        .collect();
+    let mut cur_vis = HirVisibility::Public;
+    let mut methods = Vec::new();
+    for &c in &inner[start..] {
+        let ct = cx.trim(c);
+        match ct {
+            "private" => cur_vis = HirVisibility::Private,
+            "protected" => cur_vis = HirVisibility::Protected,
+            "public" => cur_vis = HirVisibility::Public,
+            _ if c.kind() == "method_definition" => {
+                methods.push(lower_rb_method(cx, c, Some(&name), cur_vis, d + 1));
+            }
+            _ => {}
+        }
+    }
     class_new(name, bases, Vec::new(), Vec::new(), methods, cx.span(n))
 }
 
-fn lower_rb_method(cx: Ctx<'_>, n: NodeRef<'_, '_>, cls: Option<&str>, d: usize) -> HirFn {
+fn lower_rb_method(
+    cx: Ctx<'_>,
+    n: NodeRef<'_, '_>,
+    cls: Option<&str>,
+    vis: HirVisibility,
+    d: usize,
+) -> HirFn {
     let target = find_first(n, |c| c.kind() == "_def_target")
         .map(|c| cx.trim(c))
         .unwrap_or("");
+    let is_static = target.starts_with("self.");
     let name = target
         .rsplit_once('.')
         .map(|(_, m)| m)
         .unwrap_or(target)
         .into();
     let mut f = fn_new(name, cls, cx.span(n));
-    f.is_static = target.starts_with("self.");
+    f.visibility = vis;
+    f.is_static = is_static;
     f.is_constructor = f.is_method && f.name == "initialize";
     f.is_test = false;
     if let Some(pn) = find_first(n, |c| c.kind() == "method_parameters") {
@@ -293,7 +324,11 @@ fn lower_flat_class(
         let (body, mut bi, mut ma, mut mm) = (inner_items(items[j]), 0, Vec::new(), Vec::new());
         while bi < body.len() {
             let bt = cx.trim(body[bi]);
-            if CAPTURE_MODS.contains(&bt) {
+            if TRIVIA_TOKS.contains(&bt) {
+                bi += 1;
+                continue;
+            }
+            if MOD_KWS.contains(&bt) {
                 mm.push(bt.into());
                 bi += 1;
                 continue;
@@ -318,6 +353,7 @@ fn lower_flat_class(
                 continue;
             }
             if ["val", "var", "let"].contains(&bt) {
+                let fmods = std::mem::take(&mut mm);
                 let (s, nbi) = lower_one_stmt(cx, &body, bi, d + 1);
                 if let Some(HirStmt::VarDecl {
                     target: HirTarget::Ident(k),
@@ -327,22 +363,24 @@ fn lower_flat_class(
                     span,
                 }) = s
                 {
-                    fields.push(field_new(k, ty, init, is_const, span));
+                    let (fvis, fstatic, _, _) = extract_decl_flags(cx.lang, &k, true, &fmods);
+                    let mut fld = field_new(k, ty, init, is_const, span);
+                    fld.visibility = fvis;
+                    fld.is_static = fstatic;
+                    fields.push(fld);
                 }
                 bi = nbi.max(bi + 1);
                 ma.clear();
                 mm.clear();
                 continue;
             }
-            if !SKIP_MODS.contains(&bt) {
-                ma.clear();
-                mm.clear();
-            }
             bi += 1;
+            mm.clear();
+            ma.clear();
         }
         j += 1;
     }
-    let (visibility, is_static, is_exported, is_extern) = extract_mod_flags(&mods);
+    let (vis, is_static, is_extern, is_exported) = extract_decl_flags(cx.lang, &name, false, &mods);
     let mut cls = class_new(
         name,
         bases,
@@ -351,7 +389,7 @@ fn lower_flat_class(
         methods,
         cx.span(items[start]).merge(end_sp),
     );
-    cls.visibility = visibility;
+    cls.visibility = vis;
     cls.is_static = is_static;
     cls.is_exported = is_exported;
     cls.is_extern = is_extern;
@@ -379,13 +417,17 @@ fn lower_flat_fn(
     } else {
         String::new()
     };
-    let (visibility, is_static, is_exported, is_extern) = extract_mod_flags(&mods);
+    let (vis, is_static, is_extern, is_exported) =
+        extract_decl_flags(cx.lang, &name, cls.is_some(), &mods);
     let mut f = fn_new(name, cls, cx.span(items[start]));
     f.annotations = anns;
-    f.visibility = visibility;
+    f.visibility = vis;
     f.is_static = is_static;
-    f.is_exported = is_exported;
     f.is_extern = is_extern;
+    f.is_exported = is_exported;
+    f.is_async = mods
+        .iter()
+        .any(|m| matches!(m.as_str(), "async" | "suspend"));
     f.is_constructor = is_ctor;
     f.is_test = f.annotations.iter().any(|a| is_test_annotation(a));
     while j < items.len() && items[j].kind() != "block" {
@@ -397,8 +439,13 @@ fn lower_flat_fn(
             f.is_async = true;
             j += 1;
         } else if ["->", ":"].contains(&t) && j + 1 < items.len() {
-            f.return_ty = Some(cx.trim(items[j + 1]).into());
+            let mut rt = cx.trim(items[j + 1]).to_string();
             j += 2;
+            if j < items.len() && cx.trim(items[j]) == "?" {
+                rt.push('?');
+                j += 1;
+            }
+            f.return_ty = Some(rt);
         } else if t == "=" {
             let end = stmt_end(cx, items, j + 1);
             let e = lower_expr(cx, &items[j + 1..end], d + 1);
@@ -435,28 +482,49 @@ fn parse_params(cx: Ctx<'_>, paren: NodeRef<'_, '_>, d: usize) -> Vec<HirParam> 
                 .trim(g[col.map(|c| c.saturating_sub(1)).unwrap_or(0)])
                 .trim_matches('`')
                 .to_string();
+            let mut mode = HirParamMode::ByValue;
             let ty = col.and_then(|c| {
                 let end = eq.unwrap_or(g.len());
-                (c + 1 < end).then(|| {
-                    g[c + 1..end]
-                        .iter()
-                        .map(|n| cx.trim(*n))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
+                if c + 1 < end {
+                    let toks: Vec<&str> = g[c + 1..end].iter().map(|n| cx.trim(*n)).collect();
+                    if toks.first() == Some(&"inout") {
+                        mode = HirParamMode::ByMutRef;
+                    }
+                    Some(join_type_tokens(&toks))
+                } else {
+                    None
+                }
             });
             let def =
                 eq.and_then(|e| (e + 1 < g.len()).then(|| lower_expr(cx, &g[e + 1..], d + 1)));
             is_ident_text(&pn).then(|| {
-                param_new(
+                let mut p = param_new(
                     pn,
                     ty,
                     def,
                     cx.span(g[0]).merge(cx.span(*g.last().unwrap())),
-                )
+                );
+                p.mode = mode;
+                p
             })
         })
         .collect()
+}
+
+fn join_type_tokens(toks: &[&str]) -> String {
+    let mut out = String::new();
+    for &tk in toks {
+        if out.is_empty()
+            || matches!(tk, "?" | "!" | ">" | "]" | "," | ".")
+            || out.ends_with(['<', '[', '.', '?'])
+        {
+            out.push_str(tk);
+        } else {
+            out.push(' ');
+            out.push_str(tk);
+        }
+    }
+    out
 }
 
 fn lower_stmts(cx: Ctx<'_>, items: &[NodeRef<'_, '_>], d: usize) -> Vec<HirStmt> {
@@ -553,7 +621,13 @@ fn lower_one_stmt(
     }
     if k == "method_definition" {
         return (
-            Some(HirStmt::LocalFn(lower_rb_method(cx, cur, None, d + 1))),
+            Some(HirStmt::LocalFn(lower_rb_method(
+                cx,
+                cur,
+                None,
+                HirVisibility::Unknown,
+                d + 1,
+            ))),
             i + 1,
         );
     }
@@ -565,19 +639,109 @@ fn lower_one_stmt(
             if sl.is_empty() {
                 return (None, end);
             }
-            let init = sl
+            let eq = sl.iter().position(|n| cx.trim(*n) == "=");
+            let col = sl
                 .iter()
-                .position(|n| cx.trim(*n) == "=")
-                .map(|e| lower_expr(cx, &sl[e + 1..], d + 1));
+                .position(|n| cx.trim(*n) == ":")
+                .filter(|&c| eq.is_none_or(|e| c < e));
+            let ty = col.and_then(|c| {
+                let ty_end = eq.unwrap_or(sl.len());
+                if c + 1 < ty_end {
+                    let toks: Vec<&str> = sl[c + 1..ty_end]
+                        .iter()
+                        .map(|n| cx.trim(*n))
+                        .filter(|&tk| tk != ";")
+                        .collect();
+                    (!toks.is_empty()).then(|| join_type_tokens(&toks))
+                } else {
+                    None
+                }
+            });
+            let init = eq.map(|e| lower_expr(cx, &sl[e + 1..], d + 1));
             return (
                 Some(HirStmt::VarDecl {
                     target: HirTarget::Ident(cx.trim(sl[0]).into()),
-                    ty: None,
+                    ty,
                     init,
                     is_const: ["val", "let"].contains(&t),
                     span: span.merge(cx.span(*sl.last().unwrap())),
                 }),
                 end,
+            );
+        }
+        "defer" => {
+            if i + 1 < items.len() && items[i + 1].kind() == "block" {
+                let body = lower_stmts(cx, &inner_items(items[i + 1]), d + 1);
+                return (
+                    Some(HirStmt::Defer {
+                        body,
+                        span: span.merge(cx.span(items[i + 1])),
+                    }),
+                    i + 2,
+                );
+            }
+        }
+        "guard" => {
+            let mut j = i + 1;
+            let mut else_pos = None;
+            while j < items.len() && items[j].kind() != "block" {
+                if cx.trim(items[j]) == "else" {
+                    else_pos = Some(j);
+                }
+                j += 1;
+            }
+            let cond_end = else_pos.unwrap_or(j);
+            let cond_sl = &items[i + 1..cond_end];
+            let else_body = if j < items.len() && items[j].kind() == "block" {
+                let b = lower_stmts(cx, &inner_items(items[j]), d + 1);
+                j += 1;
+                b
+            } else {
+                Vec::new()
+            };
+            let full_sp = span.merge(cx.span(items[j.saturating_sub(1)]));
+            if cond_sl.len() >= 4
+                && matches!(cx.trim(cond_sl[0]), "let" | "var")
+                && let Some(eq) = cond_sl.iter().position(|n| cx.trim(*n) == "=")
+                && eq >= 2
+            {
+                let vname = cx.trim(cond_sl[1]).to_string();
+                let init_expr = lower_expr(cx, &cond_sl[eq + 1..], d + 1);
+                let decl = HirStmt::VarDecl {
+                    target: HirTarget::Ident(vname.clone()),
+                    ty: None,
+                    init: Some(init_expr),
+                    is_const: cx.trim(cond_sl[0]) == "let",
+                    span: full_sp,
+                };
+                let null_check = HirStmt::If {
+                    cond: bin_e(
+                        BinOp::Eq,
+                        id_e(vname, full_sp),
+                        lit_e(HirLiteral::Null, full_sp),
+                        full_sp,
+                    ),
+                    then_body: else_body,
+                    else_body: Vec::new(),
+                    span: full_sp,
+                };
+                return (
+                    Some(HirStmt::Block {
+                        stmts: vec![decl, null_check],
+                        span: full_sp,
+                    }),
+                    j,
+                );
+            }
+            let cond = un_e(UnaryOp::Not, lower_expr(cx, cond_sl, d + 1), full_sp);
+            return (
+                Some(HirStmt::If {
+                    cond,
+                    then_body: else_body,
+                    else_body: Vec::new(),
+                    span: full_sp,
+                }),
+                j,
             );
         }
         "if" => {
@@ -656,7 +820,25 @@ fn lower_one_stmt(
             while j < items.len() && items[j].kind() != "block" {
                 j += 1;
             }
-            let cond = (t == "while").then(|| lower_expr(cx, &items[i + 1..j], d + 1));
+            let hdr = &items[i + 1..j];
+            let (mut cond, mut iter_var, mut iter_expr) = (None, None, None);
+            if t == "while" {
+                cond = Some(lower_expr(cx, hdr, d + 1));
+            } else {
+                let flat_hdr: Vec<NodeRef<'_, '_>> =
+                    if hdr.len() == 1 && hdr[0].kind() == "parenthesized" {
+                        inner_items(hdr[0])
+                    } else {
+                        hdr.to_vec()
+                    };
+                if let Some(in_pos) = flat_hdr.iter().position(|n| cx.trim(*n) == "in")
+                    && in_pos > 0
+                    && in_pos + 1 < flat_hdr.len()
+                {
+                    iter_var = Some(HirTarget::Ident(cx.trim(flat_hdr[in_pos - 1]).into()));
+                    iter_expr = Some(lower_expr(cx, &flat_hdr[in_pos + 1..], d + 1));
+                }
+            }
             let body = if j < items.len() && items[j].kind() == "block" {
                 let b = lower_stmts(cx, &inner_items(items[j]), d + 1);
                 j += 1;
@@ -664,7 +846,10 @@ fn lower_one_stmt(
             } else {
                 Vec::new()
             };
-            return (Some(loop_new(cond, None, None, body, false, span)), j);
+            return (
+                Some(loop_new(cond, iter_var, iter_expr, body, false, span)),
+                j,
+            );
         }
         "return" | "throw" | "raise" => {
             let end = stmt_end(cx, items, i + 1);
@@ -755,6 +940,31 @@ fn lower_expr(cx: Ctx<'_>, sl: &[NodeRef<'_, '_>], d: usize) -> HirExpr {
                 .trim(),
             span,
         );
+    }
+    if sl.len() >= 2 && cx.trim(sl[0]) == "await" {
+        return HirExpr::Await {
+            expr: Box::new(lower_expr(cx, &sl[1..], d + 1)),
+            span,
+        };
+    }
+    if let Some(rp) = sl
+        .iter()
+        .position(|n| matches!(cx.trim(*n), ".." | "..<" | "..."))
+    {
+        let op = cx.trim(sl[rp]);
+        let inclusive = match (cx.lang, op) {
+            ("swift", "...") | ("kotlin", "..") | ("ruby", "..") => true,
+            ("swift", "..<") | ("kotlin", "..<") | ("ruby", "...") => false,
+            _ => op != "..<",
+        };
+        let start = (rp > 0).then(|| Box::new(lower_expr(cx, &sl[..rp], d + 1)));
+        let end = (rp + 1 < sl.len()).then(|| Box::new(lower_expr(cx, &sl[rp + 1..], d + 1)));
+        return HirExpr::Range {
+            start,
+            end,
+            inclusive,
+            span,
+        };
     }
     for prec in PRECS {
         for idx in (1..sl.len().saturating_sub(1)).rev() {
