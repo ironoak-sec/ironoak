@@ -41,15 +41,19 @@ fn build() -> OwnedGrammar {
         &[tag_mode, script_tag, style_tag, attribute_value],
     );
 
+    // WHATWG §13.2.5.46–49 comment state allows runs of `-` not ending in `-->`.
     let comment_dash = Regex::byte(b'-');
     let comment_body = Regex::choice([
         not_bytes(b"-"),
-        Regex::sequence([comment_dash.clone(), not_bytes(b"-")]),
-        Regex::sequence([comment_dash.clone(), comment_dash, not_bytes(b">-")]),
+        Regex::sequence([comment_dash.clone().one_or_more(), not_bytes(b">-")]),
     ])
     .zero_or_more();
-    let html_comment =
-        Regex::sequence([Regex::literal("<!--"), comment_body, Regex::literal("-->")]);
+    let html_comment = Regex::sequence([
+        Regex::literal("<!--"),
+        comment_body,
+        comment_dash.zero_or_more(),
+        Regex::literal("-->"),
+    ]);
     // WHATWG §13.2.5.41 bogus comment state (`<?...>`).
     let bogus_comment = Regex::sequence([
         Regex::literal("<?"),
@@ -488,6 +492,14 @@ mod tests {
             ("<?pi foo bar ?>\n", "<?pi foo bar ?>"),
             ("<?php echo 1; ?>\n", "<?php echo 1; ?>"),
             ("<!-- normal -->\n", "<!-- normal -->"),
+            (
+                "<!-- \"---\" separator --><div>ok</div>\n",
+                "<!-- \"---\" separator -->",
+            ),
+            ("<!-- trailing --->\n", "<!-- trailing --->"),
+            ("<!-- trailing ---->\n", "<!-- trailing ---->"),
+            ("<!---->\n", "<!---->"),
+            ("<!-- a -- b -->\n", "<!-- a -- b -->"),
         ] {
             let tree = parser.parse(source).expect("parse HTML");
             assert!(
@@ -501,7 +513,24 @@ mod tests {
                 .collect();
             assert_eq!(comments, vec![expected_comment], "for {source:?}");
         }
-        for source in ["<?unterminated", "<!DOCTYPE>", "<!-- open", "<"] {
+        // Closing `-->` must never swallow following content into the same comment.
+        let paired = parser
+            .parse("<!-- first ---><p>mid</p><!-- second -->\n")
+            .expect("parse paired comments");
+        assert!(!paired.root().has_error(), "{}", paired.sexp());
+        let paired_comments: Vec<_> = paired
+            .query_kind("comment")
+            .map(|n| std::str::from_utf8(n.text()).unwrap())
+            .collect();
+        assert_eq!(paired_comments, vec!["<!-- first --->", "<!-- second -->"]);
+        for source in [
+            "<?unterminated",
+            "<!DOCTYPE>",
+            "<!-- open",
+            "<!-->",
+            "<!--->",
+            "<",
+        ] {
             let tree = parser.parse(source).expect("parse malformed HTML");
             assert!(
                 tree.root().has_error(),

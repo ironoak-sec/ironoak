@@ -2264,6 +2264,17 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     {
         g.production(test_atom, [test_operand, token, linebreak, word, linebreak]);
         g.production(test_atom, [test_operand, token, linebreak, bang, linebreak]);
+        // Bash §3.2.5.2: reserved words are ordinary operands after binary conditional ops.
+        g.production(
+            test_atom,
+            [
+                test_operand,
+                token,
+                linebreak,
+                argument_reserved_word,
+                linebreak,
+            ],
+        );
     }
     g.production(
         test_atom,
@@ -2453,6 +2464,42 @@ mod tests {
             "for do echo hi; done\n",
             "for argdo echo hi; done\n",
             "for arg do echo missing\n",
+        ] {
+            let tree = parser.parse(source).expect("parse malformed Bash");
+            assert!(
+                tree.root().has_error(),
+                "expected syntax error for {source:?}: {}",
+                tree.sexp()
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_binary_rhs_accepts_reserved_words() {
+        let language = ironoak::Language::from_grammar(tables()).expect("valid Bash grammar");
+        let mut parser = ironoak::Parser::new(language);
+        for source in [
+            "if [[ $(type -t _setup) == function ]];then\n  _setup\nfi\n",
+            "[[ $x == if ]]\n",
+            "[[ $x != esac ]]\n",
+            "[[ $x == do && $y == done ]]\n",
+            "[[ $x == in || $y == time ]]\n",
+            "[[ $x == function_name ]]\n",
+            "[[ $x == { ]]\n",
+        ] {
+            let tree = parser.parse(source).expect("parse Bash");
+            assert!(
+                !tree.root().has_error(),
+                "expected valid Bash for {source:?}: {}",
+                tree.sexp()
+            );
+        }
+        for source in [
+            "[[ $x == ]]\n",
+            "[[ $x == && $y == function ]]\n",
+            "[[ == function ]]\n",
+            "[[ $x == function\n",
+            "[[ $x == function ]]\nfoo )\n",
         ] {
             let tree = parser.parse(source).expect("parse malformed Bash");
             assert!(

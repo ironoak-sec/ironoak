@@ -19,6 +19,11 @@ pub fn tables() -> &'static OwnedGrammar {
 fn build() -> OwnedGrammar {
     let mut g = GrammarBuilder::new();
     g.merge_compatible_states(true);
+    g.limits(ironoak_grammar::Limits {
+        max_lr_states: 8_192,
+        max_lr_items: 8_000_000,
+        ..ironoak_grammar::Limits::default()
+    });
     let token = |g: &mut GrammarBuilder, name: &str, regex: Regex| g.terminal(name, regex, false);
     g.skip("whitespace", Regex::bytes(b" \t\r\n").one_or_more());
     g.skip(
@@ -248,6 +253,65 @@ fn build() -> OwnedGrammar {
     let kdouble = token(&mut g, "double_type", ci("double"));
     let krename = token(&mut g, "rename", ci("rename"));
     let kcollate = token(&mut g, "collate", ci("collate"));
+    let kpolicy = token(&mut g, "policy", ci("policy"));
+    let ksequence = token(&mut g, "sequence", ci("sequence"));
+    let kmaterialized = token(&mut g, "materialized", ci("materialized"));
+    let krecursive = token(&mut g, "recursive", ci("recursive"));
+    let klateral = token(&mut g, "lateral", ci("lateral"));
+    let kcross = token(&mut g, "cross", ci("cross"));
+    let kfull = token(&mut g, "full", ci("full"));
+    let knatural = token(&mut g, "natural", ci("natural"));
+    let kreturning = token(&mut g, "returning", ci("returning"));
+    let knothing = token(&mut g, "nothing", ci("nothing"));
+    let kilike = token(&mut g, "ilike", ci("ilike"));
+    let knulls = token(&mut g, "nulls", ci("nulls"));
+    let kfirst = token(&mut g, "first", ci("first"));
+    let klast = token(&mut g, "last", ci("last"));
+    let kpreserve = token(&mut g, "preserve", ci("preserve"));
+    let krestart = token(&mut g, "restart", ci("restart"));
+    let kdata = token(&mut g, "data", ci("data"));
+    let krow = token(&mut g, "row", ci("row"));
+    let klevel = token(&mut g, "level", ci("level"));
+    let kenable = token(&mut g, "enable", ci("enable"));
+    let kdisable = token(&mut g, "disable", ci("disable"));
+    let kpermissive = token(&mut g, "permissive", ci("permissive"));
+    let krestrictive = token(&mut g, "restrictive", ci("restrictive"));
+    let krevoke = token(&mut g, "revoke", ci("revoke"));
+    let koverriding = token(&mut g, "overriding", ci("overriding"));
+    let ksystem = token(&mut g, "system", ci("system"));
+    let kuser = token(&mut g, "user", ci("user"));
+    let kvalue = token(&mut g, "value", ci("value"));
+    let kleading = token(&mut g, "leading", ci("leading"));
+    let ktrailing = token(&mut g, "trailing", ci("trailing"));
+    let kboth = token(&mut g, "both", ci("both"));
+    let ksubstring = token(&mut g, "substring", ci("substring"));
+    let ktrim = token(&mut g, "trim", ci("trim"));
+    let krange = token(&mut g, "range", ci("range"));
+    let klist = token(&mut g, "list", ci("list"));
+    let khash = token(&mut g, "hash", ci("hash"));
+    let kordinality = token(&mut g, "ordinality", ci("ordinality"));
+    let kbefore = token(&mut g, "before", ci("before"));
+    let kafter = token(&mut g, "after", ci("after"));
+    let kinstead = token(&mut g, "instead", ci("instead"));
+    let kof = token(&mut g, "of", ci("of"));
+    let keach = token(&mut g, "each", ci("each"));
+    let kstatement = token(&mut g, "statement_kw", ci("statement"));
+    let kprocedure = token(&mut g, "procedure", ci("procedure"));
+    let kcall = token(&mut g, "call", ci("call"));
+    let kowner = token(&mut g, "owner", ci("owner"));
+    let karray = token(&mut g, "array", ci("array"));
+    let kunbounded = token(&mut g, "unbounded", ci("unbounded"));
+    let kpreceding = token(&mut g, "preceding", ci("preceding"));
+    let kfollowing = token(&mut g, "following", ci("following"));
+    let kcurrent = token(&mut g, "current", ci("current"));
+    let kunknown = token(&mut g, "unknown", ci("unknown"));
+    let korder_groups = token(&mut g, "groups", ci("groups"));
+    let kcomment = token(&mut g, "comment_kw", ci("comment"));
+    let kvacuum = token(&mut g, "vacuum", ci("vacuum"));
+    let kvalidate_kw = token(&mut g, "validate", ci("validate"));
+    let kreplica = token(&mut g, "replica", ci("replica"));
+    let kat = token(&mut g, "at", ci("at"));
+
     let knumeric = token(
         &mut g,
         "numeric_type",
@@ -267,6 +331,20 @@ fn build() -> OwnedGrammar {
     let gte = token(&mut g, ">=", Regex::literal(">="));
     let concat = token(&mut g, "||", Regex::literal("||"));
     let coloncolon = token(&mut g, "::", Regex::literal("::"));
+    let empty_brackets = token(&mut g, "[]", Regex::literal("[]"));
+    let long_arrow = token(&mut g, "->>", Regex::literal("->>"));
+    let arrow = token(&mut g, "->", Regex::literal("->"));
+    let hash_long_arrow = token(&mut g, "#>>", Regex::literal("#>>"));
+    let hash_arrow = token(&mut g, "#>", Regex::literal("#>"));
+    let hash_minus = token(&mut g, "#-", Regex::literal("#-"));
+    let qmark_pipe = token(&mut g, "?|", Regex::literal("?|"));
+    let qmark_amp = token(&mut g, "?&", Regex::literal("?&"));
+    let qmark = token(&mut g, "?", Regex::literal("?"));
+    let at_gt = token(&mut g, "@>", Regex::literal("@>"));
+    let lt_at = token(&mut g, "<@", Regex::literal("<@"));
+    let tilde_star = token(&mut g, "~*", Regex::literal("~*"));
+    let bang_tilde_star = token(&mut g, "!~*", Regex::literal("!~*"));
+    let bang_tilde = token(&mut g, "!~", Regex::literal("!~"));
     let tilde = token(&mut g, "~", Regex::literal("~"));
     let eq = token(&mut g, "=", Regex::literal("="));
     let lt = token(&mut g, "<", Regex::literal("<"));
@@ -308,7 +386,10 @@ fn build() -> OwnedGrammar {
     let select_item = g.nonterminal("select_item", true);
     let opt_from = g.nonterminal("optional_from_clause", false);
     let from_clause = g.nonterminal("from_clause", true);
+    let from_items = g.nonterminal("from_items", false);
+    let from_item = g.nonterminal("from_item", false);
     let table_ref = g.nonterminal("table_reference", true);
+    let opt_as_alias = g.nonterminal("optional_as_alias", false);
     let join_clauses = g.nonterminal("join_clauses", false);
     let join_clause = g.nonterminal("join_clause", true);
     let join_type = g.nonterminal("join_type", false);
@@ -323,8 +404,71 @@ fn build() -> OwnedGrammar {
     let order_items = g.nonterminal("order_items", false);
     let order_item = g.nonterminal("order_item", true);
     let opt_dir = g.nonterminal("optional_direction", false);
+    let opt_nulls = g.nonterminal("optional_nulls_order", false);
     let opt_limit = g.nonterminal("optional_limit_clause", false);
     let limit_clause = g.nonterminal("limit_clause", true);
+    let opt_returning = g.nonterminal("optional_returning_clause", false);
+    let opt_overriding = g.nonterminal("optional_overriding_clause", false);
+    let opt_upsert = g.nonterminal("optional_upsert_clause", false);
+    let opt_on_commit = g.nonterminal("optional_on_commit", false);
+    let opt_partition_by = g.nonterminal("optional_partition_by", false);
+    let opt_using_clause = g.nonterminal("optional_table_using_clause", false);
+    let opt_policy_as = g.nonterminal("optional_policy_as", false);
+    let opt_policy_for = g.nonterminal("optional_policy_for", false);
+    let opt_policy_to = g.nonterminal("optional_policy_to", false);
+    let opt_policy_using = g.nonterminal("optional_policy_using", false);
+    let opt_policy_check = g.nonterminal("optional_policy_check", false);
+    let alter_actions = g.nonterminal("alter_table_actions", false);
+    let alter_action = g.nonterminal("alter_table_action", false);
+    let opt_column_kw = g.nonterminal("optional_column_keyword", false);
+    let opt_materialized = g.nonterminal("optional_materialized", false);
+    let opt_recursive = g.nonterminal("optional_recursive", false);
+    let drop_index_stmt = g.nonterminal("drop_index_statement", true);
+    let drop_view_stmt = g.nonterminal("drop_view_statement", true);
+    let drop_sequence_stmt = g.nonterminal("drop_sequence_statement", true);
+    let drop_policy_stmt = g.nonterminal("drop_policy_statement", true);
+    let drop_type_stmt = g.nonterminal("drop_type_statement", true);
+    let drop_function_stmt = g.nonterminal("drop_function_statement", true);
+    let drop_publication_stmt = g.nonterminal("drop_publication_statement", true);
+    let create_trigger_stmt = g.nonterminal("create_trigger_statement", true);
+    let create_procedure_stmt = g.nonterminal("create_procedure_statement", true);
+    let alter_function_stmt = g.nonterminal("alter_function_statement", true);
+    let call_stmt = g.nonterminal("call_statement", true);
+    let comment_stmt = g.nonterminal("comment_statement", true);
+    let vacuum_stmt = g.nonterminal("vacuum_statement", true);
+    let alter_publication_stmt = g.nonterminal("alter_publication_statement", true);
+    let opt_not_valid = g.nonterminal("optional_not_valid", false);
+    let comment_target = g.nonterminal("comment_target", false);
+    let trigger_timing = g.nonterminal("trigger_timing", false);
+    let trigger_events = g.nonterminal("trigger_events", false);
+    let trigger_event = g.nonterminal("trigger_event", false);
+    let opt_for_each = g.nonterminal("optional_for_each", false);
+    let opt_trigger_when = g.nonterminal("optional_trigger_when", false);
+    let opt_func_params_paren = g.nonterminal("optional_function_params_paren", false);
+    let opt_ordinality = g.nonterminal("optional_with_ordinality", false);
+    let opt_table_alias = g.nonterminal("optional_table_alias", false);
+    let opt_partition_spec = g.nonterminal("optional_partition_spec", false);
+    let opt_window_partition = g.nonterminal("optional_window_partition", false);
+    let opt_window_order = g.nonterminal("optional_window_order", false);
+    let opt_window_frame = g.nonterminal("optional_window_frame", false);
+    let frame_bound = g.nonterminal("window_frame_bound", false);
+    let frame_mode = g.nonterminal("window_frame_mode", false);
+    let row_exprs = g.nonterminal("row_expressions", false);
+    let array_subquery = g.nonterminal("array_subquery_expression", true);
+    let opt_with_clause = g.nonterminal("optional_with_clause", false);
+    let create_policy_stmt = g.nonterminal("create_policy_statement", true);
+    let alter_index_stmt = g.nonterminal("alter_index_statement", true);
+    let alter_sequence_stmt = g.nonterminal("alter_sequence_statement", true);
+    let revoke_stmt = g.nonterminal("revoke_statement", true);
+    let json_expr = g.nonterminal("json_access_expression", true);
+    let tz_spec = g.nonterminal("time_zone_spec", false);
+    let json_arrow_op = g.nonterminal("json_arrow_operator", false);
+    let func_name = g.nonterminal("function_name", false);
+    let func_args = g.nonterminal("function_arguments", false);
+    let alias_col = g.nonterminal("table_alias_column", false);
+    let alias_cols = g.nonterminal("table_alias_columns", false);
+    let trim_spec = g.nonterminal("trim_specification", false);
+    let index_item = g.nonterminal("index_item", false);
 
     let insert_stmt = g.nonterminal("insert_statement", true);
     let opt_columns = g.nonterminal("optional_column_list", false);
@@ -478,7 +622,6 @@ fn build() -> OwnedGrammar {
         ktrigger,
         kfor,
         kexplain,
-        kanalyze,
         kverbose,
         ksession,
         klocal,
@@ -515,6 +658,47 @@ fn build() -> OwnedGrammar {
         kconnection,
         ksysid,
         krole_flag,
+        kidentity,
+        kpolicy,
+        ksequence,
+        knothing,
+        kpreserve,
+        krestart,
+        kdata,
+        krow,
+        klevel,
+        kenable,
+        kdisable,
+        kpermissive,
+        krestrictive,
+        krevoke,
+        koverriding,
+        ksystem,
+        kuser,
+        kvalue,
+        krange,
+        klist,
+        khash,
+        krelease,
+        kdatabase,
+        kordinality,
+        kbefore,
+        kafter,
+        kinstead,
+        kof,
+        keach,
+        kstatement,
+        kprocedure,
+        kcall,
+        kowner,
+        kcurrent,
+        kunknown,
+        korder_groups,
+        kkey,
+        kcomment,
+        kvacuum,
+        kvalidate_kw,
+        kreplica,
     ] {
         g.production(id, [kw]);
     }
@@ -546,6 +730,24 @@ fn build() -> OwnedGrammar {
         delete_stmt,
         create_table_stmt,
         drop_table_stmt,
+        drop_index_stmt,
+        drop_view_stmt,
+        drop_sequence_stmt,
+        drop_policy_stmt,
+        drop_type_stmt,
+        drop_function_stmt,
+        drop_publication_stmt,
+        create_trigger_stmt,
+        create_procedure_stmt,
+        alter_function_stmt,
+        call_stmt,
+        comment_stmt,
+        vacuum_stmt,
+        alter_publication_stmt,
+        create_policy_stmt,
+        alter_index_stmt,
+        alter_sequence_stmt,
+        revoke_stmt,
         create_database_stmt,
         drop_database_stmt,
         alter_database_stmt,
@@ -600,10 +802,18 @@ fn build() -> OwnedGrammar {
             select_stmt,
         ],
     );
-    g.production(with_clause, [kwith, cte_list]);
+    g.production(with_clause, [kwith, opt_recursive, cte_list]);
+    g.production(opt_recursive, []);
+    g.production(opt_recursive, [krecursive]);
     g.production(cte_list, [cte]);
     g.production(cte_list, [cte_list, comma, cte]);
-    g.production(cte, [id, kas, lp, query_expr, rp]);
+    g.production(
+        cte,
+        [id, opt_columns, kas, opt_materialized, lp, query_expr, rp],
+    );
+    g.production(opt_materialized, []);
+    g.production(opt_materialized, [kmaterialized]);
+    g.production(opt_materialized, [knot, kmaterialized]);
 
     g.production(query_expr, [query_core]);
     g.production(query_expr, [query_expr, kunion, query_core]);
@@ -625,6 +835,7 @@ fn build() -> OwnedGrammar {
     );
     g.production(opt_distinct, []);
     g.production(opt_distinct, [kdistinct]);
+    g.production(opt_distinct, [kdistinct, kon, lp, expr_list, rp]);
 
     g.production(select_list, [select_item]);
     g.production(select_list, [select_list, comma, select_item]);
@@ -637,20 +848,49 @@ fn build() -> OwnedGrammar {
 
     g.production(opt_from, []);
     g.production(opt_from, [from_clause]);
-    g.production(from_clause, [kfrom, table_ref, join_clauses]);
-    g.production(table_ref, [qualified_name]);
-    g.production(table_ref, [qualified_name, id]);
-    g.production(table_ref, [qualified_name, kas, id]);
+    g.production(from_clause, [kfrom, from_items]);
+    g.production(from_items, [from_item]);
+    g.production(from_items, [from_items, comma, from_item]);
+    g.production(from_item, [table_ref, join_clauses]);
+    g.production(opt_as_alias, []);
+    g.production(opt_as_alias, [id]);
+    g.production(opt_as_alias, [kas, id]);
+    g.production(alias_col, [id]);
+    g.production(alias_col, [id, data_type]);
+    g.production(alias_cols, [alias_col]);
+    g.production(alias_cols, [alias_cols, comma, alias_col]);
+    g.production(opt_table_alias, [opt_as_alias]);
+    g.production(opt_table_alias, [id, lp, alias_cols, rp]);
+    g.production(opt_table_alias, [kas, id, lp, alias_cols, rp]);
+    g.production(opt_ordinality, []);
+    g.production(opt_ordinality, [kwith, kordinality]);
+    g.production(table_ref, [id, opt_as_alias]);
+    g.production(table_ref, [id, dot, id, opt_as_alias]);
+    g.production(table_ref, [id, dot, id, dot, id, opt_as_alias]);
+    g.production(table_ref, [lp, select_stmt, rp, opt_table_alias]);
+    g.production(table_ref, [klateral, lp, select_stmt, rp, opt_table_alias]);
+    g.production(
+        table_ref,
+        [klateral, func_call, opt_ordinality, opt_table_alias],
+    );
 
     g.production(join_clauses, []);
     g.production(join_clauses, [join_clauses, join_clause]);
     g.production(join_clause, [join_type, kjoin, table_ref, kon, expr]);
+    g.production(
+        join_clause,
+        [join_type, kjoin, table_ref, kusing, lp, id_list, rp],
+    );
+    g.production(join_clause, [kcross, kjoin, table_ref]);
+    g.production(join_clause, [knatural, join_type, kjoin, table_ref]);
     g.production(join_type, []);
     g.production(join_type, [kinner]);
     g.production(join_type, [kleft]);
     g.production(join_type, [kleft, kouter]);
     g.production(join_type, [kright]);
     g.production(join_type, [kright, kouter]);
+    g.production(join_type, [kfull]);
+    g.production(join_type, [kfull, kouter]);
 
     g.production(opt_where, []);
     g.production(opt_where, [where_clause]);
@@ -669,46 +909,69 @@ fn build() -> OwnedGrammar {
     g.production(order_clause, [korder, kby, order_items]);
     g.production(order_items, [order_item]);
     g.production(order_items, [order_items, comma, order_item]);
-    g.production(order_item, [expr, opt_dir]);
+    g.production(order_item, [expr, opt_dir, opt_nulls]);
     g.production(opt_dir, []);
     g.production(opt_dir, [kasc]);
     g.production(opt_dir, [kdesc]);
+    g.production(opt_nulls, []);
+    g.production(opt_nulls, [knulls, kfirst]);
+    g.production(opt_nulls, [knulls, klast]);
+    g.production(opt_returning, []);
+    g.production(opt_returning, [kreturning, select_list]);
 
     g.production(opt_limit, []);
     g.production(opt_limit, [limit_clause]);
     g.production(limit_clause, [klimit, expr]);
     g.production(limit_clause, [klimit, expr, koffset, expr]);
 
+    g.production(opt_with_clause, []);
+    g.production(opt_with_clause, [with_clause]);
+    g.production(opt_overriding, []);
+    g.production(opt_overriding, [koverriding, ksystem, kvalue]);
+    g.production(opt_overriding, [koverriding, kuser, kvalue]);
+    g.production(opt_upsert, []);
+    g.production(opt_upsert, [upsert_clause]);
     g.production(
         insert_stmt,
         [
+            opt_with_clause,
             kinsert,
             kinto,
             qualified_name,
             opt_columns,
+            opt_overriding,
             kvalues,
             value_rows,
+            opt_upsert,
+            opt_returning,
         ],
     );
     g.production(
         insert_stmt,
         [
+            opt_with_clause,
             kinsert,
             kinto,
             qualified_name,
-            opt_columns,
+            kdefault,
             kvalues,
-            value_rows,
-            upsert_clause,
+            opt_upsert,
+            opt_returning,
         ],
     );
     g.production(
         insert_stmt,
-        [kinsert, kinto, qualified_name, kdefault, kvalues],
-    );
-    g.production(
-        insert_stmt,
-        [kinsert, kinto, qualified_name, opt_columns, select_stmt],
+        [
+            opt_with_clause,
+            kinsert,
+            kinto,
+            qualified_name,
+            opt_columns,
+            opt_overriding,
+            select_stmt,
+            opt_upsert,
+            opt_returning,
+        ],
     );
     g.production(opt_columns, []);
     g.production(opt_columns, [lp, id_list, rp]);
@@ -729,19 +992,68 @@ fn build() -> OwnedGrammar {
             kupdate,
             kset,
             assign_list,
+            opt_where,
         ],
     );
+    g.production(
+        upsert_clause,
+        [kon, kconflict, lp, id_list, rp, kdo, knothing],
+    );
+    g.production(upsert_clause, [kon, kconflict, kdo, knothing]);
 
     g.production(
         update_stmt,
-        [kupdate, qualified_name, kset, assign_list, opt_where],
+        [
+            opt_with_clause,
+            kupdate,
+            opt_only,
+            qualified_name,
+            opt_as_alias,
+            kset,
+            assign_list,
+            opt_from,
+            opt_where,
+            opt_returning,
+        ],
     );
     g.production(assign_list, [assign_item]);
     g.production(assign_list, [assign_list, comma, assign_item]);
     g.production(assign_item, [id, eq, expr]);
 
-    g.production(delete_stmt, [kdelete, kfrom, qualified_name, opt_where]);
+    g.production(opt_using_clause, []);
+    g.production(opt_using_clause, [kusing, from_items]);
+    g.production(
+        delete_stmt,
+        [
+            opt_with_clause,
+            kdelete,
+            kfrom,
+            opt_only,
+            qualified_name,
+            opt_as_alias,
+            opt_using_clause,
+            opt_where,
+            opt_returning,
+        ],
+    );
 
+    g.production(opt_partition_by, []);
+    g.production(
+        opt_partition_by,
+        [kpartition, kby, krange, lp, expr_list, rp],
+    );
+    g.production(
+        opt_partition_by,
+        [kpartition, kby, klist, lp, expr_list, rp],
+    );
+    g.production(
+        opt_partition_by,
+        [kpartition, kby, khash, lp, expr_list, rp],
+    );
+    g.production(opt_on_commit, []);
+    g.production(opt_on_commit, [kon, kcommit, kpreserve, krows]);
+    g.production(opt_on_commit, [kon, kcommit, kdelete, krows]);
+    g.production(opt_on_commit, [kon, kcommit, kdrop]);
     g.production(
         create_table_stmt,
         [
@@ -753,6 +1065,46 @@ fn build() -> OwnedGrammar {
             lp,
             col_defs,
             rp,
+            opt_partition_by,
+        ],
+    );
+    g.production(
+        create_table_stmt,
+        [
+            kcreate,
+            opt_temp,
+            ktable,
+            opt_if_not_exists,
+            qualified_name,
+            opt_on_commit,
+            kas,
+            select_stmt,
+        ],
+    );
+    g.production(opt_partition_spec, [kfor, kvalues, kin, lp, expr_list, rp]);
+    g.production(
+        opt_partition_spec,
+        [
+            kfor, kvalues, kfrom, lp, expr_list, rp, kto, lp, expr_list, rp,
+        ],
+    );
+    g.production(
+        opt_partition_spec,
+        [kfor, kvalues, kwith, lp, option_list, rp],
+    );
+    g.production(opt_partition_spec, [kdefault]);
+    g.production(
+        create_table_stmt,
+        [
+            kcreate,
+            opt_temp,
+            ktable,
+            opt_if_not_exists,
+            qualified_name,
+            kpartition,
+            kof,
+            qualified_name,
+            opt_partition_spec,
         ],
     );
     g.production(opt_temp, []);
@@ -762,7 +1114,7 @@ fn build() -> OwnedGrammar {
     g.production(col_defs, [col_def]);
     g.production(col_defs, [col_defs, comma, col_def]);
     g.production(col_defs, [col_defs, comma, table_constraint]);
-    g.production(table_constraint, [check_constraint]);
+    g.production(table_constraint, [opt_constraint_name, check_constraint]);
     g.production(col_def, [id, data_type, col_constraints]);
     g.production(opt_clustered, []);
     g.production(opt_clustered, [kclustered]);
@@ -770,6 +1122,14 @@ fn build() -> OwnedGrammar {
     g.production(
         table_constraint,
         [opt_constraint_name, kunique, lp, id_list, rp],
+    );
+    g.production(
+        table_constraint,
+        [opt_constraint_name, kprimary, kkey, kusing, kindex, id],
+    );
+    g.production(
+        table_constraint,
+        [opt_constraint_name, kunique, kusing, kindex, id],
     );
     g.production(
         table_constraint,
@@ -783,6 +1143,8 @@ fn build() -> OwnedGrammar {
             rp,
         ],
     );
+    g.production(opt_not_valid, []);
+    g.production(opt_not_valid, [knot, kvalid]);
     g.production(
         table_constraint,
         [
@@ -798,6 +1160,7 @@ fn build() -> OwnedGrammar {
             id_list,
             rp,
             reference_actions,
+            opt_not_valid,
         ],
     );
     g.production(opt_constraint_name, []);
@@ -831,6 +1194,7 @@ fn build() -> OwnedGrammar {
     g.production(opt_tz, [kwith, ktime, kzone]);
     g.production(opt_tz, [kwithout, ktime, kzone]);
     g.production(data_type, [id]);
+    g.production(data_type, [id, dot, id]);
     g.production(data_type, [id, lp, number, rp]);
     g.production(data_type, [id, lp, number, comma, number, rp]);
     g.production(data_type, [kint, lp, number, rp]);
@@ -845,9 +1209,11 @@ fn build() -> OwnedGrammar {
     g.production(data_type, [kblob]);
     g.production(data_type, [knchar, lp, number, rp]);
     g.production(data_type, [kchar, lp, number, rp]);
+    g.production(data_type, [data_type, empty_brackets]);
 
     g.production(col_constraints, []);
     g.production(col_constraints, [col_constraints, col_constraint]);
+    g.production(col_constraint, [kconstraint, id, col_constraint]);
     g.production(col_constraint, [kprimary, kkey]);
     g.production(autoincrement_constraint, [kautoincrement]);
     g.production(col_constraint, [autoincrement_constraint]);
@@ -865,12 +1231,339 @@ fn build() -> OwnedGrammar {
         col_constraint,
         [kreferences, qualified_name, lp, id, rp, reference_actions],
     );
+    g.production(
+        col_constraint,
+        [kreferences, qualified_name, reference_actions],
+    );
     g.production(check_constraint, [kcheck, lp, expr, rp]);
     g.production(col_constraint, [check_constraint]);
 
     g.production(
         drop_table_stmt,
-        [kdrop, ktable, opt_if_exists, qualified_name],
+        [
+            kdrop,
+            ktable,
+            opt_if_exists,
+            qname_list,
+            opt_cascade_restrict,
+        ],
+    );
+    g.production(
+        drop_index_stmt,
+        [
+            kdrop,
+            kindex,
+            opt_concurrently,
+            opt_if_exists,
+            qname_list,
+            opt_cascade_restrict,
+        ],
+    );
+    g.production(
+        drop_view_stmt,
+        [
+            kdrop,
+            kview,
+            opt_if_exists,
+            qname_list,
+            opt_cascade_restrict,
+        ],
+    );
+    g.production(
+        drop_sequence_stmt,
+        [
+            kdrop,
+            ksequence,
+            opt_if_exists,
+            qname_list,
+            opt_cascade_restrict,
+        ],
+    );
+    g.production(
+        drop_policy_stmt,
+        [
+            kdrop,
+            kpolicy,
+            opt_if_exists,
+            id,
+            kon,
+            qualified_name,
+            opt_cascade_restrict,
+        ],
+    );
+    g.production(
+        drop_type_stmt,
+        [
+            kdrop,
+            ktype,
+            opt_if_exists,
+            qname_list,
+            opt_cascade_restrict,
+        ],
+    );
+    g.production(opt_func_params_paren, []);
+    g.production(opt_func_params_paren, [lp, opt_func_params, rp]);
+    g.production(
+        drop_function_stmt,
+        [
+            kdrop,
+            kfunction,
+            opt_if_exists,
+            qualified_name,
+            opt_func_params_paren,
+            opt_cascade_restrict,
+        ],
+    );
+    g.production(
+        drop_publication_stmt,
+        [
+            kdrop,
+            kpublication,
+            opt_if_exists,
+            id_list,
+            opt_cascade_restrict,
+        ],
+    );
+    g.production(trigger_timing, [kbefore]);
+    g.production(trigger_timing, [kafter]);
+    g.production(trigger_timing, [kinstead, kof]);
+    g.production(trigger_event, [kinsert]);
+    g.production(trigger_event, [kupdate]);
+    g.production(trigger_event, [kupdate, kof, id_list]);
+    g.production(trigger_event, [kdelete]);
+    g.production(trigger_event, [ktruncate]);
+    g.production(trigger_events, [trigger_event]);
+    g.production(trigger_events, [trigger_events, kor, trigger_event]);
+    g.production(opt_for_each, []);
+    g.production(opt_for_each, [kfor, krow]);
+    g.production(opt_for_each, [kfor, kstatement]);
+    g.production(opt_for_each, [kfor, keach, krow]);
+    g.production(opt_for_each, [kfor, keach, kstatement]);
+    g.production(opt_trigger_when, []);
+    g.production(opt_trigger_when, [kwhen, lp, expr, rp]);
+    g.production(
+        create_trigger_stmt,
+        [
+            kcreate,
+            ktrigger,
+            id,
+            trigger_timing,
+            trigger_events,
+            kon,
+            qualified_name,
+            opt_for_each,
+            opt_trigger_when,
+            kexecute,
+            kfunction,
+            func_call,
+        ],
+    );
+    g.production(
+        create_trigger_stmt,
+        [
+            kcreate,
+            ktrigger,
+            id,
+            trigger_timing,
+            trigger_events,
+            kon,
+            qualified_name,
+            opt_for_each,
+            opt_trigger_when,
+            kexecute,
+            kprocedure,
+            func_call,
+        ],
+    );
+    g.production(
+        create_trigger_stmt,
+        [
+            kcreate,
+            kor,
+            kreplace,
+            ktrigger,
+            id,
+            trigger_timing,
+            trigger_events,
+            kon,
+            qualified_name,
+            opt_for_each,
+            opt_trigger_when,
+            kexecute,
+            kfunction,
+            func_call,
+        ],
+    );
+    g.production(
+        create_trigger_stmt,
+        [
+            kcreate,
+            kor,
+            kreplace,
+            ktrigger,
+            id,
+            trigger_timing,
+            trigger_events,
+            kon,
+            qualified_name,
+            opt_for_each,
+            opt_trigger_when,
+            kexecute,
+            kprocedure,
+            func_call,
+        ],
+    );
+    g.production(
+        create_procedure_stmt,
+        [
+            kcreate,
+            kprocedure,
+            qualified_name,
+            lp,
+            opt_func_params,
+            rp,
+            func_attrs,
+        ],
+    );
+    g.production(
+        create_procedure_stmt,
+        [
+            kcreate,
+            kor,
+            kreplace,
+            kprocedure,
+            qualified_name,
+            lp,
+            opt_func_params,
+            rp,
+            func_attrs,
+        ],
+    );
+    g.production(
+        alter_function_stmt,
+        [
+            kalter,
+            kfunction,
+            qualified_name,
+            lp,
+            opt_func_params,
+            rp,
+            kowner,
+            kto,
+            id,
+        ],
+    );
+    g.production(call_stmt, [kcall, func_call]);
+    g.production(comment_target, [ktable, qualified_name]);
+    g.production(comment_target, [kcolumn, qualified_name]);
+    g.production(comment_target, [kindex, qualified_name]);
+    g.production(comment_target, [kview, qualified_name]);
+    g.production(comment_target, [kschema, id]);
+    g.production(comment_target, [ktype, qualified_name]);
+    g.production(comment_target, [kdatabase, id]);
+    g.production(comment_target, [ksequence, qualified_name]);
+    g.production(comment_target, [kpolicy, id, kon, qualified_name]);
+    g.production(
+        comment_target,
+        [kfunction, qualified_name, opt_func_params_paren],
+    );
+    g.production(comment_stmt, [kcomment, kon, comment_target, kis, string]);
+    g.production(comment_stmt, [kcomment, kon, comment_target, kis, knull]);
+    g.production(vacuum_stmt, [kvacuum]);
+    g.production(vacuum_stmt, [kvacuum, kanalyze]);
+    g.production(vacuum_stmt, [kvacuum, qname_list]);
+    g.production(vacuum_stmt, [kvacuum, kanalyze, qname_list]);
+    g.production(
+        alter_publication_stmt,
+        [kalter, kpublication, id, kadd, ktable, qname_list],
+    );
+    g.production(
+        alter_publication_stmt,
+        [kalter, kpublication, id, kdrop, ktable, qname_list],
+    );
+    g.production(
+        alter_publication_stmt,
+        [kalter, kpublication, id, kset, ktable, qname_list],
+    );
+    g.production(opt_policy_as, []);
+    g.production(opt_policy_as, [kas, kpermissive]);
+    g.production(opt_policy_as, [kas, krestrictive]);
+    g.production(opt_policy_for, []);
+    g.production(opt_policy_for, [kfor, kall]);
+    g.production(opt_policy_for, [kfor, kselect]);
+    g.production(opt_policy_for, [kfor, kinsert]);
+    g.production(opt_policy_for, [kfor, kupdate]);
+    g.production(opt_policy_for, [kfor, kdelete]);
+    g.production(opt_policy_to, []);
+    g.production(opt_policy_to, [kto, id_list]);
+    g.production(opt_policy_using, []);
+    g.production(opt_policy_using, [kusing, lp, expr, rp]);
+    g.production(opt_policy_check, []);
+    g.production(opt_policy_check, [kwith, kcheck, lp, expr, rp]);
+    g.production(
+        create_policy_stmt,
+        [
+            kcreate,
+            kpolicy,
+            id,
+            kon,
+            qualified_name,
+            opt_policy_as,
+            opt_policy_for,
+            opt_policy_to,
+            opt_policy_using,
+            opt_policy_check,
+        ],
+    );
+    g.production(
+        alter_index_stmt,
+        [
+            kalter,
+            kindex,
+            opt_if_exists,
+            qualified_name,
+            krename,
+            kto,
+            id,
+        ],
+    );
+    g.production(
+        alter_sequence_stmt,
+        [kalter, ksequence, opt_if_exists, qualified_name, krestart],
+    );
+    g.production(
+        alter_sequence_stmt,
+        [
+            kalter,
+            ksequence,
+            opt_if_exists,
+            qualified_name,
+            krestart,
+            kwith,
+            signed_number,
+        ],
+    );
+    g.production(
+        revoke_stmt,
+        [
+            krevoke,
+            grant_privileges,
+            kon,
+            grant_target,
+            kfrom,
+            id_list,
+            opt_cascade_restrict,
+        ],
+    );
+    g.production(
+        revoke_stmt,
+        [
+            krevoke,
+            grant_privileges,
+            kfrom,
+            id_list,
+            opt_cascade_restrict,
+        ],
     );
     g.production(
         create_database_stmt,
@@ -1143,6 +1836,8 @@ fn build() -> OwnedGrammar {
     g.production(explain_options, [explain_option]);
     g.production(explain_options, [explain_options, comma, explain_option]);
     g.production(explain_option, [id]);
+    g.production(explain_option, [kanalyze]);
+    g.production(explain_option, [kanalyze, set_value]);
     g.production(explain_option, [id, set_value]);
     for target in [
         select_stmt,
@@ -1223,6 +1918,10 @@ fn build() -> OwnedGrammar {
     g.production(grant_target, [kschema, id_list]);
     g.production(grant_target, [kdatabase, id_list]);
     g.production(grant_target, [kfunction, qname_list]);
+    g.production(
+        grant_target,
+        [kfunction, qualified_name, lp, opt_func_params, rp],
+    );
     g.production(grant_target, [kall, ktables, kin, kschema, id_list]);
     g.production(grant_target, [kall, ksequences, kin, kschema, id_list]);
     g.production(grant_target, [kall, kfunctions, kin, kschema, id_list]);
@@ -1245,6 +1944,7 @@ fn build() -> OwnedGrammar {
     g.production(option_list, [option_list, comma, option_item]);
     g.production(option_item, [id]);
     g.production(option_item, [id, eq, set_value]);
+    g.production(option_item, [id, set_value]);
     g.production(
         create_index_stmt,
         [
@@ -1265,55 +1965,94 @@ fn build() -> OwnedGrammar {
             opt_where,
         ],
     );
-    g.production(
-        alter_table_stmt,
-        [kalter, ktable, qualified_name, kadd, kcolumn, col_def],
-    );
-    g.production(
-        alter_table_stmt,
-        [kalter, ktable, qualified_name, kadd, table_constraint],
-    );
-    g.production(
-        alter_table_stmt,
-        [kalter, ktable, qualified_name, krename, kto, qualified_name],
-    );
+    g.production(opt_column_kw, []);
+    g.production(opt_column_kw, [kcolumn]);
     g.production(
         alter_table_stmt,
         [
             kalter,
             ktable,
+            opt_if_exists,
+            opt_only,
             qualified_name,
-            krename,
-            kcolumn,
-            id,
-            kto,
-            id,
+            alter_actions,
         ],
     );
+    g.production(alter_actions, [alter_action]);
+    g.production(alter_actions, [alter_actions, comma, alter_action]);
     g.production(
-        alter_table_stmt,
-        [kalter, ktable, qualified_name, krename, id, kto, id],
+        alter_action,
+        [kadd, opt_column_kw, opt_if_not_exists, col_def],
     );
+    g.production(alter_action, [kadd, table_constraint]);
+    g.production(alter_action, [krename, kto, qualified_name]);
+    g.production(alter_action, [krename, opt_column_kw, id, kto, id]);
+    g.production(alter_action, [krename, kconstraint, id, kto, id]);
     g.production(
-        alter_table_stmt,
+        alter_action,
         [
-            kalter,
-            ktable,
-            qualified_name,
             kdrop,
-            kcolumn,
+            opt_column_kw,
             opt_if_exists,
             id,
+            opt_cascade_restrict,
         ],
     );
     g.production(
-        alter_table_stmt,
-        [kalter, ktable, qualified_name, kdrop, opt_if_exists, id],
+        alter_action,
+        [kdrop, kconstraint, opt_if_exists, id, opt_cascade_restrict],
     );
+    g.production(
+        alter_action,
+        [kalter, opt_column_kw, id, kset, kdata, ktype, data_type],
+    );
+    g.production(
+        alter_action,
+        [
+            kalter,
+            opt_column_kw,
+            id,
+            kset,
+            kdata,
+            ktype,
+            data_type,
+            kusing,
+            expr,
+        ],
+    );
+    g.production(alter_action, [kalter, opt_column_kw, id, ktype, data_type]);
+    g.production(
+        alter_action,
+        [kalter, opt_column_kw, id, ktype, data_type, kusing, expr],
+    );
+    g.production(alter_action, [kalter, opt_column_kw, id, kset, knot, knull]);
+    g.production(
+        alter_action,
+        [kalter, opt_column_kw, id, kdrop, knot, knull],
+    );
+    g.production(
+        alter_action,
+        [kalter, opt_column_kw, id, kset, kdefault, expr],
+    );
+    g.production(alter_action, [kalter, opt_column_kw, id, kdrop, kdefault]);
+    g.production(alter_action, [kenable, krow, klevel, ksecurity]);
+    g.production(alter_action, [kdisable, krow, klevel, ksecurity]);
+    g.production(alter_action, [kowner, kto, id]);
+    g.production(alter_action, [kvalidate_kw, kconstraint, id]);
+    g.production(alter_action, [kreplica, kidentity, kdefault]);
+    g.production(alter_action, [kreplica, kidentity, kfull]);
+    g.production(alter_action, [kreplica, kidentity, knothing]);
+    g.production(alter_action, [kreplica, kidentity, kusing, kindex, id]);
     g.production(pragma_stmt, [kpragma, id, eq, expr]);
+    g.production(pragma_stmt, [kpragma, id, eq, kon]);
+    g.production(pragma_stmt, [kpragma, id, eq, koff]);
     g.production(pragma_stmt, [kpragma, id, lp, expr, rp]);
-    g.production(index_columns, [id]);
-    g.production(index_columns, [index_columns, comma, id]);
+    g.production(pragma_stmt, [kpragma, id, lp, kon, rp]);
+    g.production(pragma_stmt, [kpragma, id, lp, koff, rp]);
+    g.production(index_columns, [index_item]);
+    g.production(index_columns, [index_columns, comma, index_item]);
+    g.production(index_item, [expr, opt_dir, opt_nulls]);
+    g.production(index_item, [expr, id, opt_dir, opt_nulls]);
     g.production(begin_stmt, [kbegin]);
     g.production(begin_stmt, [kbegin, ktransaction]);
     g.production(begin_stmt, [kbegin, transaction_mode]);
@@ -1353,15 +2092,50 @@ fn build() -> OwnedGrammar {
 
     g.production(predicate, [additive]);
     g.production(predicate, [additive, comp_op, additive]);
-    for op in [eq, neq, lt, lte, gt, gte, klike] {
+    for op in [
+        eq,
+        neq,
+        lt,
+        lte,
+        gt,
+        gte,
+        klike,
+        kilike,
+        qmark,
+        qmark_pipe,
+        qmark_amp,
+        at_gt,
+        lt_at,
+        tilde,
+        tilde_star,
+        bang_tilde,
+        bang_tilde_star,
+    ] {
         g.production(comp_op, [op]);
     }
+    g.production(predicate, [additive, knot, klike, additive]);
+    g.production(predicate, [additive, knot, kilike, additive]);
     g.production(predicate, [additive, kis, knull]);
     g.production(predicate, [additive, kis, knot, knull]);
+    g.production(predicate, [additive, kis, ktrue]);
+    g.production(predicate, [additive, kis, knot, ktrue]);
+    g.production(predicate, [additive, kis, kfalse]);
+    g.production(predicate, [additive, kis, knot, kfalse]);
+    g.production(predicate, [additive, kis, kunknown]);
+    g.production(predicate, [additive, kis, knot, kunknown]);
+    g.production(row_exprs, [expr, comma, expr_list]);
+    g.production(predicate, [lp, row_exprs, rp, kin, subquery_expr]);
+    g.production(predicate, [lp, row_exprs, rp, knot, kin, subquery_expr]);
+    g.production(predicate, [lp, row_exprs, rp, kin, lp, expr_list, rp]);
     g.production(predicate, [additive, kin, lp, expr_list, rp]);
     g.production(predicate, [additive, kin, subquery_expr]);
     g.production(predicate, [additive, knot, kin, lp, expr_list, rp]);
+    g.production(predicate, [additive, knot, kin, subquery_expr]);
     g.production(predicate, [additive, kbetween, additive, kand, additive]);
+    g.production(
+        predicate,
+        [additive, knot, kbetween, additive, kand, additive],
+    );
 
     g.production(additive, [multiplicative]);
     g.production(additive, [additive, add_op, multiplicative]);
@@ -1373,44 +2147,98 @@ fn build() -> OwnedGrammar {
     for op in [star, slash, percent] {
         g.production(mul_op, [op]);
     }
-    g.production(unary, [primary]);
+    g.production(unary, [json_expr]);
     g.production(unary, [unary_op, unary]);
     for op in [plus, minus, tilde] {
         g.production(unary_op, [op]);
+    }
+    g.production(json_expr, [primary]);
+    g.production(json_expr, [json_expr, json_arrow_op, primary]);
+    for op in [arrow, long_arrow, hash_arrow, hash_long_arrow, hash_minus] {
+        g.production(json_arrow_op, [op]);
     }
 
     g.production(primary, [column_ref]);
     g.production(primary, [primary, coloncolon, data_type]);
     g.production(primary, [primary, kcollate, id]);
+    g.production(tz_spec, [string]);
+    g.production(tz_spec, [column_ref]);
+    g.production(tz_spec, [func_call]);
+    g.production(tz_spec, [lp, expr, rp]);
+    g.production(primary, [primary, kat, ktime, kzone, tz_spec]);
     g.production(primary, [typed_string]);
     g.production(typed_string, [literal_type_name, string]);
     g.production(primary, [number]);
     g.production(primary, [string]);
     g.production(primary, [ktrue]);
     g.production(primary, [kfalse]);
-    g.production(primary, [kon]);
-    g.production(primary, [koff]);
     g.production(primary, [knull]);
     g.production(primary, [func_call]);
     g.production(primary, [window_function]);
     g.production(primary, [exists_expr]);
     g.production(primary, [case_expr]);
     g.production(primary, [cast_expr]);
+    g.production(primary, [array_subquery]);
+    g.production(array_subquery, [karray, lp, select_stmt, rp]);
     g.production(primary, [subquery_expr]);
     g.production(primary, [lp, expr, rp]);
 
     g.production(column_ref, [id]);
     g.production(column_ref, [id, dot, id]);
 
-    g.production(func_call, [id, lp, rp]);
-    g.production(func_call, [id, lp, star, rp]);
-    g.production(func_call, [id, lp, expr_list, rp]);
-    g.production(func_call, [id, lp, kdistinct, expr_list, rp]);
+    g.production(table_ref, [id, func_args, opt_ordinality, opt_table_alias]);
+    g.production(
+        table_ref,
+        [id, dot, id, func_args, opt_ordinality, opt_table_alias],
+    );
+    g.production(func_name, [id]);
+    g.production(func_name, [id, dot, id]);
+    g.production(func_args, [lp, rp]);
+    g.production(func_args, [lp, star, rp]);
+    g.production(func_args, [lp, expr_list, rp]);
+    g.production(func_args, [lp, kdistinct, expr_list, rp]);
+    g.production(func_args, [lp, expr_list, korder, kby, order_items, rp]);
+    g.production(
+        func_args,
+        [lp, kdistinct, expr_list, korder, kby, order_items, rp],
+    );
+    g.production(func_call, [func_name, func_args]);
+    g.production(func_call, [ksubstring, lp, expr, kfrom, expr, rp]);
+    g.production(
+        func_call,
+        [ksubstring, lp, expr, kfrom, expr, kfor, expr, rp],
+    );
+    g.production(trim_spec, [kleading]);
+    g.production(trim_spec, [ktrailing]);
+    g.production(trim_spec, [kboth]);
+    g.production(func_call, [ktrim, lp, expr, kfrom, expr, rp]);
+    g.production(func_call, [ktrim, lp, trim_spec, kfrom, expr, rp]);
+    g.production(func_call, [ktrim, lp, trim_spec, expr, kfrom, expr, rp]);
+    g.production(func_call, [ktrim, lp, expr_list, rp]);
+    g.production(func_call, [ksubstring, lp, expr_list, rp]);
     g.production(window_function, [func_call, kover, lp, window_spec, rp]);
     g.production(
         window_spec,
-        [kpartition, kby, expr_list, korder, kby, order_items],
+        [opt_window_partition, opt_window_order, opt_window_frame],
     );
+    g.production(opt_window_partition, []);
+    g.production(opt_window_partition, [kpartition, kby, expr_list]);
+    g.production(opt_window_order, []);
+    g.production(opt_window_order, [korder, kby, order_items]);
+    g.production(opt_window_frame, []);
+    g.production(
+        opt_window_frame,
+        [frame_mode, kbetween, frame_bound, kand, frame_bound],
+    );
+    g.production(opt_window_frame, [frame_mode, frame_bound]);
+    g.production(frame_mode, [krows]);
+    g.production(frame_mode, [krange]);
+    g.production(frame_mode, [korder_groups]);
+    g.production(frame_bound, [kunbounded, kpreceding]);
+    g.production(frame_bound, [kunbounded, kfollowing]);
+    g.production(frame_bound, [kcurrent, krow]);
+    g.production(frame_bound, [expr, kpreceding]);
+    g.production(frame_bound, [expr, kfollowing]);
     g.production(exists_expr, [kexists, lp, select_stmt, rp]);
 
     g.production(case_expr, [kcase, when_clauses, opt_else, kend]);
@@ -1699,6 +2527,129 @@ mod tests {
             "SELECT 1 SELECT 2;",
             "SELECT a AS;",
             "SELECT text;",
+        ];
+        for src in invalid {
+            let tree = parser.parse(src).expect("parse SQL");
+            assert!(
+                tree.root().has_error(),
+                "expected SQL syntax error for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+    }
+
+    #[test]
+    fn wave3_ansi_and_postgres_constructs_positive_and_negative() {
+        let language = ironoak::Language::from_grammar(tables()).expect("load SQL grammar");
+        let mut parser = ironoak::Parser::new(language);
+
+        let valid = [
+            // DDL: DROP, ALTER TABLE, POLICY, TRIGGER, PROCEDURE, PUBLICATION, COMMENT, VACUUM
+            "DROP INDEX CONCURRENTLY IF EXISTS idx_users_email CASCADE;",
+            "DROP VIEW IF EXISTS active_users;",
+            "DROP SEQUENCE IF EXISTS user_id_seq;",
+            "DROP TABLE IF EXISTS a, b, c CASCADE;",
+            "DROP TYPE IF EXISTS status;",
+            "DROP FUNCTION IF EXISTS public.handle_user(text) CASCADE;",
+            "DROP PUBLICATION IF EXISTS pub_all;",
+            "DROP POLICY IF EXISTS \"read own\" ON public.profiles;",
+            "CREATE POLICY \"allow read\" ON public.profiles AS PERMISSIVE FOR SELECT TO public USING (id = 1) WITH CHECK (true);",
+            "CREATE TRIGGER on_change AFTER INSERT OR UPDATE OF name ON public.users FOR EACH ROW WHEN (name IS NOT NULL) EXECUTE FUNCTION public.log_change();",
+            "CREATE OR REPLACE PROCEDURE app.refresh(day date) LANGUAGE plpgsql AS $$ BEGIN END; $$;",
+            "CALL app.refresh('2025-01-01');",
+            "ALTER INDEX IF EXISTS old_idx RENAME TO new_idx;",
+            "ALTER SEQUENCE IF EXISTS user_id_seq RESTART WITH 101;",
+            "ALTER FUNCTION public.handle_user() OWNER TO postgres;",
+            "ALTER PUBLICATION pub_all ADD TABLE public.users, public.orders;",
+            "ALTER TABLE IF EXISTS ONLY public.users ADD COLUMN IF NOT EXISTS config jsonb NOT NULL DEFAULT '{}', DROP CONSTRAINT IF EXISTS old_chk;",
+            "ALTER TABLE users ADD city varchar(100);",
+            "ALTER TABLE users ALTER COLUMN level SET NOT NULL;",
+            "ALTER TABLE users ALTER COLUMN level DROP NOT NULL;",
+            "ALTER TABLE users ALTER COLUMN value TYPE jsonb USING value::jsonb;",
+            "ALTER TABLE users ALTER COLUMN tag SET DEFAULT 'none';",
+            "ALTER TABLE users ALTER COLUMN tag DROP DEFAULT;",
+            "ALTER TABLE users ENABLE ROW LEVEL SECURITY;",
+            "ALTER TABLE users DISABLE ROW LEVEL SECURITY;",
+            "ALTER TABLE users OWNER TO app_role;",
+            "ALTER TABLE users REPLICA IDENTITY FULL;",
+            "ALTER TABLE users VALIDATE CONSTRAINT users_fk;",
+            "ALTER TABLE users ADD CONSTRAINT users_pkey PRIMARY KEY USING INDEX users_pkey;",
+            "ALTER TABLE users ADD CONSTRAINT users_fk FOREIGN KEY (org_id) REFERENCES orgs(id) ON DELETE CASCADE NOT VALID;",
+            "CREATE TABLE events (id int, created_at timestamptz) PARTITION BY RANGE (created_at);",
+            "CREATE TABLE events_2025 PARTITION OF events FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');",
+            "CREATE TABLE shards_0 PARTITION OF shards FOR VALUES WITH (modulus 2, remainder 0);",
+            "CREATE TEMP TABLE tmp_ids ON COMMIT DROP AS SELECT id FROM users;",
+            "CREATE INDEX idx_meta_engine ON instance ((metadata->>'engine'));",
+            "CREATE INDEX idx_bindings ON saved_query USING gin (bindings jsonb_path_ops);",
+            "CREATE INDEX idx_hist ON history (user_id, created_at DESC NULLS LAST);",
+            "COMMENT ON TABLE public.users IS 'Application users.';",
+            "COMMENT ON COLUMN public.users.email IS NULL;",
+            "VACUUM ANALYZE public.users, public.orders;",
+            "GRANT ALL ON FUNCTION public.handle_user() TO anon;",
+            "REVOKE EXECUTE ON FUNCTION public.handle_user() FROM public;",
+            "CREATE TABLE t (id uuid REFERENCES auth.users NOT NULL PRIMARY KEY, tags text[], status text NOT NULL CONSTRAINT t_status_chk CHECK (status IN ('a', 'b')));",
+            // DML & Query constructs
+            "WITH RECURSIVE src AS MATERIALIZED (SELECT 1 AS n) INSERT INTO nums (n) SELECT n FROM src ON CONFLICT (n) DO NOTHING RETURNING n;",
+            "WITH src AS NOT MATERIALIZED (SELECT id FROM old) UPDATE target AS t SET active = true FROM src WHERE t.id = src.id RETURNING t.id;",
+            "WITH src AS (SELECT id FROM old) DELETE FROM target AS t USING src WHERE t.id = src.id;",
+            "INSERT INTO items (name) OVERRIDING SYSTEM VALUE VALUES ('a') ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name WHERE items.active IS TRUE;",
+            "SELECT DISTINCT ON (a->>'id') a, b FROM t1, LATERAL jsonb_array_elements(t1.items) WITH ORDINALITY AS e(val, ord) CROSS JOIN t2 LEFT JOIN t3 USING (id) FULL OUTER JOIN t4 ON t3.id = t4.id;",
+            "SELECT * FROM jsonb_to_recordset(p) AS x(kind text, lvl text);",
+            "SELECT jsonb_agg(DISTINCT p ORDER BY p), sum(x) OVER (ORDER BY ord ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t;",
+            "SELECT ARRAY(SELECT id FROM t WHERE active IS NOT FALSE AND flag IS UNKNOWN);",
+            "SELECT SUBSTRING(s FROM '^[0-9]+' FOR 3), TRIM(TRAILING '/' FROM path) FROM t;",
+            "SELECT created_at AT TIME ZONE 'UTC', 'OFFLINE'::public.user_status FROM t WHERE (a, b) IN (SELECT x, y FROM u);",
+            // JSON / Regex / Predicate operators
+            "SELECT (payload->'a'->>'b')::boolean, payload#>'{x,y}', payload#>>'{x,y}', payload#-'{x,y}' FROM t WHERE payload ? 'k' AND payload ?| '{a,b}' AND payload ?& '{a,b}' AND payload @> '{}' AND '{}' <@ payload;",
+            "SELECT id FROM t WHERE name ~ '^[a-z]+$' AND name ~* 'foo' AND name !~ 'bar' AND name !~* 'baz' AND name ILIKE '%x%' AND name NOT LIKE 'tmp%' AND score NOT BETWEEN 1 AND 5;",
+            "SELECT release, key, database, identity FROM release;",
+            // Valid ANSI/PG column-level named constraint without preceding comma.
+            "CREATE TABLE t (a int\nCONSTRAINT c CHECK (a > 0));",
+        ];
+        for src in valid {
+            let tree = parser.parse(src).expect("parse SQL");
+            assert!(
+                !tree.root().has_error(),
+                "expected clean SQL parse for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+
+        // Verify JSON arrow binds tighter than `-` / `||` and comparison operators.
+        let prec_sql = "SELECT payload->'a' - 'b' || 'c' FROM t WHERE payload->>'x' = 'y' AND 1 + ~(~2 * 3) > 0;";
+        let tree = parser.parse(prec_sql).expect("parse SQL precedence");
+        assert!(!tree.root().has_error(), "{}", tree.sexp());
+        let json_spans: Vec<_> = tree
+            .query_kind("json_access_expression")
+            .map(|n| std::str::from_utf8(n.text()).unwrap())
+            .collect();
+        assert!(
+            json_spans.contains(&"payload->'a'") && json_spans.contains(&"payload->>'x'"),
+            "unexpected json_access_expression spans: {json_spans:?}"
+        );
+
+        let invalid = [
+            "CREATE TABLE t (a int b int);",
+            "CREATE TABLE t (a int, CONSTRAINT c);",
+            "DROP INDEX;",
+            "DROP POLICY ON t;",
+            "CREATE POLICY p ON t FOR;",
+            "CREATE TRIGGER tr BEFORE ON t EXECUTE FUNCTION f();",
+            "ALTER TABLE t ADD CONSTRAINT c PRIMARY KEY USING;",
+            "ALTER TABLE t REPLICA IDENTITY;",
+            "COMMENT ON TABLE t 'missing is';",
+            "SELECT a-> FROM t;",
+            "SELECT a ? ? b FROM t;",
+            "SELECT a ~ FROM t;",
+            "SELECT a FROM t WHERE a IS;",
+            "SELECT DISTINCT ON () a FROM t;",
+            "SELECT x FROM t OVER (ROWS BETWEEN);",
+            "SELECT SUBSTRING(s FROM) FROM t;",
+            "SELECT TRIM(LEADING FROM) FROM t;",
+            "SELECT (a, b) IN FROM t;",
+            "SELECT a AT TIME ZONE FROM t;",
+            "ALTER TABLE t DROP CONSTRAINT;",
+            "CREATE TABLE p PARTITION OF parent FOR VALUES;",
         ];
         for src in invalid {
             let tree = parser.parse(src).expect("parse SQL");
