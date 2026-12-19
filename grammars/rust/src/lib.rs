@@ -186,7 +186,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         "string",
         Regex::choice([
             quoted(b'"', true, 256, true),
-            Regex::sequence([Regex::byte(b'c'), quoted(b'"', true, 256, true)]),
+            Regex::sequence([Regex::byte(b'c'), c_string_quoted()]),
             Regex::sequence([raw_string.clone(), raw_suffix.clone()]),
             Regex::sequence([raw_c_string, raw_suffix.clone()]),
         ]),
@@ -576,10 +576,12 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     let macro_transcriber_repetition = g.nonterminal("macro_transcriber_repetition", true);
 
     // Contextual keywords (`default`, `union`, `raw`) are also valid identifiers everywhere.
-    g.production(ident, [identifier]);
-    g.production(ident, [default_kw]);
-    g.production(ident, [union_kw]);
-    g.production(ident, [raw_kw]);
+    let ident_rules = [
+        (g.production_id(ident, [identifier]), identifier),
+        (g.production_id(ident, [default_kw]), default_kw),
+        (g.production_id(ident, [union_kw]), union_kw),
+        (g.production_id(ident, [raw_kw]), raw_kw),
+    ];
     // Rust 2024 `gen` is a valid identifier in member/fn/field/qualified-path positions
     // while keeping bare `gen { ... }` unambiguous as `gen_block_expression`.
     let member_ident = g.nonterminal("member_ident", false);
@@ -1467,7 +1469,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     );
     g.production(path, [ident]);
     g.production(path, [path_sep, member_ident]);
-    g.production(crate_identifier, [crate_kw]);
+    let p_crate_ident = g.production_id(crate_identifier, [crate_kw]);
     g.production(path, [crate_identifier]);
     g.production(path, [super_kw]);
     g.production(path, [self_kw]);
@@ -1574,6 +1576,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(attributed_stmt, [statement_attributes, union_item]);
     g.production(attributed_stmt, [statement_attributes, enum_item]);
     g.production(attributed_stmt, [statement_attributes, trait_item]);
+    g.production(attributed_stmt, [statement_attributes, extern_block_item]);
     g.production(attributed_stmt, [statement_attributes, impl_item]);
     g.production(attributed_stmt, [statement_attributes, use_item]);
     g.production(attributed_stmt, [statement_attributes, alias_item]);
@@ -1816,10 +1819,12 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     let condition_top = g.nonterminal("condition_top", false);
     let let_tail = g.nonterminal("let_tail", false);
     g.production(let_tail, [let_kw, let_pattern, eq, condition_expr]);
+    g.production(let_tail, [let_kw, let_pattern, eq, block]);
     g.production(
         let_tail,
         [let_kw, let_pattern, eq, condition_and, andand, let_tail],
     );
+    g.production(let_tail, [let_kw, let_pattern, eq, block, andand, let_tail]);
     g.production(condition_top, [condition_expr]);
     g.production(condition_top, [condition_and, andand, let_tail]);
     g.production(condition_top, [let_tail]);
@@ -1947,14 +1952,14 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             g.production(prefix_range_node, [range, block]);
         }
         let mut range_from_reduces = vec![p_full_range];
-        for endpoint in [add, additive_tail] {
+        for endpoint in [bitor, bitor_tail] {
             g.production(prefix_range_node, [range, endpoint]);
             range_from_reduces.push(g.production_id(comparison, [endpoint, range]));
             if expression == expr {
                 g.production(comparison, [endpoint, range, block]);
                 g.production(comparison, [endpoint, inclusive_range, block]);
             }
-            for end in [add, additive_tail] {
+            for end in [bitor, bitor_tail] {
                 g.production(comparison, [endpoint, range, end]);
                 g.production(comparison, [endpoint, inclusive_range, end]);
             }
@@ -2366,10 +2371,10 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         g.production(s_comparable_tail, [s_bit_or_tail]);
         g.production(s_compare, [full_range]);
         g.production(s_compare, [s_prefix_range]);
-        g.production(s_prefix_range, [range, additive]);
-        g.production(s_prefix_range, [range, add_tail]);
+        g.production(s_prefix_range, [range, bit_or]);
+        g.production(s_prefix_range, [range, bit_or_tail]);
         g.production(s_prefix_range, [range, block]);
-        for endpoint in [s_add, s_add_tail] {
+        for endpoint in [s_bit_or, s_bit_or_tail] {
             let p_s_range_from = g.production_id(s_compare, [endpoint, range]);
             all_range_from_reduces.push(p_s_range_from);
             for &shift_rule in &expr_andand_shifts {
@@ -2377,7 +2382,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             }
             g.production(s_compare, [endpoint, range, block]);
             g.production(s_compare, [endpoint, inclusive_range, block]);
-            for end in [additive, add_tail] {
+            for end in [bit_or, bit_or_tail] {
                 g.production(s_compare, [endpoint, range, end]);
                 g.production(s_compare, [endpoint, inclusive_range, end]);
             }
@@ -2711,6 +2716,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     // as a metavariable name; transcriber substitutions also allow `$crate`.
     let macro_meta_ident = g.nonterminal("macro_meta_ident", false);
     g.production(macro_meta_ident, [ident]);
+    let mut macro_meta_ident_rules = ident_rules.to_vec();
     for tok in kw.iter().copied().chain([
         ref_kw,
         dyn_kw,
@@ -2722,7 +2728,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         gen_kw,
         yield_kw,
     ]) {
-        g.production(macro_meta_ident, [tok]);
+        macro_meta_ident_rules.push((g.production_id(macro_meta_ident, [tok]), tok));
     }
     g.production(macro_metavariable, [dollar, macro_meta_ident, colon, ident]);
     g.production(macro_transcriber_tokens, []);
@@ -2735,15 +2741,16 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(macro_transcriber_token, [macro_transcriber_repetition]);
     g.production(macro_substitution, [dollar, macro_meta_ident]);
     g.production(macro_substitution, [dollar, crate_identifier]);
+    let mut macro_trans_rep_rules = Vec::new();
     for repeat in [star, plus, question] {
         g.production(
             macro_matcher_repetition,
             [dollar, lp, macro_matcher_nonempty, rp, repeat],
         );
-        g.production(
+        macro_trans_rep_rules.push(g.production_id(
             macro_transcriber_repetition,
             [dollar, lp, macro_transcriber_tokens, rp, repeat],
-        );
+        ));
     }
     for repeat in [star, plus, question] {
         for separator in [
@@ -2753,16 +2760,28 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
                 macro_matcher_repetition,
                 [dollar, lp, macro_matcher_nonempty, rp, separator, repeat],
             );
-            g.production(
+            macro_trans_rep_rules.push(g.production_id(
                 macro_transcriber_repetition,
                 [dollar, lp, macro_transcriber_tokens, rp, separator, repeat],
-            );
+            ));
         }
     }
     for token in tokens.iter().chain(&kw).copied() {
         if ![lb, rb, lp, rp, ls, rs, dollar].contains(&token) {
             g.production(macro_matcher_token, [token]);
             g.production(macro_transcriber_token, [token]);
+        } else if token == dollar {
+            // Rust Reference `MacroTranscriber` permits a lone `$` token
+            // (e.g. forwarding `$` into a nested `macro_rules!` helper).
+            // Prefer shifting `$ident`, `$crate`, and `$(...)` over reducing a bare `$`.
+            let p_bare_dollar = g.production_id(macro_transcriber_token, [token]);
+            for &(shift_rule, tok) in &macro_meta_ident_rules {
+                g.commit_shift(p_bare_dollar, shift_rule, tok);
+            }
+            g.commit_shift(p_bare_dollar, p_crate_ident, crate_kw);
+            for &shift_rule in &macro_trans_rep_rules {
+                g.commit_shift(p_bare_dollar, shift_rule, lp);
+            }
         }
     }
     g.production(args, [lp, rp]);
@@ -3052,7 +3071,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     );
     g.production(block_left_compare, [block_left_comparable]);
     g.production(block_left_compare, [block_left_comparable_tail]);
-    for start in [block, block_left_add, block_left_add_tail] {
+    for start in [block, block_left_bit_or, block_left_bit_or_tail] {
         let p_range = g.production_id(block_left_compare, [start, range]);
         all_range_from_reduces.push(p_range);
         for &shift_rule in &expr_andand_shifts {
@@ -3060,7 +3079,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         }
         g.production(block_left_compare, [start, range, block]);
         g.production(block_left_compare, [start, inclusive_range, block]);
-        for end in [additive, add_tail] {
+        for end in [bit_or, bit_or_tail] {
             g.production(block_left_compare, [start, range, end]);
             g.production(block_left_compare, [start, inclusive_range, end]);
         }
@@ -3223,9 +3242,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         comparable_tail,
         [comparable_tail, gt, gt, block_left_bit_or_tail],
     );
-    for end in [block_left_add, block_left_add_tail] {
+    for end in [block_left_bit_or, block_left_bit_or_tail] {
         g.production(prefix_range, [range, end]);
-        for start in [additive, add_tail] {
+        for start in [bit_or, bit_or_tail] {
             g.production(compare, [start, range, end]);
             g.production(compare, [start, inclusive_range, end]);
         }
@@ -3382,9 +3401,9 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         statement_comparable_tail,
         [statement_comparable_tail, gt, gt, block_left_bit_or_tail],
     );
-    for end in [block_left_add, block_left_add_tail] {
+    for end in [block_left_bit_or, block_left_bit_or_tail] {
         g.production(statement_prefix_range, [range, end]);
-        for start in [statement_add, statement_add_tail] {
+        for start in [statement_bit_or, statement_bit_or_tail] {
             g.production(statement_compare, [start, range, end]);
             g.production(statement_compare, [start, inclusive_range, end]);
         }
@@ -3594,15 +3613,18 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(variant, [ident, tuple_fields, eq, expr]);
     g.production(variant, [ident, lb, fields, rb]);
     g.production(variant, [ident, lb, fields, rb, eq, expr]);
-    for prefix in [
+    for (idx, prefix) in [
         vec![visibility, trait_kw],
         vec![unsafe_kw, trait_kw],
         vec![pub_visibility, unsafe_kw, trait_kw],
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut t1 = prefix.clone();
         t1.extend([ident, opt_generics, opt_where, lb, trait_members, rb]);
         g.production(trait_item, t1);
-        let mut t2 = prefix;
+        let mut t2 = prefix.clone();
         t2.extend([
             ident,
             opt_generics,
@@ -3614,6 +3636,13 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             rb,
         ]);
         g.production(trait_item, t2);
+        // RFC 1733 / nightly `trait_alias`: `trait Alias<T> = Bounds where ...;`
+        // Trait aliases cannot be `unsafe`.
+        if idx == 0 {
+            let mut t_alias = prefix;
+            t_alias.extend([ident, opt_generics, eq, bounds, opt_where, semi]);
+            g.production(trait_item, t_alias);
+        }
     }
     g.production(trait_members, []);
     g.production(trait_members, [trait_members, trait_member]);
@@ -4141,6 +4170,15 @@ fn quoted(quote: u8, repeat: bool, limit: u16, multiline: bool) -> Regex {
     let raw_crlf = Regex::sequence([Regex::byte(b'\r'), Regex::byte(b'\n')]);
     let unit = if multiline {
         Regex::choice([escape, raw_crlf, raw])
+    } else if quote == b'\'' && limit == 256 {
+        let ascii_raw = Regex::Bytes(vec![
+            (1, b'\n' - 1),
+            (b'\n' + 1, b'\r' - 1),
+            (b'\r' + 1, b'\'' - 1),
+            (b'\'' + 1, b'\\' - 1),
+            (b'\\' + 1, 127),
+        ]);
+        Regex::choice([escape, ascii_raw, raw_utf8_char()])
     } else {
         Regex::choice([escape, raw])
     };
@@ -4148,6 +4186,83 @@ fn quoted(quote: u8, repeat: bool, limit: u16, multiline: bool) -> Regex {
         Regex::byte(quote),
         if repeat { unit.zero_or_more() } else { unit },
         Regex::byte(quote),
+    ])
+}
+
+/// Matches a single non-ASCII valid UTF-8 Unicode scalar value (U+0080..=U+10FFFF),
+/// excluding surrogates (U+D800..=U+DFFF) and overlong encodings.
+fn raw_utf8_char() -> Regex {
+    let cont = Regex::range(0x80, 0xBF);
+    let two_byte = Regex::sequence([Regex::range(0xC2, 0xDF), cont.clone()]);
+    let three_byte = Regex::choice([
+        Regex::sequence([Regex::byte(0xE0), Regex::range(0xA0, 0xBF), cont.clone()]),
+        Regex::sequence([Regex::range(0xE1, 0xEC), cont.clone(), cont.clone()]),
+        Regex::sequence([Regex::byte(0xED), Regex::range(0x80, 0x9F), cont.clone()]),
+        Regex::sequence([Regex::range(0xEE, 0xEF), cont.clone(), cont.clone()]),
+    ]);
+    let four_byte = Regex::choice([
+        Regex::sequence([
+            Regex::byte(0xF0),
+            Regex::range(0x90, 0xBF),
+            cont.clone(),
+            cont.clone(),
+        ]),
+        Regex::sequence([
+            Regex::range(0xF1, 0xF3),
+            cont.clone(),
+            cont.clone(),
+            cont.clone(),
+        ]),
+        Regex::sequence([
+            Regex::byte(0xF4),
+            Regex::range(0x80, 0x8F),
+            cont.clone(),
+            cont,
+        ]),
+    ]);
+    Regex::choice([two_byte, three_byte, four_byte])
+}
+
+/// Matches the double-quoted body of a Rust C-string literal (`c"..."`).
+/// Per the Rust Reference (Edition 2021+), `\xNN` allows any non-zero byte
+/// (`0x01..=0xFF`), while `\0` and `\x00` are rejected.
+fn c_string_quoted() -> Regex {
+    let simple_escape = Regex::sequence([Regex::byte(b'\\'), Regex::bytes(b"\\\"'nrt")]);
+    let hex_digit = Regex::choice([
+        Regex::range(b'0', b'9'),
+        Regex::range(b'a', b'f'),
+        Regex::range(b'A', b'F'),
+    ]);
+    let nonzero_hex_digit = Regex::choice([
+        Regex::range(b'1', b'9'),
+        Regex::range(b'a', b'f'),
+        Regex::range(b'A', b'F'),
+    ]);
+    let hex_escape = Regex::choice([
+        Regex::sequence([Regex::literal("\\x0"), nonzero_hex_digit.clone()]),
+        Regex::sequence([Regex::literal("\\x"), nonzero_hex_digit, hex_digit.clone()]),
+    ]);
+    let unicode_escape = Regex::sequence([
+        Regex::literal("\\u{"),
+        Regex::choice([hex_digit, Regex::byte(b'_')]).one_or_more(),
+        Regex::byte(b'}'),
+    ]);
+    let continuation = Regex::choice([
+        Regex::sequence([Regex::byte(b'\\'), Regex::byte(b'\n')]),
+        Regex::sequence([Regex::byte(b'\\'), Regex::byte(b'\r'), Regex::byte(b'\n')]),
+    ]);
+    let escape = Regex::choice([simple_escape, hex_escape, unicode_escape, continuation]);
+    let raw = Regex::Bytes(vec![
+        (1, b'\r' - 1),
+        (b'\r' + 1, b'"' - 1),
+        (b'"' + 1, b'\\' - 1),
+        (b'\\' + 1, 255),
+    ]);
+    let raw_crlf = Regex::sequence([Regex::byte(b'\r'), Regex::byte(b'\n')]);
+    Regex::sequence([
+        Regex::byte(b'"'),
+        Regex::choice([escape, raw_crlf, raw]).zero_or_more(),
+        Regex::byte(b'"'),
     ])
 }
 
@@ -4451,6 +4566,45 @@ mod tests {
                 Some((&b"single_quote"[..], 1))
             } else {
                 None
+            };
+            assert_eq!(try_lex_first(source.as_bytes()), wanted, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn utf8_char_and_cstring_hex_escape_lexing() {
+        for source in ["'a'", "'é'", "'’'", "'中'", "'🦆'", "'\\n'", "'\\u{1F986}'"] {
+            assert_eq!(
+                lex_first(source.as_bytes()),
+                (&b"character"[..], source.len()),
+                "{source:?}"
+            );
+        }
+        // Invalid UTF-8 sequences must not lex as a `character` token.
+        for raw in [
+            &b"'\x80'"[..],
+            &b"'\xC0\xAF'"[..],
+            &b"'\xED\xA0\x80'"[..],
+            &b"'\xF4\x90\x80\x80'"[..],
+        ] {
+            assert_eq!(
+                try_lex_first(raw),
+                Some((&b"single_quote"[..], 1)),
+                "{raw:?}"
+            );
+        }
+        // Multi-char literal `'ab'` lexes `'ab` as a lifetime token, never a `character`.
+        assert_eq!(
+            try_lex_first(b"'ab'"),
+            Some((&b"lifetime"[..], 3)),
+            "multi-char literal must not lex as character"
+        );
+        for value in 0..=255u8 {
+            let source = format!("c\"\\x{value:02x}\"");
+            let wanted = if value == 0 {
+                Some((&b"identifier"[..], 1))
+            } else {
+                Some((&b"string"[..], source.len()))
             };
             assert_eq!(try_lex_first(source.as_bytes()), wanted, "{source:?}");
         }

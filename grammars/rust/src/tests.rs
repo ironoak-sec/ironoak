@@ -361,3 +361,119 @@ fn rfc1506_numeric_struct_pattern_and_expression_fields() {
         assert_invalid(source);
     }
 }
+
+#[test]
+fn utf8_char_and_cstring_hex_escape_literals() {
+    let positive = [
+        "fn f() { let _ = ('a', 'é', '’', '中', '🦆'); }",
+        "fn f() { let _ = ['\\'', '\\n', '\\x7f', '\\u{1F986}']; }",
+        "fn f() { let _ = c\"hello\\x01\\x7f\\x80\\xff\\xFF\"; }",
+        "fn f() { let _ = c\"line1\\nline2\\t\\u{41}\"; }",
+        "fn f() { let _ = c\"\\\\\\\"\"; }",
+    ];
+    for source in positive {
+        assert_valid(source);
+    }
+
+    let char_tree = parse("fn f() { let _ = ('’', '🦆'); }");
+    assert_node(&char_tree, "character", "'’'");
+    assert_node(&char_tree, "character", "'🦆'");
+
+    let cstr_tree = parse("fn f() { let _ = c\"a\\xffb\"; }");
+    assert_node(&cstr_tree, "string", "c\"a\\xffb\"");
+
+    let negative = [
+        "fn bad() { let _ = ''; }",
+        "fn bad() { let _ = 'ab'; }",
+        "fn bad() { let _ = 'éa'; }",
+        "fn bad() { let _ = c\"\\x00\"; }",
+        "fn bad() { let _ = c\"\\0\"; }",
+        "fn bad() { let _ = c\"\\x0\"; }",
+        "fn bad() { let _ = c\"\\xGG\"; }",
+    ];
+    for source in negative {
+        assert_invalid(source);
+    }
+}
+
+#[test]
+fn range_bitwise_and_shift_precedence() {
+    let positive = [
+        "fn f(n: usize) { let _ = 0..1usize << n; }",
+        "fn f(a: usize, b: usize) { let _ = a | b..a & b; }",
+        "fn f(a: usize, b: usize) { let _ = a ^ 1..=b << 2; }",
+        "fn f(n: usize) { let _ = ..1usize << n; }",
+        "fn f(n: usize) { let _ = 1usize << n..; }",
+        "fn f(n: usize) { for i in 0..1usize << n { let _ = i; } }",
+        "fn f() { let _ = { 1 } << 2..{ 3 }; }",
+        "fn f() { let _ = 1 << 2..{ 3 } | 4; }",
+    ];
+    for source in positive {
+        assert_valid(source);
+    }
+
+    // Precedence: `<<` and `|`/`&` must bind tighter than `..`.
+    let shift_tree = parse("fn f(n: usize) { let _ = 0..1usize << n; }");
+    assert_node(&shift_tree, "shift_expression", "1usize << n");
+    assert_node(&shift_tree, "comparison_expression", "0..1usize << n");
+
+    let bit_tree = parse("fn f(a: usize, b: usize) { let _ = a | b..a & b; }");
+    assert_node(&bit_tree, "bitwise_or_expression", "a | b");
+    assert_node(&bit_tree, "bitwise_and_expression", "a & b");
+    assert_node(&bit_tree, "comparison_expression", "a | b..a & b");
+
+    let negative = [
+        "fn bad() { let _ = 0.. < 1; }",
+        "fn bad() { let _ = 0.. == 1; }",
+        "fn bad() { let _ = .. < 1; }",
+        "fn bad() { let _ = 0..1 << ; }",
+        "fn bad() { let _ = 0..a | ; }",
+    ];
+    for source in negative {
+        assert_invalid(source);
+    }
+}
+
+#[test]
+fn attributed_extern_stmt_block_let_scrutinee_macro_dollar_and_trait_alias() {
+    let positive = [
+        "fn f() { #[attr] extern \"C\" { fn g(x: i32) -> i32; } }",
+        "fn f() { #[a] unsafe extern \"SQL\" { #[b] fn h(); } }",
+        "fn f() { while let Some(v) = { Some(1) } { let _ = v; break; } }",
+        "fn f() { if let Some(v) = { Some(1) } { let _ = v; } }",
+        "fn f() { if let Some(v) = { Some(1) } && let Some(w) = { Some(2) } { let _ = (v, w); } }",
+        "macro_rules! m { ($($body:tt)*) => { macro_rules! inner { $($body)* } inner!($); }; }",
+        "macro_rules! m { ($x:ident) => { $x + $ }; }",
+        "macro_rules! m { ($crate_id:ident) => { $crate::f($crate_id, $); }; }",
+        "pub trait NonAggregate = ValidGrouping<()> where <Self as ValidGrouping<()>>::IsAggregate: MixedAggregates<No, Output = No>;",
+        "trait Alias<T> = Clone + Send;",
+    ];
+    for source in positive {
+        assert_valid(source);
+    }
+
+    // Macro substitution longest-match: `$x` must be `macro_substitution`, not bare `$`.
+    let macro_tree = parse("macro_rules! m { ($x:ident) => { $x + $ + $crate::f() + $($x)* }; }");
+    assert!(!macro_tree.root().has_error());
+    assert_node(&macro_tree, "macro_substitution", "$x");
+    assert_node(&macro_tree, "macro_substitution", "$crate");
+    assert_node(&macro_tree, "macro_transcriber_repetition", "$($x)*");
+
+    // Ensure `$fn` (keyword metavariable) stays a `macro_substitution`.
+    let kw_tree = parse("macro_rules! m { ($fn:tt) => { $fn $ }; }");
+    assert_node(&kw_tree, "macro_substitution", "$fn");
+
+    let negative = [
+        "fn bad() { #[attr] extern \"C\"; }",
+        "fn bad() { while let Some(x) = {} }",
+        "fn bad() { if let Some(x) = { 1 } }",
+        "macro_rules! bad { ($) => {}; }",
+        "macro_rules! bad { ($:ident) => {}; }",
+        "unsafe trait Bad = Clone;",
+        "trait Bad = Clone {};",
+        "trait Bad = ;",
+    ];
+    for source in negative {
+        assert_invalid(source);
+    }
+}
