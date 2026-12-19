@@ -1051,6 +1051,10 @@ fn build() -> OwnedGrammar {
     b.production(base_comma_items, [comma, base_ty]);
     b.production(base_comma_items, [base_comma_items, comma, base_ty]);
     let pp_base_comma_items = pp_opt_group(&mut b, "pp_base_comma_items", base_comma_items);
+    let base_ty_comma = nt_u(&mut b, "base_ty_comma");
+    b.production(base_ty_comma, [base_ty, comma]);
+    b.production(base_ty_comma, [base_ty_comma, base_ty, comma]);
+    let pp_base_prefix_items = pp_group(&mut b, "pp_base_prefix_items", base_ty_comma);
     let base_colon_items = nt_u(&mut b, "base_colon_items");
     b.production(base_colon_items, [colon, base_items]);
     let pp_base_colon_items = pp_opt_group(&mut b, "pp_base_colon_items", base_colon_items);
@@ -1058,7 +1062,12 @@ fn build() -> OwnedGrammar {
     b.production(bases, [colon, base_items]);
     b.production(bases, [pp_base_colon_items]);
     b.production(base_items, [base_ty]);
+    b.production(base_items, [pp_base_prefix_items, base_ty]);
     b.production(base_items, [base_items, comma, base_ty]);
+    b.production(
+        base_items,
+        [base_items, comma, pp_base_prefix_items, base_ty],
+    );
     b.production(base_items, [base_items, pp_base_comma_items]);
     b.production(base_ty, [name]);
     b.production(base_ty, [name, lt, base_args, gt]);
@@ -1587,8 +1596,10 @@ fn build() -> OwnedGrammar {
     b.production(field, [mods, member_ty, id, assign, pp_expr_semi]);
     b.production(vars, [var_decl]);
     b.production(vars, [vars, comma, var_decl]);
+    let pp_expr = pp_group(&mut b, "pp_expr", expr);
     b.production(var_decl, [id]);
     b.production(var_decl, [id, assign, expr]);
+    b.production(var_decl, [id, assign, pp_expr]);
     b.production(var_decl, [k_double, assign, expr]);
     b.production(var_decl, [id, assign, k_ref, expr]);
     b.production(var_decl, [id, assign, initializer]);
@@ -1697,7 +1708,19 @@ fn build() -> OwnedGrammar {
     b.production(scoped_qual_ty, [scoped_qual_ty, rank_spec]);
     b.production(scoped_qual_ty, [scoped_qual_ty, q_rank_spec]);
     b.production(scoped_qual_ty, [scoped_qual_ty, question]);
+    let pp_postfix_dot_tail_semi = nt_u(&mut b, "pp_postfix_dot_tail_semi");
     b.production(local, [non_tuple_ty, vars, semi]);
+    b.production(local, [non_tuple_ty, id, assign, pp_expr_semi]);
+    b.production(
+        local,
+        [
+            non_tuple_ty,
+            id,
+            assign,
+            expr_postfix,
+            pp_postfix_dot_tail_semi,
+        ],
+    );
     b.production(local, [non_tuple_ty, scoped_qual_ty, vars, semi]);
     b.production(local, [top_mods_ne, ty, vars, semi]);
     b.production(local, [k_scoped, ty, vars, semi]);
@@ -1708,6 +1731,11 @@ fn build() -> OwnedGrammar {
 
     b.production(ret, [k_return, semi]);
     b.production(ret, [k_return, expr, semi]);
+    b.production(ret, [k_return, pp_expr_semi]);
+    b.production(
+        ret,
+        [k_return, null_coalesce, question, expr, colon, pp_expr_semi],
+    );
     b.production(ret, [k_return, k_ref, expr, semi]);
     b.production(throw_stmt, [k_throw, semi]);
     b.production(throw_stmt, [k_throw, expr, semi]);
@@ -1776,9 +1804,20 @@ fn build() -> OwnedGrammar {
         pp_switch_sections,
         [pp_ss_head, pp_else, switch_sections_ne, pp_endif],
     );
+    b.production(switch_sections_ne, [pp_switch_sections]);
+    b.production(switch_sections_ne, [switch_sections_ne, pp_switch_sections]);
     b.production(switch_sections, []);
     b.production(switch_sections, [switch_sections, switch_section]);
-    b.production(switch_sections, [switch_sections, pp_switch_sections]);
+    let p_switch_sections_pp =
+        b.production_id(switch_sections, [switch_sections, pp_switch_sections]);
+    let p_switch_sections_pp_stmt = b.production_id(
+        switch_sections,
+        [switch_sections, pp_switch_sections, simple_stmt],
+    );
+    let p_switch_sections_pp_stmts = b.production_id(
+        switch_sections,
+        [switch_sections, pp_switch_sections, simple_stmt, stmts_ne],
+    );
     for p_ss in [
         p_pp_ss_empty,
         p_pp_ss_items,
@@ -1787,6 +1826,8 @@ fn build() -> OwnedGrammar {
     ] {
         b.allow_conflict(p_switch_empty, p_ss, pp_if);
         b.allow_conflict(p_switch_stmts, p_ss, pp_if);
+        b.allow_conflict(p_switch_sections_pp_stmt, p_ss, pp_if);
+        b.allow_conflict(p_switch_sections_pp_stmts, p_ss, pp_if);
     }
     b.production(
         simple_stmt,
@@ -1794,8 +1835,10 @@ fn build() -> OwnedGrammar {
     );
 
     // Dangling-else + compound header statements.
+    let pp_log_and_prefixes = nt_u(&mut b, "pp_logical_and_prefixes");
     let if_header = nt_u(&mut b, "if_header");
     b.production(if_header, [k_if, lp, condition, rp]);
+    b.production(if_header, [k_if, lp, pp_log_and_prefixes, condition, rp]);
     let pp_if_header = pp_hdr_group(&mut b, "pp_if_header", if_header);
     let pp_else_if_item = nt_u(&mut b, "pp_else_if_item");
     b.production(pp_else_if_item, [k_else, if_header, closed_stmt]);
@@ -1821,10 +1864,36 @@ fn build() -> OwnedGrammar {
     let p_pp_ei_chain_one = b.production_id(pp_else_if_chain, [pp_else_if_group]);
     let p_pp_ei_chain_more =
         b.production_id(pp_else_if_chain, [pp_else_if_chain, pp_else_if_group]);
+    let pp_else_closed_item = nt_u(&mut b, "pp_else_closed_item");
+    b.production(pp_else_closed_item, [k_else, simple_stmt]);
+    let pp_else_grp_head = nt_u(&mut b, "pp_else_group_head");
+    let p_pp_eg_items = b.production_id(pp_else_grp_head, [pp_if, pp_else_closed_item]);
+    b.production(
+        pp_else_grp_head,
+        [pp_else_grp_head, pp_elif, pp_else_closed_item],
+    );
+    let pp_else_group = nt_u(&mut b, "pp_else_group");
+    b.production(pp_else_group, [pp_else_grp_head, pp_endif]);
+    b.production(
+        pp_else_group,
+        [pp_else_grp_head, pp_else, pp_else_closed_item, pp_endif],
+    );
 
     b.production(
         closed_if,
         [k_if, lp, condition, rp, closed_stmt, k_else, closed_stmt],
+    );
+    b.production(
+        closed_if,
+        [k_if, lp, condition, rp, pp_stmts, k_else, closed_stmt],
+    );
+    b.production(
+        closed_if,
+        [k_if, lp, condition, rp, closed_stmt, k_else, pp_stmts],
+    );
+    b.production(
+        closed_if,
+        [k_if, lp, condition, rp, pp_stmts, k_else, pp_stmts],
     );
     b.production(
         closed_if,
@@ -1840,7 +1909,39 @@ fn build() -> OwnedGrammar {
         ],
     );
     b.production(closed_if, [pp_if_header, closed_stmt, k_else, closed_stmt]);
+    let p_open_if_pp_land = b.production_id(
+        open_if,
+        [k_if, lp, pp_log_and_prefixes, condition, rp, stmt],
+    );
+    b.production(
+        closed_if,
+        [
+            k_if,
+            lp,
+            pp_log_and_prefixes,
+            condition,
+            rp,
+            closed_stmt,
+            k_else,
+            closed_stmt,
+        ],
+    );
+    b.production(
+        open_if,
+        [
+            k_if,
+            lp,
+            pp_log_and_prefixes,
+            condition,
+            rp,
+            closed_stmt,
+            k_else,
+            open_stmt,
+        ],
+    );
+    let _ = p_open_if_pp_land;
     b.production(open_if, [k_if, lp, condition, rp, stmt]);
+    b.production(open_if, [k_if, lp, condition, rp, pp_stmts]);
     b.production(open_if, [pp_if_header, stmt]);
     let p_open_if_ei = b.production_id(
         open_if,
@@ -1848,7 +1949,27 @@ fn build() -> OwnedGrammar {
     );
     b.production(
         open_if,
+        [k_if, lp, condition, rp, closed_stmt, pp_else_group],
+    );
+    b.production(
+        open_if,
+        [
+            k_if,
+            lp,
+            condition,
+            rp,
+            closed_stmt,
+            pp_else_if_chain,
+            pp_else_group,
+        ],
+    );
+    b.production(
+        open_if,
         [k_if, lp, condition, rp, closed_stmt, k_else, open_stmt],
+    );
+    b.production(
+        open_if,
+        [k_if, lp, condition, rp, pp_stmts, k_else, open_stmt],
     );
     b.production(
         open_if,
@@ -1864,7 +1985,7 @@ fn build() -> OwnedGrammar {
         ],
     );
     b.production(open_if, [pp_if_header, closed_stmt, k_else, open_stmt]);
-    for p_ei in [p_pp_ei_empty, p_pp_ei_items] {
+    for p_ei in [p_pp_ei_empty, p_pp_ei_items, p_pp_eg_items] {
         b.allow_conflict(p_stmt_closed, p_ei, pp_if);
         b.allow_conflict(p_open_if_ei, p_ei, pp_if);
     }
@@ -2237,6 +2358,12 @@ fn build() -> OwnedGrammar {
     // Conditional (ternary) & null coalescing.
     b.production(conditional, [null_coalesce]);
     b.production(conditional, [null_coalesce, question, expr, colon, expr]);
+    b.production(conditional, [null_coalesce, question, expr, colon, pp_expr]);
+    b.production(conditional, [null_coalesce, question, pp_expr, colon, expr]);
+    b.production(
+        conditional,
+        [null_coalesce, question, pp_expr, colon, pp_expr],
+    );
     b.production(
         conditional,
         [
@@ -2260,12 +2387,93 @@ fn build() -> OwnedGrammar {
     );
     b.production(null_coalesce, [logical_or, question_question, coll_expr]);
 
-    b.production(logical_or, [logical_and]);
-    b.production(logical_or, [logical_or, log_or, logical_and]);
-    b.production(logical_and, [bitwise_or]);
-    b.production(logical_and, [logical_and, log_and, bitwise_or]);
-    b.production(bitwise_or, [bitwise_xor]);
-    b.production(bitwise_or, [bitwise_or, bit_or, bitwise_xor]);
+    let log_or_tail = nt_u(&mut b, "logical_or_tail");
+    b.production(log_or_tail, [log_or, logical_and]);
+    b.production(log_or_tail, [log_or_tail, log_or, logical_and]);
+    let pp_lor_tail_head = nt_u(&mut b, "pp_logical_or_tail_head");
+    let p_pp_lor_tail = b.production_id(pp_lor_tail_head, [pp_if, log_or_tail]);
+    b.production(pp_lor_tail_head, [pp_lor_tail_head, pp_elif, log_or_tail]);
+    let pp_log_or_tail = nt_u(&mut b, "pp_logical_or_tail");
+    b.production(pp_log_or_tail, [pp_lor_tail_head, pp_endif]);
+    b.production(
+        pp_log_or_tail,
+        [pp_lor_tail_head, pp_else, log_or_tail, pp_endif],
+    );
+    let log_or_prefix = nt_u(&mut b, "logical_or_prefix");
+    b.production(log_or_prefix, [equality, log_or]);
+    b.production(log_or_prefix, [log_or_prefix, equality, log_or]);
+    let pp_lor_pfx_head = nt_u(&mut b, "pp_logical_or_prefix_head");
+    let p_pp_lor_pfx = b.production_id(pp_lor_pfx_head, [pp_if, log_or_prefix]);
+    b.production(pp_lor_pfx_head, [pp_lor_pfx_head, pp_elif, log_or_prefix]);
+    let pp_log_or_prefix = nt_u(&mut b, "pp_logical_or_prefix");
+    b.production(pp_log_or_prefix, [pp_lor_pfx_head, pp_endif]);
+    b.production(
+        pp_log_or_prefix,
+        [pp_lor_pfx_head, pp_else, log_or_prefix, pp_endif],
+    );
+    let pp_log_or_prefixes = nt_u(&mut b, "pp_logical_or_prefixes");
+    b.production(pp_log_or_prefixes, [pp_log_or_prefix]);
+    b.production(pp_log_or_prefixes, [pp_log_or_prefixes, pp_log_or_prefix]);
+    let p_lor_and = b.production_id(logical_or, [logical_and]);
+    let p_lor_step = b.production_id(logical_or, [logical_or, log_or, logical_and]);
+    let p_lor_pp_tail = b.production_id(logical_or, [logical_or, pp_log_or_tail]);
+    let p_lor_pp_pfx = b.production_id(
+        logical_or,
+        [logical_or, log_or, pp_log_or_prefixes, logical_and],
+    );
+
+    let log_and_tail = nt_u(&mut b, "logical_and_tail");
+    b.production(log_and_tail, [log_and, bitwise_or]);
+    b.production(log_and_tail, [log_and_tail, log_and, bitwise_or]);
+    let pp_land_tail_head = nt_u(&mut b, "pp_logical_and_tail_head");
+    let p_pp_land_tail = b.production_id(pp_land_tail_head, [pp_if, log_and_tail]);
+    b.production(
+        pp_land_tail_head,
+        [pp_land_tail_head, pp_elif, log_and_tail],
+    );
+    let pp_log_and_tail = nt_u(&mut b, "pp_logical_and_tail");
+    b.production(pp_log_and_tail, [pp_land_tail_head, pp_endif]);
+    b.production(
+        pp_log_and_tail,
+        [pp_land_tail_head, pp_else, log_and_tail, pp_endif],
+    );
+    let log_and_prefix = nt_u(&mut b, "logical_and_prefix");
+    b.production(log_and_prefix, [bitwise_or, log_and]);
+    b.production(log_and_prefix, [log_and_prefix, bitwise_or, log_and]);
+    let pp_land_pfx_head = nt_u(&mut b, "pp_logical_and_prefix_head");
+    let p_pp_land_pfx = b.production_id(pp_land_pfx_head, [pp_if, log_and_prefix]);
+    b.production(
+        pp_land_pfx_head,
+        [pp_land_pfx_head, pp_elif, log_and_prefix],
+    );
+    let pp_log_and_prefix = nt_u(&mut b, "pp_logical_and_prefix");
+    b.production(pp_log_and_prefix, [pp_land_pfx_head, pp_endif]);
+    b.production(
+        pp_log_and_prefix,
+        [pp_land_pfx_head, pp_else, log_and_prefix, pp_endif],
+    );
+    b.production(pp_log_and_prefixes, [pp_log_and_prefix]);
+    b.production(
+        pp_log_and_prefixes,
+        [pp_log_and_prefixes, pp_log_and_prefix],
+    );
+    let p_land_base = b.production_id(logical_and, [bitwise_or]);
+    let p_land_step = b.production_id(logical_and, [logical_and, log_and, bitwise_or]);
+    let p_land_pp_tail = b.production_id(logical_and, [logical_and, pp_log_and_tail]);
+    let _ = (p_pp_lor_pfx, p_pp_land_pfx, p_pp_lor_tail, p_pp_land_tail);
+    let p_bit_or_base = b.production_id(bitwise_or, [bitwise_xor]);
+    let p_bit_or_step = b.production_id(bitwise_or, [bitwise_or, bit_or, bitwise_xor]);
+    for r_lor in [p_lor_and, p_lor_step, p_lor_pp_tail, p_lor_pp_pfx] {
+        b.allow_conflict(r_lor, p_pp_land_tail, pp_if);
+        b.allow_conflict(r_lor, p_pp_lor_tail, pp_if);
+    }
+    for r_land in [p_land_base, p_land_step, p_land_pp_tail] {
+        b.allow_conflict(r_land, p_pp_lor_tail, pp_if);
+        b.allow_conflict(r_land, p_pp_land_tail, pp_if);
+    }
+    for r_bor in [p_bit_or_base, p_bit_or_step] {
+        b.allow_conflict(r_bor, p_pp_land_tail, pp_if);
+    }
     b.production(bitwise_xor, [bitwise_and]);
     b.production(bitwise_xor, [bitwise_xor, bit_xor, bitwise_and]);
     b.production(bitwise_and, [equality]);
@@ -2285,15 +2493,26 @@ fn build() -> OwnedGrammar {
     b.production(relational, [relational, gt, gt, shift_expr]);
     b.production(relational, [relational, gt, gt, gt, shift_expr]);
 
-    b.production(shift_expr, [additive]);
-    b.production(shift_expr, [shift_expr, shl, additive]);
+    let p_shift_add = b.production_id(shift_expr, [additive]);
+    let p_shift_shl = b.production_id(shift_expr, [shift_expr, shl, additive]);
 
     let additive_tail = nt_u(&mut b, "additive_tail");
     b.production(additive_tail, [plus, multiplicative]);
     b.production(additive_tail, [minus, multiplicative]);
     b.production(additive_tail, [additive_tail, plus, multiplicative]);
     b.production(additive_tail, [additive_tail, minus, multiplicative]);
-    let pp_additive_tail = pp_opt_group(&mut b, "pp_additive_tail", additive_tail);
+    let pp_add_head = nt_u(&mut b, "pp_additive_tail_head");
+    let p_pp_add_empty = b.production_id(pp_add_head, [pp_if]);
+    let p_pp_add_items = b.production_id(pp_add_head, [pp_if, additive_tail]);
+    b.production(pp_add_head, [pp_add_head, pp_elif]);
+    b.production(pp_add_head, [pp_add_head, pp_elif, additive_tail]);
+    let pp_additive_tail = nt_u(&mut b, "pp_additive_tail");
+    b.production(pp_additive_tail, [pp_add_head, pp_endif]);
+    b.production(pp_additive_tail, [pp_add_head, pp_else, pp_endif]);
+    b.production(
+        pp_additive_tail,
+        [pp_add_head, pp_else, additive_tail, pp_endif],
+    );
     b.production(additive, [multiplicative]);
     b.production(additive, [additive, plus, multiplicative]);
     b.production(additive, [additive, minus, multiplicative]);
@@ -2405,7 +2624,7 @@ fn build() -> OwnedGrammar {
     b.production(cast_nq_postfix, [cast_postfix, minusminus]);
     b.production(cast_nq_postfix, [cast_postfix, bang]);
 
-    b.production(unary_not_pm, [expr_postfix]);
+    let p_unary_ep = b.production_id(unary_not_pm, [expr_postfix]);
     let p_unary_default = b.production_id(unary_not_pm, [k_default]);
     let p_unary_default_bang = b.production_id(unary_not_pm, [k_default, bang]);
     let p_unary_async = b.production_id(unary_not_pm, [k_async]);
@@ -2426,7 +2645,7 @@ fn build() -> OwnedGrammar {
     // keep `postfix` named `"postfix_expression"` on the inner non-name rule so `connection?.GetType().Name` has kind `"postfix_expression"`).
     let primary_ident_rule = b.production_id(expr_postfix, [stmt_name]);
     let p_postfix_gen = b.production_id(expr_postfix, [stmt_gen_name]);
-    b.production(expr_postfix, [postfix]);
+    let p_ep_postfix = b.production_id(expr_postfix, [postfix]);
     b.production(postfix, [primary]);
     let p_postfix_from = b.production_id(postfix, [k_from]);
     let p_postfix_record = b.production_id(postfix, [k_record]);
@@ -2492,6 +2711,39 @@ fn build() -> OwnedGrammar {
     b.production(postfix, [expr_postfix, ls, arg_items, rs]);
     b.production(postfix, [expr_postfix, plusplus]);
     b.production(postfix, [expr_postfix, minusminus]);
+    let postfix_dot_step = nt_u(&mut b, "postfix_dot_step");
+    b.production(postfix_dot_step, [dot, id]);
+    b.production(postfix_dot_step, [dot, id, type_args]);
+    b.production(postfix_dot_step, [postfix_dot_step, args]);
+    let postfix_dot_tail = nt_u(&mut b, "postfix_dot_tail");
+    b.production(postfix_dot_tail, [postfix_dot_step]);
+    b.production(postfix_dot_tail, [postfix_dot_tail, postfix_dot_step]);
+    let pp_pdt_head = nt_u(&mut b, "pp_postfix_dot_tail_head");
+    let p_pp_pdt = b.production_id(pp_pdt_head, [pp_if, postfix_dot_tail]);
+    b.production(pp_pdt_head, [pp_pdt_head, pp_elif, postfix_dot_tail]);
+    let pp_postfix_dot_tail = nt_u(&mut b, "pp_postfix_dot_tail");
+    b.production(pp_postfix_dot_tail, [pp_pdt_head, pp_endif]);
+    b.production(
+        pp_postfix_dot_tail,
+        [pp_pdt_head, pp_else, postfix_dot_tail, pp_endif],
+    );
+    let postfix_dot_tail_semi = nt_u(&mut b, "postfix_dot_tail_semi");
+    b.production(postfix_dot_tail_semi, [postfix_dot_tail, semi]);
+    let pp_pdt_semi_head = nt_u(&mut b, "pp_postfix_dot_tail_semi_head");
+    let p_pp_pdt_semi = b.production_id(pp_pdt_semi_head, [pp_if, postfix_dot_tail_semi]);
+    b.production(
+        pp_pdt_semi_head,
+        [pp_pdt_semi_head, pp_elif, postfix_dot_tail_semi],
+    );
+    b.production(pp_postfix_dot_tail_semi, [pp_pdt_semi_head, pp_endif]);
+    b.production(
+        pp_postfix_dot_tail_semi,
+        [pp_pdt_semi_head, pp_else, postfix_dot_tail_semi, pp_endif],
+    );
+    let p_postfix_pdt = b.production_id(postfix, [expr_postfix, pp_postfix_dot_tail]);
+    b.allow_conflict(p_unary_ep, p_pp_pdt, pp_if);
+    b.allow_conflict(p_unary_ep, p_pp_pdt_semi, pp_if);
+    let _ = (p_ep_postfix, p_postfix_pdt);
     b.production(postfix, [expr_postfix, bang]);
 
     // Primary expressions (`stmt_name` lives directly on `postfix`; predefined types only appear as `int.MaxValue` / `string.Empty`).
@@ -2633,6 +2885,9 @@ fn build() -> OwnedGrammar {
     for d in [p_unary_default, p_unary_default_bang, p_primary_default] {
         b.allow_conflict(p_switch_empty, d, k_default);
         b.allow_conflict(p_switch_stmts, d, k_default);
+        b.allow_conflict(p_switch_sections_pp, d, k_default);
+        b.allow_conflict(p_switch_sections_pp_stmt, d, k_default);
+        b.allow_conflict(p_switch_sections_pp_stmts, d, k_default);
     }
     b.production(primary, [k_checked, lp, expr, rp]);
     b.production(primary, [k_unchecked, lp, expr, rp]);
@@ -2673,8 +2928,11 @@ fn build() -> OwnedGrammar {
     b.production(arg_entries, [arg_comma]);
     b.production(arg_entries, [arg_entries, arg_comma]);
     let pp_arg_entries = pp_opt_group(&mut b, "pp_arg_entries", arg_entries);
+    let pp_arg = pp_group(&mut b, "pp_arg", arg);
     b.production(arg_items, [arg]);
+    b.production(arg_items, [pp_arg]);
     b.production(arg_items, [arg_items, comma, arg]);
+    b.production(arg_items, [arg_items, comma, pp_arg]);
     b.production(arg_items, [arg_items, comma, pp_arg_entries, arg]);
     b.production(arg_items, [pp_arg_entries, arg]);
     b.production(arg, [expr]);
@@ -2710,11 +2968,49 @@ fn build() -> OwnedGrammar {
     b.production(case_pat_atom, [pat_atom]);
     b.production(case_pat_atom, [case_pat_bin]);
 
-    b.production(pattern, [pat_or]);
-    b.production(pat_or, [pat_and]);
-    b.production(pat_or, [pat_or, k_or, pat_and]);
-    b.production(pat_and, [pat_not]);
-    b.production(pat_and, [pat_and, k_and, pat_not]);
+    let pat_or_tail = nt_u(&mut b, "pattern_or_tail");
+    b.production(pat_or_tail, [k_or, pat_and]);
+    b.production(pat_or_tail, [pat_or_tail, k_or, pat_and]);
+    let pp_pat_or_head = nt_u(&mut b, "pp_pattern_or_tail_head");
+    let p_pp_pat_or = b.production_id(pp_pat_or_head, [pp_if, pat_or_tail]);
+    b.production(pp_pat_or_head, [pp_pat_or_head, pp_elif, pat_or_tail]);
+    let pp_pat_or_tail = nt_u(&mut b, "pp_pattern_or_tail");
+    b.production(pp_pat_or_tail, [pp_pat_or_head, pp_endif]);
+    b.production(
+        pp_pat_or_tail,
+        [pp_pat_or_head, pp_else, pat_or_tail, pp_endif],
+    );
+    let p_pattern_or = b.production_id(pattern, [pat_or]);
+    let p_pat_or_and = b.production_id(pat_or, [pat_and]);
+    let p_pat_or_step = b.production_id(pat_or, [pat_or, k_or, pat_and]);
+    b.production(pat_or, [pat_or, pp_pat_or_tail]);
+    let _ = (p_pp_add_empty, p_pp_add_items, p_shift_add, p_pp_pat_or);
+    let pat_and_tail = nt_u(&mut b, "pattern_and_tail");
+    b.production(pat_and_tail, [k_and, pat_not]);
+    b.production(pat_and_tail, [pat_and_tail, k_and, pat_not]);
+    let pp_pat_and_head = nt_u(&mut b, "pp_pattern_and_tail_head");
+    let p_pp_pat_and = b.production_id(pp_pat_and_head, [pp_if, pat_and_tail]);
+    b.production(pp_pat_and_head, [pp_pat_and_head, pp_elif, pat_and_tail]);
+    let pp_pat_and_tail = nt_u(&mut b, "pp_pattern_and_tail");
+    b.production(pp_pat_and_tail, [pp_pat_and_head, pp_endif]);
+    b.production(
+        pp_pat_and_tail,
+        [pp_pat_and_head, pp_else, pat_and_tail, pp_endif],
+    );
+    let p_pat_and_base = b.production_id(pat_and, [pat_not]);
+    let p_pat_and_step = b.production_id(pat_and, [pat_and, k_and, pat_not]);
+    let p_pat_and_pp = b.production_id(pat_and, [pat_and, pp_pat_and_tail]);
+    for r_pand in [
+        p_pattern_or,
+        p_pat_and_base,
+        p_pat_and_step,
+        p_pat_and_pp,
+        p_pat_or_and,
+        p_pat_or_step,
+    ] {
+        b.allow_conflict(r_pand, p_pp_pat_or, pp_if);
+        b.allow_conflict(r_pand, p_pp_pat_and, pp_if);
+    }
     b.production(pat_not, [pat_atom]);
     b.production(pat_not, [k_not, pat_not]);
 
@@ -2812,6 +3108,10 @@ fn build() -> OwnedGrammar {
     }
     for rel_op in [lt, gt, le, ge] {
         b.production(pat_atom, [rel_op, shift_expr]);
+    }
+    for r_sh in [p_shift_add, p_shift_shl] {
+        b.allow_conflict(r_sh, p_pp_add_empty, pp_if);
+        b.allow_conflict(r_sh, p_pp_add_items, pp_if);
     }
     b.production(pat_atom, [empty_brackets, opt_pat_id]);
     b.production(pat_atom, [ls, list_pat_items, rs, opt_pat_id]);

@@ -228,15 +228,6 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
         ]),
         false,
     );
-    let else_colon = g.terminal(
-        "keyword_else_colon",
-        Regex::sequence([
-            ci_literal("else"),
-            Regex::bytes(b" \t\r\n").zero_or_more(),
-            Regex::byte(b':'),
-        ]),
-        false,
-    );
     let attribute_start = g.terminal("attribute_start", Regex::literal("#["), false);
     tokens.push(attribute_start);
     let punct = [
@@ -1718,7 +1709,8 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
             colon,
             items,
             alt_elseif_clauses,
-            else_colon,
+            else_kw,
+            colon,
             items,
             endif_kw,
             alt_end,
@@ -1742,11 +1734,11 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
     g.production(matched_if, [block]);
     g.production(matched_if, [non_if_stmt]);
     g.production(matched_if, [matched_if_only]);
-    g.production(
+    let p_matched_if_else = g.production_id(
         matched_if_only,
         [if_kw, lp, expr, rp, matched_if, else_kw, matched_if],
     );
-    g.production(
+    let p_matched_if_elseif_else = g.production_id(
         matched_if_only,
         [
             if_kw,
@@ -1761,7 +1753,7 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
     );
     let p_unmatched_if_base = g.production_id(unmatched_if, [if_kw, lp, expr, rp, matched_if]);
     g.production(unmatched_if, [if_kw, lp, expr, rp, unmatched_if]);
-    g.production(
+    let p_unmatched_if_else = g.production_id(
         unmatched_if,
         [if_kw, lp, expr, rp, matched_if, else_kw, unmatched_if],
     );
@@ -1769,7 +1761,7 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
         unmatched_if,
         [if_kw, lp, expr, rp, matched_if, elseif_clauses],
     );
-    g.production(
+    let p_unmatched_if_elseif_else = g.production_id(
         unmatched_if,
         [
             if_kw,
@@ -1782,6 +1774,12 @@ fn build(php_only: bool) -> Result<OwnedGrammar, ironoak_grammar::CompileError> 
             unmatched_if,
         ],
     );
+    // Dangling else inside alternative-syntax `if (...): ... else: ... endif;`
+    // matches PHP's zend_language_parser.y: always shift `else` onto the inner `if`.
+    g.commit_shift(p_unmatched_if_base, p_matched_if_else, else_kw);
+    g.commit_shift(p_unmatched_if_base, p_unmatched_if_else, else_kw);
+    g.commit_shift(p_unmatched_if_elseif, p_matched_if_elseif_else, else_kw);
+    g.commit_shift(p_unmatched_if_elseif, p_unmatched_if_elseif_else, else_kw);
     g.production(stmt, [matched_if_only]);
     g.production(stmt, [unmatched_if]);
     g.production(non_if_stmt, [semi]);
@@ -2712,6 +2710,60 @@ mod tests {
                 tree.sexp()
             );
             let only_tree = only_parser.parse(body).expect("parse malformed PHP-only");
+            assert!(
+                only_tree.root().has_error(),
+                "expected syntax error for PHP-only {body:?}: {}",
+                only_tree.sexp()
+            );
+        }
+    }
+
+    #[test]
+    fn php_semi_reserved_else_member_before_colon_and_alt_if() {
+        let mixed = ironoak::Language::from_grammar(mixed_tables()).expect("valid PHP grammar");
+        let php_only =
+            ironoak::Language::from_grammar(php_only_tables()).expect("valid PHP-only grammar");
+        let mut mixed_parser = ironoak::Parser::new(mixed);
+        let mut only_parser = ironoak::Parser::new(php_only);
+        for body in [
+            "return $this->normalizedElse ??= $this->cond === null\n\t? $this->else\n\t: Foo::bar($this->else);\n",
+            "$x = $c ? $obj->else : $fallback;\n",
+            "$x = $c ? Foo::else : $fallback;\n",
+            "switch ($x) { case $this->else: break; }\n",
+            "if ($a): echo 1; elseif ($b): echo 2; else: echo 3; endif;\n",
+            "if ($a): if ($b) echo 1; else echo 2; endif;\n",
+            "class A { public string $name { get => $this->name; set => strtolower($value); } }\n",
+            "class A { public private(set) string $x = ''; }\n",
+            "new Foo(1, 2)->bar()->baz;\n",
+        ] {
+            let source = format!("<?php {body}");
+            let tree = mixed_parser.parse(&source).expect("parse PHP");
+            assert!(
+                !tree.root().has_error(),
+                "expected valid PHP for {source:?}: {}",
+                tree.sexp()
+            );
+            let only_tree = only_parser.parse(body).expect("parse PHP-only");
+            assert!(
+                !only_tree.root().has_error(),
+                "expected valid PHP-only for {body:?}: {}",
+                only_tree.sexp()
+            );
+        }
+        // Matches PHP's own zend_language_parser.y: inner unbraced `if` shifts `else`,
+        // so `else:` immediately following an inner unbraced `if` is a syntax error.
+        for body in [
+            "if ($a): if ($b) echo 1; else: echo 2; endif;\n",
+            "if ($a): if ($b) echo 1; elseif ($c) echo 2; else: echo 3; endif;\n",
+        ] {
+            let source = format!("<?php {body}");
+            let tree = mixed_parser.parse(&source).expect("parse invalid PHP");
+            assert!(
+                tree.root().has_error(),
+                "expected syntax error for {source:?}: {}",
+                tree.sexp()
+            );
+            let only_tree = only_parser.parse(body).expect("parse invalid PHP-only");
             assert!(
                 only_tree.root().has_error(),
                 "expected syntax error for PHP-only {body:?}: {}",

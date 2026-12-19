@@ -877,3 +877,77 @@ fn csharp14_lambda_mods_nullable_tuple_fn_and_pp_lists() {
         assert_eq!(tree.root().text(), invalid.as_bytes());
     }
 }
+
+#[test]
+fn balanced_preprocessor_expression_and_statement_constructs() {
+    let mut parser = parser();
+
+    for valid in [
+        // Unbraced if/else body wrapped in balanced #if/#else/#endif.
+        "class C { void M(bool c) { if (c)\n#if NET\nF();\n#else\nG();\n#endif\n} }",
+        "class C { void M(bool c) { if (c)\n#if NET\nF();\n#else\nG();\n#endif\nelse\n#if NET\nH();\n#else\nK();\n#endif\n} }",
+        // Balanced #if wrapping else { ... } branch.
+        "class C { void M(bool c) { if (c) { F(); }\n#if NET\nelse { G(); }\n#endif\n} }",
+        "class C { void M(bool c) { if (c) { F(); }\n#if NET\nelse if (c) { G(); }\n#endif\n#if DEBUG\nelse { H(); }\n#endif\n} }",
+        // Nested #if inside switch sections and #if-wrapped fallthrough case labels.
+        "class C { int M(int x) { switch (x) {\n#if A\n#if B\ncase 1: return 1;\n#endif\ncase 2: return 2;\n#endif\ndefault: return 0; } } }",
+        "class C { int M(int x) { switch (x) { case 1:\n#if NET\ncase 2:\n#endif\nreturn 1; default: return 0; } } }",
+        // Base list prefix with trailing comma inside #if.
+        "class C :\n#if NET\nIFoo,\n#endif\nIBar {}",
+        // Argument expression wrapped in #if/#else/#endif without trailing comma.
+        "class C { void M(char ch) { W(\n#if NET\nnew ReadOnlySpan<char>(in ch)\n#else\nch.ToString()\n#endif\n); } }",
+        // Local variable initializer and return ternary RHS with semicolons inside #if/#elif/#else.
+        "class C { object M() { object v =\n#if A\n1;\n#elif B\n2;\n#else\n3;\n#endif\nreturn v; } }",
+        "class C { int M(bool c) { return c ? 1 :\n#if NET\n2;\n#else\n3;\n#endif\n} }",
+        // Pattern combinator tails (`or` / `and`) inside #if.
+        "class C { bool M(object o) => o is A\n#if NET\nor B\n#endif\n; }",
+        "class C { bool M(object o) => o is A\n#if NET\nand B\n#endif\n; }",
+        // Postfix member call tails inside #if (inline and statement-terminating).
+        "class C { bool M(string s) => s\n#if NET\n.AsSpan()\n#endif\n.StartsWith(\"a\"); }",
+        "class C { void M(int[] xs) { var y = xs\n#if NET\n.Max();\n#else\n.Length;\n#endif\n} }",
+        // Logical || / && tails and prefixes inside #if.
+        "class C { bool M(int x) => x == 1 ||\n#if NET\nx == 2 ||\n#endif\n#if DEBUG\nx == 3 ||\n#endif\nx == 4; }",
+        "class C { bool M(bool a, bool b) => a\n#if NET\n|| b\n#endif\n; }",
+        "class C { bool M(bool a, bool b) => a\n#if NET\n&& b\n#endif\n; }",
+        "class C { void M(bool a, bool b) { if (\n#if NET\n!a &&\n#else\n!b &&\n#endif\na) {} } }",
+        // Variable initializer expression wrapped in #if/#else/#endif without semicolon inside.
+        "class C { void M(bool c) { int x =\n#if NET\n1\n#else\n2\n#endif\n; } }",
+        // Choice-0 precedence sanity: normal expressions without #if still parse cleanly.
+        "class C { bool M(bool a, bool b, bool c) => a || b && c; }",
+        "class C { bool M(object o) => o is A and B or C; }",
+    ] {
+        let tree = parser.parse(valid).expect("parse C# balanced pp fixture");
+        assert!(
+            !tree.root().has_error(),
+            "expected clean parse for:\n{valid}\nsexp:\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.root().text(), valid.as_bytes());
+    }
+
+    // Adversarial negative tests: unbalanced #if/#else/#endif and malformed tails must fail.
+    for invalid in [
+        "class C { void M(bool c) { if (c)\n#if NET\nF();\n#else\nG();\n} }",
+        "class C { void M(bool c) { if (c) { F(); }\n#if NET\nelse { G(); }\n} }",
+        "class C { bool M(object o) => o is A\n#if NET\nor B\n; }",
+        "class C { bool M(object o) => o is A\n#if NET\nand B\n; }",
+        "class C { bool M(object o) => o is A\n#if NET\n#endif\n; }",
+        "class C { bool M(string s) => s\n#if NET\n.AsSpan()\n.StartsWith(\"a\"); }",
+        "class C { bool M(bool a, bool b) => a\n#if NET\n|| b\n; }",
+        "class C { bool M(bool a, bool b) => a\n#if NET\n&& b\n; }",
+        "class C { void M(bool a) { if (\n#if NET\n!a &&\na) {} } }",
+        "class C { void M(char ch) { W(\n#if NET\nch\n#else\n); } }",
+        "class C :\n#if NET\nIFoo,\nIBar {}",
+        "class C { int M(bool c) { return c ? 1 :\n#if NET\n2;\n#else\n3; } }",
+        // Duplicate else without #if remains invalid.
+        "class C { void M(bool c) { if (c) { F(); } else { G(); } else { H(); } } }",
+    ] {
+        let tree = parser.parse(invalid).expect("error recovery returns tree");
+        assert!(
+            tree.root().has_error(),
+            "expected syntax error for:\n{invalid}\nsexp:\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.root().text(), invalid.as_bytes());
+    }
+}
