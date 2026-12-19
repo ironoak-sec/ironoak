@@ -1,6 +1,6 @@
 //! Core Unified Semantic IR data structures shared by code-graph indexers and SAST engines.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// Compact typed arena indices.
@@ -429,6 +429,8 @@ static DEFAULT_EXTERNAL_CALL: CallTarget = CallTarget::External {
     module: None,
 };
 
+const MAX_AMBIGUOUS_CANDIDATES: usize = 32;
+
 /// Multi-file semantic index over a workspace or repository.
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceIr {
@@ -494,17 +496,70 @@ impl WorkspaceIr {
         }
 
         // Phase 2: Resolve every (FileId, CallId) -> CallTarget and populate reverse caller map.
+        // Pre-index (parent_name, sym_name) -> callables for O(1) receiver narrowing on huge workspaces.
+        let mut symbols_by_parent: HashMap<(&str, &str), Vec<(FileId, SymbolId)>> = HashMap::new();
+        for file in &self.files {
+            for sym in &file.symbols {
+                if !is_primary_callable(sym.kind) && !is_secondary_callable(sym.kind) {
+                    continue;
+                }
+                if let Some(pid) = sym.parent
+                    && let Some(parent) = file.symbol(pid)
+                {
+                    let entry = symbols_by_parent
+                        .entry((parent.name.as_str(), sym.name.as_str()))
+                        .or_default();
+                    if entry.len() <= MAX_AMBIGUOUS_CANDIDATES {
+                        entry.push((file.file, sym.id));
+                    }
+                } else {
+                    for sep in ["::", "."] {
+                        if let Some((prefix, _)) = sym.qualified_name.rsplit_once(sep) {
+                            let leaf_parent = prefix.rsplit(sep).next().unwrap_or(prefix);
+                            if !leaf_parent.is_empty() {
+                                let entry = symbols_by_parent
+                                    .entry((leaf_parent, sym.name.as_str()))
+                                    .or_default();
+                                if entry.len() <= MAX_AMBIGUOUS_CANDIDATES {
+                                    entry.push((file.file, sym.id));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         let resolver = Resolver {
             files: &self.files,
             file_pos_by_id: &file_pos_by_id,
             symbols_by_name: &self.symbols_by_name,
+            symbols_by_parent: &symbols_by_parent,
             import_targets: &self.import_targets,
             path_index: &path_index,
         };
         for file in &self.files {
             let meta = path_index.meta_for(file.file);
+            let mut scope_file_set: HashSet<FileId> = HashSet::new();
+            let mut scope_files: Vec<FileId> = Vec::new();
+            for imp in &file.imports {
+                let qualifies = imp.kind == ImportKind::Include
+                    || imp.kind == ImportKind::Using
+                    || imp.names.iter().any(|n| n.is_wildcard && n.alias.is_none());
+                if qualifies
+                    && let Some(ImportTarget::Internal(targets)) =
+                        self.import_targets.get(&(file.file, imp.id))
+                {
+                    for &fid in targets {
+                        if scope_file_set.insert(fid) {
+                            scope_files.push(fid);
+                        }
+                    }
+                }
+            }
             for call in &file.calls {
-                let target = resolver.resolve_call(file, meta, call);
+                let target = resolver.resolve_call(file, meta, &scope_files, &scope_file_set, call);
                 match &target {
                     CallTarget::Internal(tf, ts) => {
                         self.resolved_callers_by_sym
@@ -1569,6 +1624,9 @@ fn callables_in_file(
 fn finalize_candidates(mut cands: Vec<(FileId, SymbolId)>) -> CallTarget {
     cands.sort();
     cands.dedup();
+    if cands.len() > MAX_AMBIGUOUS_CANDIDATES {
+        cands.truncate(MAX_AMBIGUOUS_CANDIDATES);
+    }
     match cands.len() {
         0 => CallTarget::External {
             import: None,
@@ -1604,7 +1662,11 @@ fn collect_in_files(
             }
             if is_primary_callable(sym.kind) {
                 primary.push((f.file, sym.id));
-            } else if is_secondary_callable(sym.kind) {
+                if primary.len() > MAX_AMBIGUOUS_CANDIDATES {
+                    return primary;
+                }
+            } else if is_secondary_callable(sym.kind) && secondary.len() <= MAX_AMBIGUOUS_CANDIDATES
+            {
                 secondary.push((f.file, sym.id));
             }
         }
@@ -1639,12 +1701,20 @@ struct Resolver<'a> {
     files: &'a [FileIr],
     file_pos_by_id: &'a HashMap<FileId, usize>,
     symbols_by_name: &'a HashMap<String, Vec<(FileId, SymbolId)>>,
+    symbols_by_parent: &'a HashMap<(&'a str, &'a str), Vec<(FileId, SymbolId)>>,
     import_targets: &'a HashMap<(FileId, ImportId), ImportTarget>,
     path_index: &'a PathIndex,
 }
 
 impl<'a> Resolver<'a> {
-    fn resolve_call(&self, file: &FileIr, meta: &FileMeta, call: &CallSite) -> CallTarget {
+    fn resolve_call(
+        &self,
+        file: &FileIr,
+        meta: &FileMeta,
+        scope_files: &[FileId],
+        scope_file_set: &HashSet<FileId>,
+        call: &CallSite,
+    ) -> CallTarget {
         let files = self.files;
         let file_pos_by_id = self.file_pos_by_id;
         let symbols_by_name = self.symbols_by_name;
@@ -1830,25 +1900,46 @@ impl<'a> Resolver<'a> {
         }
 
         // Tier 3a: Internal wildcard imports, C# namespace imports, and C `#include`d local headers.
-        let mut scope_files = Vec::new();
-        for imp in &file.imports {
-            let qualifies = imp.kind == ImportKind::Include
-                || imp.kind == ImportKind::Using
-                || imp.names.iter().any(|n| n.is_wildcard && n.alias.is_none());
-            if qualifies
-                && let Some(ImportTarget::Internal(targets)) =
-                    import_targets.get(&(file.file, imp.id))
-            {
-                for &fid in targets {
-                    if !scope_files.contains(&fid) {
-                        scope_files.push(fid);
+        if !scope_files.is_empty()
+            && let Some(locs) = symbols_by_name.get(&call.callee_name)
+        {
+            let mut primary = Vec::new();
+            let mut secondary = Vec::new();
+            if locs.len() <= scope_files.len() * 4 {
+                for &(fid, sid) in locs {
+                    if !scope_file_set.contains(&fid) {
+                        continue;
+                    }
+                    let Some(&pos) = file_pos_by_id.get(&fid) else {
+                        continue;
+                    };
+                    let f = &files[pos];
+                    let Some(sym) = f.symbol(sid) else {
+                        continue;
+                    };
+                    if is_primary_callable(sym.kind) {
+                        primary.push((fid, sid));
+                        if primary.len() > MAX_AMBIGUOUS_CANDIDATES {
+                            break;
+                        }
+                    } else if is_secondary_callable(sym.kind)
+                        && secondary.len() <= MAX_AMBIGUOUS_CANDIDATES
+                    {
+                        secondary.push((fid, sid));
                     }
                 }
+            } else {
+                let cands =
+                    collect_in_files(files, file_pos_by_id, scope_files, &call.callee_name, None);
+                if !cands.is_empty() {
+                    return finalize_candidates(cands);
+                }
             }
-        }
-        if !scope_files.is_empty() {
-            let cands =
-                collect_in_files(files, file_pos_by_id, &scope_files, &call.callee_name, None);
+            let cands = if !primary.is_empty() {
+                primary
+            } else {
+                secondary
+            };
             if !cands.is_empty() {
                 return finalize_candidates(cands);
             }
@@ -1861,6 +1952,37 @@ impl<'a> Resolver<'a> {
                 module: None,
             };
         };
+
+        // Fast O(1) receiver-parent lookup when a receiver is present.
+        if let Some(ref recv) = call.receiver {
+            let root = receiver_root(recv);
+            if let Some(parent_locs) = self
+                .symbols_by_parent
+                .get(&(root, call.callee_name.as_str()))
+                && !parent_locs.is_empty()
+            {
+                let mut same_lang_primary = Vec::new();
+                let mut any_primary = Vec::new();
+                for &(fid, sid) in parent_locs {
+                    let Some(&pos) = file_pos_by_id.get(&fid) else {
+                        continue;
+                    };
+                    let f = &files[pos];
+                    if languages_compatible(file.language, f.language) {
+                        same_lang_primary.push((fid, sid));
+                    }
+                    any_primary.push((fid, sid));
+                }
+                let narrowed = if !same_lang_primary.is_empty() {
+                    same_lang_primary
+                } else {
+                    any_primary
+                };
+                if !narrowed.is_empty() {
+                    return finalize_candidates(narrowed);
+                }
+            }
+        }
 
         let mut primary_same = Vec::new();
         let mut secondary_same = Vec::new();
@@ -1878,17 +2000,24 @@ impl<'a> Resolver<'a> {
             if is_primary_callable(sym.kind) {
                 if same_lang {
                     primary_same.push((fid, sid));
+                    if primary_same.len() > MAX_AMBIGUOUS_CANDIDATES {
+                        break;
+                    }
                 }
-                primary_any.push((fid, sid));
+                if primary_any.len() <= MAX_AMBIGUOUS_CANDIDATES {
+                    primary_any.push((fid, sid));
+                }
             } else if is_secondary_callable(sym.kind) {
-                if same_lang {
+                if same_lang && secondary_same.len() <= MAX_AMBIGUOUS_CANDIDATES {
                     secondary_same.push((fid, sid));
                 }
-                secondary_any.push((fid, sid));
+                if secondary_any.len() <= MAX_AMBIGUOUS_CANDIDATES {
+                    secondary_any.push((fid, sid));
+                }
             }
         }
 
-        let mut cands = if !primary_same.is_empty() {
+        let cands = if !primary_same.is_empty() {
             primary_same
         } else if !secondary_same.is_empty() {
             secondary_same
@@ -1897,27 +2026,6 @@ impl<'a> Resolver<'a> {
         } else {
             secondary_any
         };
-
-        if cands.len() > 1
-            && let Some(ref recv) = call.receiver
-        {
-            let root = receiver_root(recv);
-            let narrowed: Vec<(FileId, SymbolId)> = cands
-                .iter()
-                .copied()
-                .filter(|&(fid, sid)| {
-                    let Some(&pos) = file_pos_by_id.get(&fid) else {
-                        return false;
-                    };
-                    let f = &files[pos];
-                    f.symbol(sid)
-                        .is_some_and(|s| symbol_matches_parent_name(f, s, root))
-                })
-                .collect();
-            if !narrowed.is_empty() {
-                cands = narrowed;
-            }
-        }
 
         finalize_candidates(cands)
     }
