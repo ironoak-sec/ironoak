@@ -180,16 +180,22 @@ fn value_word_pattern(first_excluded: &[u8], body_excluded: &[u8]) -> Regex {
 /// Pattern for a plain scalar inside flow collections (`[...]` / `{...}`).
 /// Stops before flow indicators (`,`, `[`, `]`, `{`, `}`, `: ` / `:,` / `:]` / `:}`) and `${{`.
 /// Unlike block words, does not consume `${` so `{...}` remains balanced in flow mode.
-fn flow_scalar_pattern() -> Regex {
+fn flow_scalar_pattern(allow_leading_colon: bool) -> Regex {
     let first_safe = bytes_except(b" \t\r\n,[]{}:$\"'");
     let body_safe = bytes_except(b" \t\r\n,[]{}:$");
     let safe_no_lbrace = bytes_except(b" \t\r\n,[]{}:$");
 
-    let first = Regex::choice([
+    let mut first_choices = vec![
         first_safe,
         Regex::sequence([Regex::byte(b'$'), safe_no_lbrace.clone()]),
-        Regex::sequence([Regex::byte(b':').one_or_more(), body_safe.clone()]),
-    ]);
+    ];
+    if allow_leading_colon {
+        first_choices.push(Regex::sequence([
+            Regex::byte(b':').one_or_more(),
+            body_safe.clone(),
+        ]));
+    }
+    let first = Regex::choice(first_choices);
     let cont = Regex::choice([
         body_safe.clone(),
         Regex::sequence([Regex::byte(b'$'), safe_no_lbrace]),
@@ -230,14 +236,17 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     // 2: value_mode — right after mapping `:` on a line
     // 3: value_rest — after a value word/atom on a mapping value line
     // 4: flow_mode — inside `[ ... ]` or `{ ... }`
-    // 5: gha_expr_mode — inside `${{ ... }}` GitHub Actions expression
-    // 6: dquote_mode — inside `"..."`
-    // 7: squote_mode — inside `'...'`
+    // 5: flow_after_quote — immediately after a quoted scalar in flow context (YAML 1.2
+    //    Section 7.4.2 JSON-like keys: `:` is always a mapping separator even without whitespace)
+    // 6: gha_expr_mode — inside `${{ ... }}` GitHub Actions expression
+    // 7: dquote_mode — inside `"..."`
+    // 8: squote_mode — inside `'...'`
     let line_start = LexerMode::DEFAULT;
     let line_rest = g.lexer_mode("line_rest");
     let value_mode = g.lexer_mode("value_mode");
     let value_rest = g.lexer_mode("value_rest");
     let flow_mode = g.lexer_mode("flow_mode");
+    let flow_after_quote = g.lexer_mode("flow_after_quote");
     let gha_expr_mode = g.lexer_mode("gha_expr_mode");
     let dquote_mode = g.lexer_mode("dquote_mode");
     let squote_mode = g.lexer_mode("squote_mode");
@@ -258,7 +267,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.set_token_modes(comment, &[line_start, line_rest, value_mode, value_rest]);
 
     let flow_ws = g.skip("flow_ws", Regex::bytes(b" \t\r\n").one_or_more());
-    g.set_token_modes(flow_ws, &[flow_mode, gha_expr_mode]);
+    g.set_token_modes(flow_ws, &[flow_mode, flow_after_quote, gha_expr_mode]);
 
     // YAML 1.2 Section 6.6: in flow context, `#` only starts a comment after whitespace,
     // so tokens like `{{#if ...}}` or `[#tag]` are plain scalars rather than comments.
@@ -270,7 +279,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             bytes_except(b"\r\n").zero_or_more(),
         ]),
     );
-    g.set_token_modes(flow_comment, &[flow_mode]);
+    g.set_token_modes(flow_comment, &[flow_mode, flow_after_quote]);
 
     // -------------------------------------------------------------------------
     // Shared structural tokens (declared before general words for priority)
@@ -379,14 +388,22 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         ]),
         true,
     );
-    g.set_token_modes(anchor, &[line_start, value_mode, flow_mode]);
+    g.set_token_modes(
+        anchor,
+        &[line_start, value_mode, flow_mode, flow_after_quote],
+    );
+    g.mode_action(flow_after_quote, anchor, switch(flow_mode));
 
     let alias = g.terminal(
         "alias",
         Regex::sequence([Regex::byte(b'*'), anchor_first, anchor_cont.zero_or_more()]),
         true,
     );
-    g.set_token_modes(alias, &[line_start, value_mode, flow_mode]);
+    g.set_token_modes(
+        alias,
+        &[line_start, value_mode, flow_mode, flow_after_quote],
+    );
+    g.mode_action(flow_after_quote, alias, switch(flow_mode));
 
     let tag_first = Regex::choice([
         Regex::range(b'A', b'Z'),
@@ -404,7 +421,8 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
         Regex::sequence([Regex::byte(b'!'), tag_first, tag_cont.zero_or_more()]),
         true,
     );
-    g.set_token_modes(tag, &[line_start, value_mode, flow_mode]);
+    g.set_token_modes(tag, &[line_start, value_mode, flow_mode, flow_after_quote]);
+    g.mode_action(flow_after_quote, tag, switch(flow_mode));
 
     // GitHub Actions `${{ ... }}` expression delimiters
     let gha_expr_open = g.terminal("${{", Regex::literal("${{"), false);
@@ -416,6 +434,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             value_mode,
             value_rest,
             flow_mode,
+            flow_after_quote,
             dquote_mode,
             squote_mode,
         ],
@@ -425,6 +444,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.mode_action(value_mode, gha_expr_open, enter(value_rest, gha_expr_mode));
     g.mode_action(value_rest, gha_expr_open, push(gha_expr_mode));
     g.mode_action(flow_mode, gha_expr_open, push(gha_expr_mode));
+    g.mode_action(flow_after_quote, gha_expr_open, push(gha_expr_mode));
     g.mode_action(dquote_mode, gha_expr_open, push(gha_expr_mode));
     g.mode_action(squote_mode, gha_expr_open, push(gha_expr_mode));
 
@@ -450,14 +470,18 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.mode_action(value_mode, flow_lbrace, enter(value_rest, flow_mode));
     g.mode_action(flow_mode, flow_lbrace, open());
 
-    g.set_token_modes(flow_rbracket, &[flow_mode]);
+    g.set_token_modes(flow_rbracket, &[flow_mode, flow_after_quote]);
     g.mode_action(flow_mode, flow_rbracket, close());
+    g.mode_action(flow_after_quote, flow_rbracket, close());
 
-    g.set_token_modes(flow_rbrace, &[flow_mode]);
+    g.set_token_modes(flow_rbrace, &[flow_mode, flow_after_quote]);
     g.mode_action(flow_mode, flow_rbrace, close());
+    g.mode_action(flow_after_quote, flow_rbrace, close());
 
-    g.set_token_modes(flow_comma, &[flow_mode]);
-    g.set_token_modes(flow_colon, &[flow_mode]);
+    g.set_token_modes(flow_comma, &[flow_mode, flow_after_quote]);
+    g.mode_action(flow_after_quote, flow_comma, switch(flow_mode));
+    g.set_token_modes(flow_colon, &[flow_mode, flow_after_quote]);
+    g.mode_action(flow_after_quote, flow_colon, switch(flow_mode));
 
     // Quoted scalar delimiters
     // At `line_start`, require a non-newline byte after the opening quote so a closing quote
@@ -476,9 +500,14 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     );
 
     let dquote_open = g.terminal("dquote_open", Regex::byte(b'"'), false);
-    g.set_token_modes(dquote_open, &[value_mode, flow_mode]);
+    g.set_token_modes(dquote_open, &[value_mode, flow_mode, flow_after_quote]);
     g.mode_action(value_mode, dquote_open, enter(value_rest, dquote_mode));
-    g.mode_action(flow_mode, dquote_open, push(dquote_mode));
+    g.mode_action(flow_mode, dquote_open, enter(flow_after_quote, dquote_mode));
+    g.mode_action(
+        flow_after_quote,
+        dquote_open,
+        enter(flow_after_quote, dquote_mode),
+    );
 
     let dquote_close = g.terminal("dquote_close", Regex::byte(b'"'), false);
     g.set_token_modes(dquote_close, &[dquote_mode]);
@@ -507,9 +536,14 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     );
 
     let squote_open = g.terminal("squote_open", Regex::byte(b'\''), false);
-    g.set_token_modes(squote_open, &[value_mode, flow_mode]);
+    g.set_token_modes(squote_open, &[value_mode, flow_mode, flow_after_quote]);
     g.mode_action(value_mode, squote_open, enter(value_rest, squote_mode));
-    g.mode_action(flow_mode, squote_open, push(squote_mode));
+    g.mode_action(flow_mode, squote_open, enter(flow_after_quote, squote_mode));
+    g.mode_action(
+        flow_after_quote,
+        squote_open,
+        enter(flow_after_quote, squote_mode),
+    );
 
     let squote_escape = g.terminal("squote_escape", Regex::literal("''"), false);
     g.set_token_modes(squote_escape, &[squote_mode]);
@@ -567,8 +601,15 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.set_token_modes(value_rest_word, &[value_rest]);
 
     // Mode 4 (`flow_mode`): plain scalar inside `[...]` / `{...}`.
-    let flow_scalar = g.terminal("flow_scalar", flow_scalar_pattern(), true);
+    let flow_scalar = g.terminal("flow_scalar", flow_scalar_pattern(true), true);
     g.set_token_modes(flow_scalar, &[flow_mode]);
+
+    // Mode 5 (`flow_after_quote`): same plain scalar without leading `:` so `:"..."` and `:1`
+    // after a quoted key lex `:` as `flow_colon` per YAML 1.2 Section 7.4.2.
+    let flow_scalar_after_quote =
+        g.terminal("flow_scalar_after_quote", flow_scalar_pattern(false), true);
+    g.set_token_modes(flow_scalar_after_quote, &[flow_after_quote]);
+    g.mode_action(flow_after_quote, flow_scalar_after_quote, switch(flow_mode));
 
     // 1-byte `$` fallback in all non-expression modes (3-byte `${{` always wins by maximal munch)
     let dollar = g.terminal("dollar", Regex::byte(b'$'), false);
@@ -580,12 +621,14 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
             value_mode,
             value_rest,
             flow_mode,
+            flow_after_quote,
             dquote_mode,
             squote_mode,
         ],
     );
     g.mode_action(line_start, dollar, switch(line_rest));
     g.mode_action(value_mode, dollar, switch(value_rest));
+    g.mode_action(flow_after_quote, dollar, switch(flow_mode));
 
     // -------------------------------------------------------------------------
     // Mode 5 (`gha_expr_mode`): GitHub Actions `${{ ... }}` expression tokens
@@ -942,6 +985,7 @@ fn build() -> Result<OwnedGrammar, ironoak_grammar::CompileError> {
     g.production(flow_atoms, [flow_atoms, flow_atom]);
     for atom in [
         flow_scalar,
+        flow_scalar_after_quote,
         dollar,
         double_quoted_scalar,
         single_quoted_scalar,
@@ -1031,5 +1075,98 @@ mod tests {
         assert_eq!(compiled.as_abi().abi_version, ironoak_abi::MODE_ABI_VERSION);
         assert!(compiled.as_abi().state_count > 0);
         assert!(compiled.as_abi().lexer_state_count > 0);
+    }
+
+    #[test]
+    fn flow_after_quote_mode_routes_json_like_colons() {
+        let compiled = tables();
+        let modes = mode_grammar();
+        assert_eq!(modes.mode_count, 9);
+
+        let names = compiled.symbol_names();
+        let sym = |name: &str| -> usize {
+            names
+                .iter()
+                .position(|s| s.as_ref() == name)
+                .unwrap_or_else(|| panic!("missing symbol {name}"))
+        };
+        let flow_mode = 4usize;
+        let flow_after_quote = 5usize;
+        let dquote_mode = 7usize;
+        let squote_mode = 8usize;
+        let mode_count = modes.mode_count as usize;
+        let term_count = compiled.as_abi().terminal_count as usize;
+        let mode_actions =
+            unsafe { std::slice::from_raw_parts(modes.mode_actions, mode_count * term_count) };
+        let action = |mode: usize, token: &str| mode_actions[mode * term_count + sym(token)];
+
+        let dq = action(flow_mode, "dquote_open");
+        assert_eq!(dq.operation, MODE_ENTER);
+        assert_eq!(
+            dq.target,
+            ((flow_after_quote as u32) << 16) | dquote_mode as u32
+        );
+
+        let sq = action(flow_mode, "squote_open");
+        assert_eq!(sq.operation, MODE_ENTER);
+        assert_eq!(
+            sq.target,
+            ((flow_after_quote as u32) << 16) | squote_mode as u32
+        );
+
+        for tok in [
+            "flow_colon",
+            ",",
+            "flow_scalar_after_quote",
+            "dollar",
+            "anchor",
+            "alias",
+            "tag",
+        ] {
+            let act = action(flow_after_quote, tok);
+            assert_eq!(act.operation, MODE_SWITCH, "expected switch for {tok}");
+            assert_eq!(act.target, flow_mode as u32, "expected flow_mode for {tok}");
+        }
+        assert_eq!(action(flow_after_quote, "]").operation, MODE_CLOSE);
+        assert_eq!(action(flow_after_quote, "}").operation, MODE_CLOSE);
+
+        // Verify DFA maximal-munch: in `flow_after_quote`, `:` followed by `"`, `'`, or `1`
+        // accepts strictly as `flow_colon` (length 1), never `flow_scalar*`.
+        let abi = compiled.as_abi();
+        let start_states =
+            unsafe { std::slice::from_raw_parts(modes.mode_start_states, mode_count) };
+        let lex_trans = unsafe {
+            std::slice::from_raw_parts(abi.lex_transitions, abi.lexer_state_count as usize * 256)
+        };
+        let lex_accepts =
+            unsafe { std::slice::from_raw_parts(abi.lex_accepts, abi.lexer_state_count as usize) };
+        let lex_one = |mode: usize, input: &[u8]| -> (u32, usize) {
+            let mut state = start_states[mode];
+            let mut last = (ironoak_abi::NONE, 0);
+            for (i, &b) in input.iter().enumerate() {
+                let next = lex_trans[state as usize * 256 + b as usize];
+                if next == ironoak_abi::NONE {
+                    break;
+                }
+                state = next;
+                let acc = lex_accepts[state as usize];
+                if acc != ironoak_abi::NONE {
+                    last = (acc, i + 1);
+                }
+            }
+            last
+        };
+        let flow_colon = sym("flow_colon") as u32;
+        let flow_scalar = sym("flow_scalar") as u32;
+        for sample in [b":\"two\"".as_slice(), b":'two'", b":1", b"::sym"] {
+            assert_eq!(
+                lex_one(flow_after_quote, sample),
+                (flow_colon, 1),
+                "expected flow_colon for {:?}",
+                std::str::from_utf8(sample)
+            );
+        }
+        assert_eq!(lex_one(flow_mode, b":bar"), (flow_scalar, 4));
+        assert_eq!(lex_one(flow_mode, b"ubuntu:22.04"), (flow_scalar, 12));
     }
 }
