@@ -150,8 +150,13 @@ const MAX_AUTO_ATTEMPTS: u32 = 131_072;
 const MAX_AUTO_FULL_RESTART_BYTES: usize = 8 * 1024 * 1024;
 const MIN_AUTO_FULL_RESTARTS: u32 = 4;
 const MAX_AUTO_FULL_RESTARTS: u32 = 128;
+const MAX_PARSE_RETRIES: usize = 64;
 const MAX_QUERY_DEPTH: usize = 128;
 const MAX_QUERY_NODES: usize = 1024;
+const MAX_QUERY_BYTES: usize = 1024 * 1024;
+const MAX_QUERY_LITERAL_BYTES: usize = 64 * 1024;
+const MAX_QUERY_MATCHES: usize = 1_048_576;
+const MAX_SEXP_PREALLOC_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PRECOMPILED_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 struct RecycledArena {
@@ -1350,6 +1355,20 @@ pub struct Parser<'g> {
     prefix_snap_count: u32,
 }
 
+fn try_grow_vec<T: Clone>(vec: &mut Vec<T>, target: usize, value: T) -> bool {
+    let Some(additional) = target.checked_sub(vec.len()) else {
+        return true;
+    };
+    if additional == 0 {
+        return true;
+    }
+    if vec.try_reserve_exact(additional).is_err() {
+        return false;
+    }
+    vec.resize(target, value);
+    true
+}
+
 impl<'g> Parser<'g> {
     pub fn new(language: Language<'g>) -> Self {
         let mut parser = Self::with_limits(language, Limits::default());
@@ -1461,41 +1480,71 @@ impl<'g> Parser<'g> {
         }
     }
 
-    fn ensure_auto_capacity_for_source(&mut self, source_len: usize) {
+    fn ensure_auto_capacity_for_source(&mut self, source_len: usize) -> Result<(), Error> {
         let target = Limits::for_source_len(source_len);
         let has_context = self.language.grammar.context().is_some();
         let has_ambiguity = self.language.has_ambiguity();
         if self.node_capacity < target.nodes as usize {
-            self.node_capacity = target.nodes as usize;
+            let target_nodes = target.nodes as usize;
+            if target_nodes
+                .checked_mul(size_of::<Node>())
+                .is_none_or(|bytes| bytes > isize::MAX as usize)
+            {
+                return Err(Error("node arena capacity overflows address space".into()));
+            }
+            self.node_capacity = target_nodes;
         }
-        if self.stack.len() < target.stack as usize {
-            self.stack
-                .resize(target.stack as usize, abi::StackEntry::default());
+        if self.stack.len() < target.stack as usize
+            && !try_grow_vec(
+                &mut self.stack,
+                target.stack as usize,
+                abi::StackEntry::default(),
+            )
+        {
+            return Err(Error("parse stack allocation failed".into()));
         }
-        if self.tokens.len() < target.tokens as usize {
-            self.tokens
-                .resize(target.tokens as usize, abi::Token::default());
+        if self.tokens.len() < target.tokens as usize
+            && !try_grow_vec(
+                &mut self.tokens,
+                target.tokens as usize,
+                abi::Token::default(),
+            )
+        {
+            return Err(Error("token arena allocation failed".into()));
         }
         if has_context {
-            if self.name_bindings.len() < target.tokens as usize {
-                self.name_bindings
-                    .resize(target.tokens as usize, abi::NameBinding::default());
+            if self.name_bindings.len() < target.tokens as usize
+                && !try_grow_vec(
+                    &mut self.name_bindings,
+                    target.tokens as usize,
+                    abi::NameBinding::default(),
+                )
+            {
+                return Err(Error("name binding arena allocation failed".into()));
             }
-            if self.name_scopes.len() < target.stack as usize {
-                self.name_scopes.resize(target.stack as usize, 0);
+            if self.name_scopes.len() < target.stack as usize
+                && !try_grow_vec(&mut self.name_scopes, target.stack as usize, 0)
+            {
+                return Err(Error("name scope arena allocation failed".into()));
             }
         }
         if has_ambiguity {
             let target_decisions = (target.stack as usize).min(MAX_AUTO_DECISIONS);
-            if self.ambiguity_decisions.len() < target_decisions {
-                self.ambiguity_decisions
-                    .resize(target_decisions, abi::AmbiguityDecision::default());
+            if self.ambiguity_decisions.len() < target_decisions
+                && !try_grow_vec(
+                    &mut self.ambiguity_decisions,
+                    target_decisions,
+                    abi::AmbiguityDecision::default(),
+                )
+            {
+                return Err(Error("ambiguity decision arena allocation failed".into()));
             }
             let target_attempts = target.tokens.min(MAX_AUTO_ATTEMPTS);
             if self.ambiguity_attempt_capacity < target_attempts {
                 self.ambiguity_attempt_capacity = target_attempts;
             }
         }
+        Ok(())
     }
 
     fn try_grow_for_status(&mut self, status: u32, ambiguity: &abi::AmbiguityState) -> bool {
@@ -1511,9 +1560,14 @@ impl<'g> Parser<'g> {
                     .node_capacity
                     .saturating_mul(2)
                     .clamp(65_536, MAX_AUTO_NODES);
-                self.node_capacity = next;
+                if next <= self.node_capacity {
+                    return false;
+                }
                 self.nodes.clear();
-                self.nodes.reserve_exact(next);
+                if self.nodes.try_reserve_exact(next).is_err() {
+                    return false;
+                }
+                self.node_capacity = next;
                 true
             }
             abi::STACK_CAPACITY => {
@@ -1525,8 +1579,10 @@ impl<'g> Parser<'g> {
                     .len()
                     .saturating_mul(2)
                     .clamp(16_384, MAX_AUTO_STACK);
-                self.stack.resize(next, abi::StackEntry::default());
-                true
+                if next <= self.stack.len() {
+                    return false;
+                }
+                try_grow_vec(&mut self.stack, next, abi::StackEntry::default())
             }
             abi::TOKEN_CAPACITY => {
                 if self.tokens.len() >= MAX_AUTO_TOKENS {
@@ -1537,8 +1593,10 @@ impl<'g> Parser<'g> {
                     .len()
                     .saturating_mul(2)
                     .clamp(65_536, MAX_AUTO_TOKENS);
-                self.tokens.resize(next, abi::Token::default());
-                true
+                if next <= self.tokens.len() {
+                    return false;
+                }
+                try_grow_vec(&mut self.tokens, next, abi::Token::default())
             }
             abi::NAME_BINDING_CAPACITY => {
                 if self.name_bindings.len() >= MAX_AUTO_TOKENS {
@@ -1549,8 +1607,10 @@ impl<'g> Parser<'g> {
                     .len()
                     .saturating_mul(2)
                     .clamp(65_536, MAX_AUTO_TOKENS);
-                self.name_bindings.resize(next, abi::NameBinding::default());
-                true
+                if next <= self.name_bindings.len() {
+                    return false;
+                }
+                try_grow_vec(&mut self.name_bindings, next, abi::NameBinding::default())
             }
             abi::NAME_SCOPE_CAPACITY => {
                 if self.name_scopes.len() >= MAX_AUTO_STACK {
@@ -1561,8 +1621,10 @@ impl<'g> Parser<'g> {
                     .len()
                     .saturating_mul(2)
                     .clamp(16_384, MAX_AUTO_STACK);
-                self.name_scopes.resize(next, 0);
-                true
+                if next <= self.name_scopes.len() {
+                    return false;
+                }
+                try_grow_vec(&mut self.name_scopes, next, 0)
             }
             abi::AMBIGUITY_CAPACITY => {
                 // Check decision-slot exhaustion BEFORE attempt/restart caps so
@@ -1577,9 +1639,14 @@ impl<'g> Parser<'g> {
                         .len()
                         .saturating_mul(2)
                         .clamp(16_384, MAX_AUTO_DECISIONS);
-                    self.ambiguity_decisions
-                        .resize(next, abi::AmbiguityDecision::default());
-                    return true;
+                    if next <= self.ambiguity_decisions.len() {
+                        return false;
+                    }
+                    return try_grow_vec(
+                        &mut self.ambiguity_decisions,
+                        next,
+                        abi::AmbiguityDecision::default(),
+                    );
                 }
                 false
             }
@@ -1592,7 +1659,7 @@ impl<'g> Parser<'g> {
             return Err(Error("source exceeds the 32-bit byte-offset limit".into()));
         }
         if self.auto_grow {
-            self.ensure_auto_capacity_for_source(source.len());
+            self.ensure_auto_capacity_for_source(source.len())?;
         }
         let has_ambiguity = self.language.has_ambiguity();
         let has_context = self.language.grammar.context().is_some();
@@ -1610,13 +1677,23 @@ impl<'g> Parser<'g> {
                 }
             });
             if self.nodes.capacity() < self.node_capacity {
-                self.nodes = Vec::with_capacity(self.node_capacity);
+                let mut fresh = Vec::new();
+                fresh
+                    .try_reserve_exact(self.node_capacity)
+                    .map_err(|_| Error("node arena allocation failed".into()))?;
+                self.nodes = fresh;
             }
         }
         let capture_eligible = source.len() >= 4096;
-        if capture_eligible && self.prefix_snaps.len() < MAX_PREFIX_SNAPS {
-            self.prefix_snaps
-                .resize(MAX_PREFIX_SNAPS, PrefixSnapshot::default());
+        if capture_eligible
+            && self.prefix_snaps.len() < MAX_PREFIX_SNAPS
+            && !try_grow_vec(
+                &mut self.prefix_snaps,
+                MAX_PREFIX_SNAPS,
+                PrefixSnapshot::default(),
+            )
+        {
+            return Err(Error("prefix snapshot buffer allocation failed".into()));
         }
         let capture_stride = ((source.len() / 220) as u32).clamp(256, 4096);
         let mode_kind = if has_ambiguity {
@@ -1639,6 +1716,7 @@ impl<'g> Parser<'g> {
         let resume_reserved0 = u64::from(has_context && !self.language.has_context_actions)
             | (u64::from(max_full_restarts) << 32);
         let mut ambiguity_fallback = false;
+        let mut retries = 0usize;
         let (context, resume) = loop {
             let active_mode_kind = if ambiguity_fallback { 4 } else { mode_kind };
             let mut context = abi::Context {
@@ -1846,7 +1924,8 @@ impl<'g> Parser<'g> {
             if status == abi::OK {
                 break (context, resume);
             }
-            if self.try_grow_for_status(status, &ambiguity) {
+            if retries < MAX_PARSE_RETRIES && self.try_grow_for_status(status, &ambiguity) {
+                retries += 1;
                 edit = None;
                 nodes_intact = false;
                 self.nodes.clear();
@@ -1854,12 +1933,14 @@ impl<'g> Parser<'g> {
                 self.prefix_snap_count = 0;
                 continue;
             }
-            if self.auto_grow
+            if retries < MAX_PARSE_RETRIES
+                && self.auto_grow
                 && has_ambiguity
                 && !ambiguity_fallback
                 && status == abi::AMBIGUITY_CAPACITY
                 && ambiguity.active_depth < ambiguity.decision_capacity
             {
+                retries += 1;
                 ambiguity_fallback = true;
                 edit = None;
                 nodes_intact = false;
@@ -2073,15 +2154,26 @@ impl<'g> Tree<'g> {
         {
             return Vec::new();
         }
+        let nodes = self.nodes();
+        if nodes.is_empty() || (self.root as usize) >= nodes.len() {
+            return Vec::new();
+        }
         let mut matches = Vec::new();
         let mut captures = Vec::new();
         let mut eff_stack = Vec::new();
         let mut cursor = self.walk();
+        let mut remaining_nodes = nodes.len();
         let use_dispatch = query.patterns.len() > 4;
-        loop {
+        'walk: loop {
+            if remaining_nodes == 0 {
+                break;
+            }
+            remaining_nodes -= 1;
             let node_id = cursor.current;
+            let Some(node) = nodes.get(node_id as usize) else {
+                break;
+            };
             if use_dispatch {
-                let node = &self.nodes[node_id as usize];
                 let by_sym = query
                     .patterns_by_symbol
                     .get(&node.symbol)
@@ -2097,6 +2189,9 @@ impl<'g> Tree<'g> {
                 {
                     let pattern = &query.patterns[pattern_index];
                     if query.match_node(self, node_id, pattern, &mut captures, &mut eff_stack) {
+                        if matches.len() >= MAX_QUERY_MATCHES {
+                            break 'walk;
+                        }
                         matches.push(QueryMatch {
                             pattern_index,
                             root: NodeRef {
@@ -2110,6 +2205,9 @@ impl<'g> Tree<'g> {
             } else {
                 for (pattern_index, pattern) in query.patterns.iter().enumerate() {
                     if query.match_node(self, node_id, pattern, &mut captures, &mut eff_stack) {
+                        if matches.len() >= MAX_QUERY_MATCHES {
+                            break 'walk;
+                        }
                         matches.push(QueryMatch {
                             pattern_index,
                             root: NodeRef {
@@ -2154,18 +2252,31 @@ impl<'g> Tree<'g> {
     /// Format all nodes without recursion, including anonymous punctuation.
     pub fn sexp(&self) -> String {
         use std::fmt::Write;
-        let mut output = String::with_capacity(self.node_count.saturating_mul(4));
+        let nodes = self.nodes();
+        if nodes.is_empty() || (self.root as usize) >= nodes.len() {
+            return String::new();
+        }
+        let mut output =
+            String::with_capacity(nodes.len().saturating_mul(4).min(MAX_SEXP_PREALLOC_BYTES));
         let mut pending = vec![(self.root, false)];
         let mut children = Vec::new();
+        let mut remaining_opens = nodes.len();
+        let mut remaining_children = nodes.len();
         while let Some((id, close)) = pending.pop() {
             if close {
                 output.push(')');
                 continue;
             }
+            if remaining_opens == 0 {
+                continue;
+            }
+            let Some(node) = nodes.get(id as usize) else {
+                continue;
+            };
+            remaining_opens -= 1;
             if !output.is_empty() && !output.ends_with('(') {
                 output.push(' ');
             }
-            let node = &self.nodes[id as usize];
             output.push('(');
             let name = self.language.symbol_name(node.symbol).unwrap_or("?");
             if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -2176,9 +2287,13 @@ impl<'g> Tree<'g> {
             pending.push((id, true));
             children.clear();
             let mut child = node.first_child;
-            while child != abi::NONE {
+            while child != abi::NONE && remaining_children > 0 {
+                let Some(child_node) = nodes.get(child as usize) else {
+                    break;
+                };
+                remaining_children -= 1;
                 children.push(child);
-                child = self.nodes[child as usize].next_sibling;
+                child = child_node.next_sibling;
             }
             pending.extend(children.iter().rev().map(|&id| (id, false)));
         }
@@ -2243,7 +2358,12 @@ impl<'t, 'g> NodeRef<'t, 'g> {
 
     pub fn next_named_sibling(self) -> Option<Self> {
         let mut cur = self.next_sibling();
+        let mut remaining = self.tree.node_count;
         while let Some(node) = cur {
+            if remaining == 0 || (node.id as usize) >= self.tree.node_count {
+                return None;
+            }
+            remaining -= 1;
             if node.is_named() {
                 return Some(node);
             }
@@ -2264,11 +2384,22 @@ impl<'t, 'g> NodeRef<'t, 'g> {
     /// Returns the smallest descendant node that spans `start..end`.
     pub fn descendant_for_byte_range(self, start: usize, end: usize) -> Self {
         let end = end.max(start);
+        if (self.id as usize) >= self.tree.node_count {
+            return self;
+        }
         let mut best = self;
         let mut best_span = self.byte_range().len();
         let mut cursor = self.walk();
+        let mut remaining = self.tree.node_count;
         loop {
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
             let current = cursor.node();
+            if (current.id as usize) >= self.tree.node_count {
+                break;
+            }
             let range = current.byte_range();
             if range.start <= start && end <= range.end {
                 let span = range.len();
@@ -2304,18 +2435,32 @@ impl<'t, 'g> NodeRef<'t, 'g> {
     /// Returns the smallest named descendant node that spans `start..end`.
     pub fn named_descendant_for_byte_range(self, start: usize, end: usize) -> Self {
         let mut node = self.descendant_for_byte_range(start, end);
-        while !node.is_named() && node.id != self.id {
+        if (node.id as usize) >= self.tree.node_count {
+            return node;
+        }
+        let mut remaining = self.tree.node_count;
+        while !node.is_named() && node.id != self.id && remaining > 0 {
+            remaining -= 1;
             let Some(parent) = node.parent() else {
                 break;
             };
+            if (parent.id as usize) >= self.tree.node_count {
+                break;
+            }
             node = parent;
         }
         node
     }
 
     pub fn children(self) -> Children<'t, 'g> {
+        let node = if (self.id as usize) < self.tree.node_count {
+            self.relative(self.data().first_child)
+        } else {
+            None
+        };
         Children {
-            node: self.relative(self.data().first_child),
+            node,
+            remaining: self.tree.node_count,
         }
     }
 
@@ -2341,13 +2486,23 @@ impl<'t, 'g> NodeRef<'t, 'g> {
 
 pub struct Children<'t, 'g> {
     node: Option<NodeRef<'t, 'g>>,
+    remaining: usize,
 }
 
 impl<'t, 'g> Iterator for Children<'t, 'g> {
     type Item = NodeRef<'t, 'g>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            self.node = None;
+            return None;
+        }
         let node = self.node?;
+        if (node.id as usize) >= node.tree.node_count {
+            self.node = None;
+            return None;
+        }
+        self.remaining -= 1;
         self.node = node.relative(node.data().next_sibling);
         Some(node)
     }
@@ -2382,8 +2537,15 @@ impl<'t, 'g> TreeCursor<'t, 'g> {
     }
 
     pub fn goto_first_child(&mut self) -> bool {
-        let child = self.tree.nodes[self.current as usize].first_child;
-        if child == abi::NONE {
+        let nodes = self.tree.nodes();
+        if self.depth as usize >= nodes.len() {
+            return false;
+        }
+        let Some(cur) = nodes.get(self.current as usize) else {
+            return false;
+        };
+        let child = cur.first_child;
+        if child == abi::NONE || (child as usize) >= nodes.len() {
             return false;
         }
         self.current = child;
@@ -2392,23 +2554,42 @@ impl<'t, 'g> TreeCursor<'t, 'g> {
     }
 
     pub fn goto_first_named_child(&mut self) -> bool {
-        let mut child = self.tree.nodes[self.current as usize].first_child;
-        while child != abi::NONE {
-            if self.tree.nodes[child as usize].flags & NODE_NAMED != 0 {
+        let nodes = self.tree.nodes();
+        if self.depth as usize >= nodes.len() {
+            return false;
+        }
+        let Some(cur) = nodes.get(self.current as usize) else {
+            return false;
+        };
+        let mut child = cur.first_child;
+        let mut remaining = nodes.len();
+        while child != abi::NONE && remaining > 0 {
+            remaining -= 1;
+            let Some(data) = nodes.get(child as usize) else {
+                return false;
+            };
+            if data.flags & NODE_NAMED != 0 {
                 self.current = child;
                 self.depth += 1;
                 return true;
             }
-            child = self.tree.nodes[child as usize].next_sibling;
+            child = data.next_sibling;
         }
         false
     }
 
     pub fn goto_first_child_for_byte(&mut self, byte: usize) -> Option<u32> {
-        let mut child = self.tree.nodes[self.current as usize].first_child;
+        let nodes = self.tree.nodes();
+        if self.depth as usize >= nodes.len() {
+            return None;
+        }
+        let cur = nodes.get(self.current as usize)?;
+        let mut child = cur.first_child;
         let mut index = 0u32;
-        while child != abi::NONE {
-            let data = &self.tree.nodes[child as usize];
+        let mut remaining = nodes.len();
+        while child != abi::NONE && remaining > 0 {
+            remaining -= 1;
+            let data = nodes.get(child as usize)?;
             if data.end_byte as usize > byte {
                 self.current = child;
                 self.depth += 1;
@@ -2424,8 +2605,12 @@ impl<'t, 'g> TreeCursor<'t, 'g> {
         if self.depth == 0 {
             return false;
         }
-        let sibling = self.tree.nodes[self.current as usize].next_sibling;
-        if sibling == abi::NONE {
+        let nodes = self.tree.nodes();
+        let Some(cur) = nodes.get(self.current as usize) else {
+            return false;
+        };
+        let sibling = cur.next_sibling;
+        if sibling == abi::NONE || (sibling as usize) >= nodes.len() {
             return false;
         }
         self.current = sibling;
@@ -2436,13 +2621,22 @@ impl<'t, 'g> TreeCursor<'t, 'g> {
         if self.depth == 0 {
             return false;
         }
-        let mut sibling = self.tree.nodes[self.current as usize].next_sibling;
-        while sibling != abi::NONE {
-            if self.tree.nodes[sibling as usize].flags & NODE_NAMED != 0 {
+        let nodes = self.tree.nodes();
+        let Some(cur) = nodes.get(self.current as usize) else {
+            return false;
+        };
+        let mut sibling = cur.next_sibling;
+        let mut remaining = nodes.len();
+        while sibling != abi::NONE && remaining > 0 {
+            remaining -= 1;
+            let Some(data) = nodes.get(sibling as usize) else {
+                return false;
+            };
+            if data.flags & NODE_NAMED != 0 {
                 self.current = sibling;
                 return true;
             }
-            sibling = self.tree.nodes[sibling as usize].next_sibling;
+            sibling = data.next_sibling;
         }
         false
     }
@@ -2451,8 +2645,12 @@ impl<'t, 'g> TreeCursor<'t, 'g> {
         if self.depth == 0 || self.current == self.root {
             return false;
         }
-        let parent = self.tree.nodes[self.current as usize].parent;
-        if parent == abi::NONE {
+        let nodes = self.tree.nodes();
+        let Some(cur) = nodes.get(self.current as usize) else {
+            return false;
+        };
+        let parent = cur.parent;
+        if parent == abi::NONE || (parent as usize) >= nodes.len() {
             return false;
         }
         self.current = parent;
@@ -2531,11 +2729,20 @@ fn next_effective_child(
     stack: &mut Vec<u32>,
     base: usize,
     cur: &mut u32,
+    remaining_steps: &mut usize,
 ) -> Option<u32> {
     loop {
         while *cur != abi::NONE {
+            let Some(next_budget) = remaining_steps.checked_sub(1) else {
+                *cur = abi::NONE;
+                return None;
+            };
+            *remaining_steps = next_budget;
             let id = *cur;
-            let data = &nodes[id as usize];
+            let Some(data) = nodes.get(id as usize) else {
+                *cur = abi::NONE;
+                return None;
+            };
             if data.flags & NODE_NAMED == 0 && data.first_child != abi::NONE {
                 if data.next_sibling != abi::NONE {
                     stack.push(data.next_sibling);
@@ -2571,6 +2778,9 @@ pub struct QueryMatch<'t, 'g> {
 
 impl Query {
     pub fn new(language: Language<'_>, source: &str) -> Result<Self, Error> {
+        if source.len() > MAX_QUERY_BYTES {
+            return Err(Error("query exceeds maximum byte length".into()));
+        }
         let mut parser = QueryParser {
             language,
             bytes: source.as_bytes(),
@@ -2629,7 +2839,10 @@ impl Query {
         captures: &mut Vec<QueryCapture<'a, 'g>>,
         eff_stack: &mut Vec<u32>,
     ) -> bool {
-        let node = &tree.nodes[node_id as usize];
+        let nodes = tree.nodes();
+        let Some(node) = nodes.get(node_id as usize) else {
+            return false;
+        };
         match pattern.matcher {
             PatternMatcher::Symbol(sym) => {
                 if node.symbol != sym {
@@ -2654,12 +2867,14 @@ impl Query {
             // Subsequence matching over pure structural child patterns is strictly greedy:
             // choosing the earliest matching child at each step dominates all later choices,
             // giving O(children + pattern_children) time and O(1) extra space with no backtracking.
-            let nodes = tree.nodes();
             let base = eff_stack.len();
             let mut cur = node.first_child;
+            let mut remaining_steps = nodes.len();
             let mut pat_idx = 0usize;
             while pat_idx < pattern.children.len() {
-                let Some(child_id) = next_effective_child(nodes, eff_stack, base, &mut cur) else {
+                let Some(child_id) =
+                    next_effective_child(nodes, eff_stack, base, &mut cur, &mut remaining_steps)
+                else {
                     eff_stack.truncate(base);
                     captures.truncate(checkpoint);
                     return false;
@@ -2831,6 +3046,9 @@ impl<'g, 's> QueryParser<'g, 's> {
     }
 
     fn parse_quoted(&mut self) -> Result<String, Error> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err(Error("expected '\"' in query".into()));
+        }
         self.pos += 1; // skip opening '"'
         let mut out = Vec::new();
         while self.pos < self.bytes.len() {
@@ -2839,6 +3057,9 @@ impl<'g, 's> QueryParser<'g, 's> {
             if b == b'"' {
                 return String::from_utf8(out)
                     .map_err(|_| Error("invalid UTF-8 in query string literal".into()));
+            }
+            if out.len() >= MAX_QUERY_LITERAL_BYTES {
+                return Err(Error("query string literal exceeds maximum length".into()));
             }
             if b == b'\\' {
                 let Some(&esc) = self.bytes.get(self.pos) else {
@@ -3103,5 +3324,177 @@ pub unsafe extern "C" fn ironoak_tree_point_for_byte(
     }
     if !col_out.is_null() {
         unsafe { *col_out = point.column };
+    }
+}
+
+#[cfg(test)]
+mod dos_unit_tests {
+    use super::*;
+
+    fn synthetic_tree(nodes: Vec<Node>, root: u32) -> Tree<'static> {
+        let node_count = nodes.len();
+        Tree {
+            language: Language::json(),
+            source: Some(Arc::new("[]".to_string())),
+            nodes,
+            node_count,
+            arena_owner: (0, 0),
+            root,
+            statistics: Statistics::default(),
+            line_starts: OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn corrupted_sibling_and_child_cycles_terminate_across_tree_walks() {
+        let root_sym = Language::json().symbol_for_name("document").unwrap();
+        let val_sym = Language::json().symbol_for_name("value").unwrap();
+        // Node 0 -> first_child=1; 1 -> next_sibling=2; 2 -> next_sibling=1 (sibling cycle).
+        // Node 1 also has first_child=0 (parent/child cycle), and node 1 is unnamed to stress
+        // next_effective_child.
+        let nodes = vec![
+            Node {
+                symbol: root_sym,
+                flags: NODE_NAMED,
+                start_byte: 0,
+                end_byte: 2,
+                first_child: 1,
+                last_child: 2,
+                next_sibling: abi::NONE,
+                parent: abi::NONE,
+            },
+            Node {
+                symbol: val_sym,
+                flags: 0,
+                start_byte: 0,
+                end_byte: 1,
+                first_child: 0,
+                last_child: 0,
+                next_sibling: 2,
+                parent: 2,
+            },
+            Node {
+                symbol: val_sym,
+                flags: 0,
+                start_byte: 1,
+                end_byte: 2,
+                first_child: abi::NONE,
+                last_child: abi::NONE,
+                next_sibling: 1,
+                parent: 1,
+            },
+        ];
+        let tree = synthetic_tree(nodes, 0);
+
+        let sexp = tree.sexp();
+        assert!(!sexp.is_empty());
+
+        let children_count = tree.root().children().count();
+        assert!(children_count <= tree.nodes().len());
+
+        let next_named = tree.root().children().next().unwrap().next_named_sibling();
+        assert!(next_named.is_none());
+
+        let desc = tree.root().descendant_for_byte_range(0, 1);
+        assert!(desc.id() < tree.nodes().len() as u32);
+
+        let named_desc = tree.root().named_descendant_for_byte_range(0, 1);
+        assert!(named_desc.id() < tree.nodes().len() as u32);
+
+        let mut cursor = tree.walk();
+        assert!(cursor.goto_first_child());
+        assert!(cursor.goto_first_child());
+        assert!(cursor.goto_first_child());
+        assert!(!cursor.goto_first_child());
+        assert!(cursor.goto_first_named_child() || cursor.depth() <= tree.nodes().len() as u32);
+        assert!(
+            cursor.goto_first_child_for_byte(0).is_some()
+                || cursor.depth() <= tree.nodes().len() as u32
+        );
+        let _ = cursor.goto_next_named_sibling();
+
+        let query = Query::new(Language::json(), "(document (value))").unwrap();
+        let _ = tree.query(&query);
+
+        let any_query = Query::new(Language::json(), "(_)").unwrap();
+        assert!(tree.query(&any_query).len() <= tree.nodes().len());
+    }
+
+    #[test]
+    fn corrupted_oob_indices_do_not_panic() {
+        let root_sym = Language::json().symbol_for_name("document").unwrap();
+        let bad_root_tree = synthetic_tree(
+            vec![Node {
+                symbol: root_sym,
+                flags: NODE_NAMED,
+                start_byte: 0,
+                end_byte: 2,
+                first_child: 99,
+                last_child: 99,
+                next_sibling: 99,
+                parent: 99,
+            }],
+            99,
+        );
+        assert_eq!(bad_root_tree.sexp(), "");
+        let q = Query::new(Language::json(), "(_)").unwrap();
+        assert!(bad_root_tree.query(&q).is_empty());
+        assert_eq!(bad_root_tree.root().children().count(), 0);
+        assert_eq!(
+            bad_root_tree.root().descendant_for_byte_range(0, 1).id(),
+            99
+        );
+        assert_eq!(
+            bad_root_tree
+                .root()
+                .named_descendant_for_byte_range(0, 1)
+                .id(),
+            99
+        );
+
+        let bad_child_tree = synthetic_tree(
+            vec![Node {
+                symbol: root_sym,
+                flags: NODE_NAMED,
+                start_byte: 0,
+                end_byte: 2,
+                first_child: 42,
+                last_child: 42,
+                next_sibling: 42,
+                parent: 42,
+            }],
+            0,
+        );
+        assert!(!bad_child_tree.sexp().is_empty());
+        let mut c = bad_child_tree.walk();
+        assert!(!c.goto_first_child());
+        assert!(!c.goto_first_named_child());
+        assert!(c.goto_first_child_for_byte(0).is_none());
+        assert!(!c.goto_next_sibling());
+        assert!(!c.goto_next_named_sibling());
+        assert!(!c.goto_parent());
+    }
+
+    #[test]
+    fn try_grow_vec_and_try_grow_for_status_reject_caps_and_overflow() {
+        let mut v: Vec<u8> = Vec::new();
+        assert!(!try_grow_vec(&mut v, usize::MAX, 0));
+        assert!(v.is_empty());
+
+        let mut parser = Parser::new(Language::json());
+        parser.node_capacity = MAX_AUTO_NODES;
+        let ambig = abi::AmbiguityState {
+            decisions: std::ptr::null_mut(),
+            decision_capacity: 0,
+            decision_count: 0,
+            active_depth: 0,
+            attempt_capacity: 0,
+            attempts: 0,
+            reserved: 0,
+        };
+        assert!(!parser.try_grow_for_status(abi::NODE_CAPACITY, &ambig));
+        assert!(!parser.try_grow_for_status(abi::INVALID_TABLE, &ambig));
+        assert!(!parser.try_grow_for_status(STATUS_RESUME_FALLBACK, &ambig));
+        assert_eq!(parser.node_capacity, MAX_AUTO_NODES);
     }
 }

@@ -21,6 +21,9 @@ const LARGE_FILE_BYTES: usize = 8 * 1024;
 /// Maximum micro-batch size when claiming small files at the LPT tail.
 const MAX_SMALL_BATCH: usize = 4;
 
+/// Hard upper bound on spawned worker threads to prevent thread/stack exhaustion.
+const MAX_PARALLEL_WORKERS: usize = 256;
+
 /// Configuration for host-adaptive parallel batch parsing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParallelConfig {
@@ -71,7 +74,8 @@ pub fn choose_workers_for_lengths(
         host_parallelism()
     } else {
         max_workers
-    };
+    }
+    .min(MAX_PARALLEL_WORKERS);
     if cap <= 1 {
         return 1;
     }
@@ -223,7 +227,7 @@ impl<'g> ParallelParser<'g> {
                     thread::Builder::new()
                         .stack_size(16 * 1024 * 1024)
                         .spawn_scoped(scope, move || {
-                            let mut local = Vec::with_capacity(n / workers + 4);
+                            let mut local = Vec::with_capacity((n / workers).saturating_add(4));
                             loop {
                                 let cur = cursor_ref.load(Ordering::Relaxed);
                                 if cur >= n {
@@ -235,7 +239,7 @@ impl<'g> ParallelParser<'g> {
                                 if start >= n {
                                     break;
                                 }
-                                let end = (start + batch).min(n);
+                                let end = start.saturating_add(batch).min(n);
                                 for &orig_idx in &order_ref[start..end] {
                                     let res = parser.parse(sources[orig_idx].as_ref());
                                     local.push((orig_idx, f_ref(orig_idx, res)));
@@ -320,7 +324,7 @@ where
                     .stack_size(16 * 1024 * 1024)
                     .spawn_scoped(scope, move || {
                         let mut cache: HashMap<usize, Parser<'g>> = HashMap::new();
-                        let mut local = Vec::with_capacity(n / workers + 4);
+                        let mut local = Vec::with_capacity((n / workers).saturating_add(4));
                         loop {
                             let cur = cursor_ref.load(Ordering::Relaxed);
                             if cur >= n {
@@ -331,7 +335,7 @@ where
                             if start >= n {
                                 break;
                             }
-                            let end = (start + batch).min(n);
+                            let end = start.saturating_add(batch).min(n);
                             for &orig_idx in &order_ref[start..end] {
                                 let (lang, src) = &inputs[orig_idx];
                                 let key = lang.grammar_key();
@@ -371,7 +375,7 @@ fn claim_batch(head_len: usize, remaining: usize, workers: usize) -> usize {
     if head_len > LARGE_FILE_BYTES {
         1
     } else {
-        (remaining / (workers * 4)).clamp(1, MAX_SMALL_BATCH)
+        (remaining / workers.saturating_mul(4).max(1)).clamp(1, MAX_SMALL_BATCH)
     }
 }
 
