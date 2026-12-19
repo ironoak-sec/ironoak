@@ -1,5 +1,7 @@
 //! Balanced-token-tree frontend for Kotlin, Swift, and Ruby.
 
+use std::collections::HashSet;
+
 use ironoak::{NodeRef, Tree};
 
 use crate::ir::{
@@ -229,6 +231,16 @@ fn parse_import(
 }
 
 fn lower_rb_class(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirClass {
+    if d >= MAX_DEPTH {
+        return class_new(
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            cx.span(n),
+        );
+    }
     let inner = inner_items(n);
     let (mut name, mut bases, mut start) = (String::new(), Vec::new(), 0usize);
     if let Some(&f) = inner.first() {
@@ -279,14 +291,19 @@ fn lower_rb_method(
     f.is_static = is_static;
     f.is_constructor = f.is_method && f.name == "initialize";
     f.is_test = false;
+    if d >= MAX_DEPTH {
+        return f;
+    }
     if let Some(pn) = find_first(n, |c| c.kind() == "method_parameters") {
-        for item in flatten_kinds(pn, FLAT_SPINE)
+        let mut seen = HashSet::new();
+        for item in inner_items(pn)
             .into_iter()
             .filter(|c| c.kind() == "identifier")
         {
-            let p = cx.trim(item).to_string();
-            if !f.params.iter().any(|x| x.name == p) {
-                f.params.push(param_new(p, None, None, cx.span(item)));
+            let raw = cx.trim(item);
+            if seen.insert(raw) {
+                f.params
+                    .push(param_new(raw.to_string(), None, None, cx.span(item)));
             }
         }
     }
@@ -319,7 +336,7 @@ fn lower_flat_class(
     }
     let (mut fields, mut methods, mut end_sp) =
         (Vec::new(), Vec::new(), cx.span(items[j.saturating_sub(1)]));
-    if j < items.len() && items[j].kind() == "block" {
+    if d < MAX_DEPTH && j < items.len() && items[j].kind() == "block" {
         end_sp = cx.span(items[j]);
         let (body, mut bi, mut ma, mut mm) = (inner_items(items[j]), 0, Vec::new(), Vec::new());
         while bi < body.len() {
@@ -430,6 +447,9 @@ fn lower_flat_fn(
         .any(|m| matches!(m.as_str(), "async" | "suspend"));
     f.is_constructor = is_ctor;
     f.is_test = f.annotations.iter().any(|a| is_test_annotation(a));
+    if d >= MAX_DEPTH {
+        return (f, j);
+    }
     while j < items.len() && items[j].kind() != "block" {
         let t = cx.trim(items[j]);
         if items[j].kind() == "parenthesized" && f.params.is_empty() {
@@ -927,7 +947,25 @@ fn stmt_end(cx: Ctx<'_>, items: &[NodeRef<'_, '_>], start: usize) -> usize {
     j
 }
 
-fn lower_expr(cx: Ctx<'_>, sl: &[NodeRef<'_, '_>], d: usize) -> HirExpr {
+fn bin_prec(tok: &str) -> Option<(usize, BinOp)> {
+    for (p, ops) in PRECS.iter().enumerate() {
+        if ops.contains(&tok) {
+            return parse_bin_op(tok).map(|op| (p, op));
+        }
+    }
+    None
+}
+
+fn fold_bin_op(vals: &mut Vec<HirExpr>, op: BinOp) {
+    if vals.len() >= 2 {
+        let right = vals.pop().unwrap();
+        let left = vals.pop().unwrap();
+        let sp = left.span().merge(right.span());
+        vals.push(bin_e(op, left, right, sp));
+    }
+}
+
+fn lower_expr(cx: Ctx<'_>, mut sl: &[NodeRef<'_, '_>], d: usize) -> HirExpr {
     if sl.is_empty() {
         return lit_e(HirLiteral::Null, Span::default());
     }
@@ -941,51 +979,121 @@ fn lower_expr(cx: Ctx<'_>, sl: &[NodeRef<'_, '_>], d: usize) -> HirExpr {
             span,
         );
     }
-    if sl.len() >= 2 && cx.trim(sl[0]) == "await" {
-        return HirExpr::Await {
-            expr: Box::new(lower_expr(cx, &sl[1..], d + 1)),
+    let mut awaits = 0usize;
+    while sl.len() >= 2 && cx.trim(sl[0]) == "await" {
+        awaits += 1;
+        sl = &sl[1..];
+    }
+    let mut acc = lower_range_expr(cx, sl, d);
+    for _ in 0..awaits {
+        acc = HirExpr::Await {
+            expr: Box::new(acc),
             span,
         };
     }
-    if let Some(rp) = sl
-        .iter()
-        .position(|n| matches!(cx.trim(*n), ".." | "..<" | "..."))
-    {
-        let op = cx.trim(sl[rp]);
-        let inclusive = match (cx.lang, op) {
-            ("swift", "...") | ("kotlin", "..") | ("ruby", "..") => true,
-            ("swift", "..<") | ("kotlin", "..<") | ("ruby", "...") => false,
-            _ => op != "..<",
-        };
-        let start = (rp > 0).then(|| Box::new(lower_expr(cx, &sl[..rp], d + 1)));
-        let end = (rp + 1 < sl.len()).then(|| Box::new(lower_expr(cx, &sl[rp + 1..], d + 1)));
-        return HirExpr::Range {
+    acc
+}
+
+fn lower_range_expr(cx: Ctx<'_>, sl: &[NodeRef<'_, '_>], d: usize) -> HirExpr {
+    let mut segs: Vec<(&[NodeRef<'_, '_>], Option<bool>)> = Vec::new();
+    let mut seg_start = 0usize;
+    for (i, &n) in sl.iter().enumerate() {
+        let op = cx.trim(n);
+        if matches!(op, ".." | "..<" | "...") {
+            let inclusive = match (cx.lang, op) {
+                ("swift", "...") | ("kotlin", "..") | ("ruby", "..") => true,
+                ("swift", "..<") | ("kotlin", "..<") | ("ruby", "...") => false,
+                _ => op != "..<",
+            };
+            segs.push((&sl[seg_start..i], Some(inclusive)));
+            seg_start = i + 1;
+        }
+    }
+    if segs.is_empty() {
+        return lower_binary_expr(cx, sl, d);
+    }
+    let span = cx.span(sl[0]).merge(cx.span(*sl.last().unwrap()));
+    let mut acc =
+        (seg_start < sl.len()).then(|| Box::new(lower_binary_expr(cx, &sl[seg_start..], d)));
+    for (seg, inc_opt) in segs.into_iter().rev() {
+        let inclusive = inc_opt.unwrap_or(true);
+        let start = (!seg.is_empty()).then(|| Box::new(lower_binary_expr(cx, seg, d)));
+        let end = acc;
+        acc = Some(Box::new(HirExpr::Range {
             start,
             end,
             inclusive,
             span,
-        };
+        }));
     }
-    for prec in PRECS {
-        for idx in (1..sl.len().saturating_sub(1)).rev() {
-            let tok = cx.trim(sl[idx]);
-            if prec.contains(&tok)
-                && let Some(op) = parse_bin_op(tok)
-            {
-                return bin_e(
-                    op,
-                    lower_expr(cx, &sl[..idx], d + 1),
-                    lower_expr(cx, &sl[idx + 1..], d + 1),
-                    span,
-                );
+    *acc.unwrap()
+}
+
+fn lower_binary_expr(cx: Ctx<'_>, sl: &[NodeRef<'_, '_>], d: usize) -> HirExpr {
+    if sl.is_empty() {
+        return lit_e(HirLiteral::Null, Span::default());
+    }
+    let mut vals: Vec<HirExpr> = Vec::new();
+    let mut ops: Vec<(usize, BinOp)> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut all_unary = true;
+    let last_idx = sl.len().saturating_sub(1);
+    for (idx, &n) in sl.iter().enumerate() {
+        let tok = cx.trim(n);
+        if idx > seg_start
+            && idx < last_idx
+            && !all_unary
+            && let Some((prec, op)) = bin_prec(tok)
+        {
+            vals.push(lower_primary_expr(cx, &sl[seg_start..idx], d));
+            while let Some(&(top_prec, _)) = ops.last() {
+                if top_prec >= prec {
+                    let (_, top_op) = ops.pop().unwrap();
+                    fold_bin_op(&mut vals, top_op);
+                } else {
+                    break;
+                }
             }
+            ops.push((prec, op));
+            seg_start = idx + 1;
+            all_unary = true;
+            continue;
+        }
+        if parse_unary_op(tok).is_none() {
+            all_unary = false;
         }
     }
-    if sl.len() >= 2
+    if ops.is_empty() {
+        return lower_primary_expr(cx, sl, d);
+    }
+    vals.push(lower_primary_expr(cx, &sl[seg_start..], d));
+    while let Some((_, op)) = ops.pop() {
+        fold_bin_op(&mut vals, op);
+    }
+    vals.pop()
+        .unwrap_or_else(|| lit_e(HirLiteral::Null, Span::default()))
+}
+
+fn lower_primary_expr(cx: Ctx<'_>, mut sl: &[NodeRef<'_, '_>], d: usize) -> HirExpr {
+    if sl.is_empty() {
+        return lit_e(HirLiteral::Null, Span::default());
+    }
+    let span = cx.span(sl[0]).merge(cx.span(*sl.last().unwrap()));
+    let mut unaries = Vec::new();
+    while sl.len() >= 2
         && let Some(op) = parse_unary_op(cx.trim(sl[0]))
     {
-        return un_e(op, lower_expr(cx, &sl[1..], d + 1), span);
+        unaries.push(op);
+        sl = &sl[1..];
     }
+    let mut acc = lower_postfix_expr(cx, sl, span, d);
+    for op in unaries.into_iter().rev() {
+        acc = un_e(op, acc, span);
+    }
+    acc
+}
+
+fn lower_postfix_expr(cx: Ctx<'_>, sl: &[NodeRef<'_, '_>], span: Span, d: usize) -> HirExpr {
     let (mut expr, mut idx) = (lower_atom(cx, sl[0], d + 1), 1);
     while idx < sl.len() {
         let (cur, k, t) = (sl[idx], sl[idx].kind(), cx.trim(sl[idx]));
@@ -1050,6 +1158,9 @@ fn lower_expr(cx: Ctx<'_>, sl: &[NodeRef<'_, '_>], d: usize) -> HirExpr {
 
 fn lower_atom(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirExpr {
     let (span, text) = (cx.span(n), cx.trim(n));
+    if d >= MAX_DEPTH {
+        return raw_e(text, span);
+    }
     match n.kind() {
         "parenthesized" => lower_expr(cx, &inner_items(n), d + 1),
         "bracketed" | "array" => HirExpr::List {
@@ -1082,6 +1193,14 @@ fn lower_atom(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirExpr {
 }
 
 fn lower_closure(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirExpr {
+    if d >= MAX_DEPTH {
+        return HirExpr::Closure {
+            params: Vec::new(),
+            body: Vec::new(),
+            is_async: false,
+            span: cx.span(n),
+        };
+    }
     let inner = inner_items(n);
     let (mut params, mut start) = (Vec::new(), 0usize);
     if let Some(a) = inner
@@ -1114,6 +1233,9 @@ fn lower_closure(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirExpr {
 
 fn lower_string(cx: Ctx<'_>, n: NodeRef<'_, '_>, d: usize) -> HirExpr {
     let (span, text) = (cx.span(n), cx.trim(n));
+    if d >= MAX_DEPTH {
+        return raw_e(text, span);
+    }
     if find_first(n, |c| c.kind() == "interpolation").is_none() {
         if cx.lang == "kotlin"
             && text.starts_with('"')

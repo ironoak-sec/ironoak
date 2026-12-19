@@ -5,6 +5,8 @@
 //! one structural engine driven by [`crate::roles::SyntaxRole`]. Zero security,
 //! taint, sink, sanitizer, or library logic lives in this crate.
 
+use std::collections::HashSet;
+
 use ironoak::{NodeRef, Tree};
 
 use crate::ir::{
@@ -335,7 +337,8 @@ fn walk_scope(cx: Ctx<'_>, root: N<'_, '_>, sc: &mut Scope<'_>) {
         {
             continue;
         }
-        let descend = (r == SyntaxRole::ShellPipeline && !has_direct_pipe(cx, n))
+        let no_direct_pipe = r == SyntaxRole::ShellPipeline && !has_direct_pipe(cx, n);
+        let descend = no_direct_pipe
             || (r == SyntaxRole::Binary && cx.ne(n).len() == 1)
             || (r == SyntaxRole::Block && matches!(sc, Scope::Class(..)))
             || (r == SyntaxRole::Transparent
@@ -345,7 +348,11 @@ fn walk_scope(cx: Ctx<'_>, root: N<'_, '_>, sc: &mut Scope<'_>) {
                     && (leading_kw(cx, n).is_some() || is_labeled_stmt_wrap(cx, n)))
                 && !(k == "and_or" && cx.lang == "bash" && cx.ne(n).len() > 1));
         if descend {
-            work.extend(rev(cx.ne(n)));
+            if no_direct_pipe {
+                work.extend(rev(cx.flat(cx.ne(n), "pipeline pipeline_stages")));
+            } else {
+                work.extend(rev(cx.ne(n)));
+            }
             continue;
         }
         let (a, m) = (std::mem::take(&mut anns), std::mem::take(&mut mods));
@@ -1232,6 +1239,7 @@ fn class_decl(
         None,
         false,
     );
+    let mut seen_bases = HashSet::new();
     for x in cx.ne(root) {
         let (k, t, r) = (x.kind(), cx.trim(x), cx.role(x));
         match r {
@@ -1246,6 +1254,7 @@ fn class_decl(
                     if let HirExpr::Ident { name: b, .. } | HirExpr::Field { field: b, .. } =
                         a.value
                     {
+                        seen_bases.insert(b.clone());
                         bases.push(b);
                     }
                 }
@@ -1268,7 +1277,7 @@ fn class_decl(
                     let b = cx.trim(id);
                     if is_ident_text(b)
                         && !in_words("extends implements public private protected", b)
-                        && !bases.iter().any(|y| y == b)
+                        && seen_bases.insert(b.into())
                     {
                         bases.push(b.into());
                     }
@@ -1613,43 +1622,68 @@ fn import(cx: Ctx<'_>, n: N<'_, '_>, out: &mut Vec<HirImport>) {
 // =============================================================================
 
 fn if_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
-    let (sp, kids, c) = (cx.span(n), cx.ne(n), cx.dn());
-    if cx.lang == "bash" {
-        let (mut cs, mut tb, mut eb, mut ph) = (Vec::new(), Vec::new(), Vec::new(), 0usize);
-        for x in kids {
-            match cx.trim(x) {
-                "if" | "elif" | "fi" | ";" => {}
-                "then" => ph = 1,
-                "else" => ph = 2,
-                _ if x.kind() == "if_tail" => {
-                    let tk = cx.ne(x);
-                    if tk.first().is_some_and(|y| cx.trim(*y) == "elif") {
-                        eb = vec![if_stmt(c, x)];
-                    } else {
-                        for s in tk {
-                            if !matches!(cx.trim(s), "else" | "fi") {
-                                eb.extend(block(c, s));
-                            }
-                        }
-                    }
-                }
-                _ => [(&mut cs), (&mut tb), (&mut eb)][ph.min(2)].extend(block(c, x)),
-            }
-        }
-        let cond = cs
-            .into_iter()
-            .find_map(|s| match s {
-                HirStmt::Expr { expr, .. } => Some(expr),
-                _ => None,
-            })
-            .unwrap_or_else(|| lit_e(HirLiteral::Bool(true), sp));
+    let (sp, c) = (cx.span(n), cx.dn());
+    if cx.d >= MAX_DEPTH {
         return HirStmt::If {
-            cond,
-            then_body: tb,
-            else_body: eb,
+            cond: lit_e(HirLiteral::Bool(true), sp),
+            then_body: Vec::new(),
+            else_body: Vec::new(),
             span: sp,
         };
     }
+    if cx.lang == "bash" {
+        let mut chain: Vec<(HirExpr, Vec<HirStmt>, Span)> = Vec::new();
+        let mut eb = Vec::new();
+        let mut cur_node = Some(n);
+        while let Some(node) = cur_node.take() {
+            let nsp = cx.span(node);
+            let (mut cs, mut tb, mut ph) = (Vec::new(), Vec::new(), 0usize);
+            for x in cx.ne(node) {
+                match cx.trim(x) {
+                    "if" | "elif" | "fi" | ";" => {}
+                    "then" => ph = 1,
+                    "else" => ph = 2,
+                    _ if x.kind() == "if_tail" => {
+                        let tk = cx.ne(x);
+                        if tk.first().is_some_and(|y| cx.trim(*y) == "elif") {
+                            cur_node = Some(x);
+                        } else {
+                            for s in tk {
+                                if !matches!(cx.trim(s), "else" | "fi") {
+                                    eb.extend(block(c, s));
+                                }
+                            }
+                        }
+                    }
+                    _ => [(&mut cs), (&mut tb), (&mut eb)][ph.min(2)].extend(block(c, x)),
+                }
+            }
+            let cond = cs
+                .into_iter()
+                .find_map(|s| match s {
+                    HirStmt::Expr { expr, .. } => Some(expr),
+                    _ => None,
+                })
+                .unwrap_or_else(|| lit_e(HirLiteral::Bool(true), nsp));
+            chain.push((cond, tb, nsp));
+        }
+        let mut acc = eb;
+        for (cond, then_body, nsp) in chain.into_iter().rev() {
+            acc = vec![HirStmt::If {
+                cond,
+                then_body,
+                else_body: acc,
+                span: nsp,
+            }];
+        }
+        return acc.pop().unwrap_or(HirStmt::If {
+            cond: lit_e(HirLiteral::Bool(true), sp),
+            then_body: Vec::new(),
+            else_body: Vec::new(),
+            span: sp,
+        });
+    }
+    let kids = cx.ne(n);
     let (mut cond, mut tb, mut eb, mut elifs) = (None, Vec::new(), Vec::new(), Vec::new());
     let (mut in_else, mut in_p, mut had_p) = (false, false, false);
     for x in kids {
@@ -2005,7 +2039,6 @@ fn try_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
 
 fn scoped_resource_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
     let (sp, c, mut resources, mut body) = (cx.span(n), cx.dn(), Vec::new(), Vec::new());
-    let flat_kids = cx.flat(cx.ne(n), TRY_FLAT);
     let mut is_async = false;
     let mut kind = match n.kind() {
         "with_statement" => ResourceScopeKind::With,
@@ -2014,6 +2047,16 @@ fn scoped_resource_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
         "fixed_statement" => ResourceScopeKind::Fixed,
         _ => ResourceScopeKind::Using,
     };
+    if cx.d >= MAX_DEPTH {
+        return HirStmt::ScopedResource {
+            kind,
+            resources,
+            body,
+            is_async,
+            span: sp,
+        };
+    }
+    let flat_kids = cx.flat(cx.ne(n), TRY_FLAT);
     let mut saw_resource_expr = false;
     for x in flat_kids {
         let (k, t, r) = (x.kind(), cx.trim(x), cx.role(x));
@@ -2390,7 +2433,7 @@ fn compound_expr(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
     match (k0, kl) {
         ("[", "]") => return list_expr(c, n),
         ("{", "}") => {
-            return if text.contains(':') || text.contains("=>") {
+            return if has_direct_map_entry(cx, n) {
                 map_expr(c, n)
             } else {
                 list_expr(c, n)
@@ -2573,6 +2616,9 @@ fn csharp_interp(lang: &str, text: &str, sp: Span) -> HirExpr {
 
 fn template(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
     let (sp, k, c) = (cx.span(n), n.kind(), cx.dn());
+    if cx.d >= MAX_DEPTH {
+        return raw_e(cx.trim(n), sp);
+    }
     if matches!(
         k,
         "adjacent_text_strings" | "adjacent_bytes_strings" | "concatenated_string"
@@ -2983,7 +3029,7 @@ fn new_expr(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
             }
             _ => {
                 if in_words(NEW_INIT_K, x.kind()) {
-                    args.push(pos_arg(if ct.contains(':') {
+                    args.push(pos_arg(if has_direct_map_entry(cx, x) {
                         map_expr(c, x)
                     } else {
                         list_expr(c, x)
@@ -3052,13 +3098,20 @@ fn closure(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
     }
 }
 
+fn has_direct_map_entry(cx: Ctx<'_>, n: N<'_, '_>) -> bool {
+    cx.flat(cx.ne(n), MAP_FLAT)
+        .into_iter()
+        .any(|x| in_words(MAP_ENTRY_K, x.kind()) || matches!(cx.trim(x), ":" | "=>"))
+}
+
 fn list_expr(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
     let c = cx.dn();
-    if n.kind() == "array_literal" && find_first(n, |x| cx.trim(x) == "=>").is_some() {
+    let flat = cx.flat(cx.ne(n), LIST_FLAT);
+    if n.kind() == "array_literal" && flat.iter().any(|x| cx.trim(*x) == "=>") {
         return map_expr(c, n);
     }
     let mut elements = Vec::new();
-    for x in cx.flat(cx.ne(n), LIST_FLAT) {
+    for x in flat {
         if in_words("[ ] ( ) { } , array", cx.trim(x)) {
             continue;
         }
@@ -3259,6 +3312,9 @@ fn shell_test(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
 
 fn shell_word(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
     let (sp, c) = (cx.span(n), cx.dn());
+    if cx.d >= MAX_DEPTH {
+        return lit_e(HirLiteral::Str(cx.trim(n).into()), sp);
+    }
     let pcs = cx.flat(vec![n], SHELL_WORD_FLAT);
     if pcs.len() == 1 {
         let p = pcs[0];
@@ -3291,6 +3347,9 @@ fn bash_dq(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
         0usize,
         rev(cx.kids(n)),
     );
+    if cx.d >= MAX_DEPTH {
+        return lit_e(HirLiteral::Str(cx.trim(n).into()), sp);
+    }
     while let Some(x) = st.pop() {
         match x.kind() {
             "double_quote_parts" => st.extend(rev(cx.kids(x))),
@@ -3417,71 +3476,199 @@ pub(crate) fn extract_decl_flags(
     (vis, is_static, is_extern, is_exported)
 }
 
-fn parse_const_macro(lang: &str, raw: &str) -> Option<HirLiteral> {
-    let mut s = raw.trim();
-    // Strip outer balanced parentheses: `#define MAX_BUF (64)`
-    while s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
-        let inner = &s[1..s.len() - 1];
-        let mut depth = 0i32;
-        let mut balanced = true;
-        for ch in inner.chars() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth < 0 {
-                        balanced = false;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if balanced && depth == 0 {
-            s = inner.trim();
-        } else {
+fn strip_outer_parens(s: &str) -> &str {
+    let s = s.trim();
+    let mut leading_opens = Vec::new();
+    for (idx, ch) in s.char_indices() {
+        if ch == '(' {
+            leading_opens.push(idx);
+        } else if !ch.is_whitespace() {
             break;
         }
     }
+    let mut trailing_closes = Vec::new();
+    for (idx, ch) in s.char_indices().rev() {
+        if ch == ')' {
+            trailing_closes.push(idx);
+        } else if !ch.is_whitespace() {
+            break;
+        }
+    }
+    let max_pairs = leading_opens.len().min(trailing_closes.len());
+    if max_pairs == 0 {
+        return s;
+    }
+    let mid_start = leading_opens[max_pairs - 1] + 1;
+    let mid_end = trailing_closes[max_pairs - 1];
+    if mid_start > mid_end {
+        return s;
+    }
+    let (mut depth, mut min_depth) = (0isize, 0isize);
+    for ch in s[mid_start..mid_end].chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < min_depth {
+                    min_depth = depth;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return s;
+    }
+    let strip = max_pairs.saturating_sub((-min_depth).max(0) as usize);
+    if strip == 0 {
+        s
+    } else {
+        s[leading_opens[strip - 1] + 1..trailing_closes[strip - 1]].trim()
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ConstOp {
+    LParen,
+    Neg,
+    Pos,
+    Shl,
+    Shr,
+    Add,
+    Sub,
+    Mul,
+}
+
+impl ConstOp {
+    fn prec(self) -> u8 {
+        match self {
+            Self::LParen => 0,
+            Self::Shl | Self::Shr => 1,
+            Self::Add | Self::Sub => 2,
+            Self::Mul => 3,
+            Self::Neg | Self::Pos => 4,
+        }
+    }
+    fn is_unary(self) -> bool {
+        matches!(self, Self::Neg | Self::Pos)
+    }
+}
+
+fn apply_const_op(vals: &mut Vec<i64>, op: ConstOp) -> Option<()> {
+    if op.is_unary() {
+        let v = vals.pop()?;
+        let r = match op {
+            ConstOp::Neg => v.checked_neg()?,
+            ConstOp::Pos => v,
+            _ => return None,
+        };
+        vals.push(r);
+    } else {
+        let b = vals.pop()?;
+        let a = vals.pop()?;
+        let r = match op {
+            ConstOp::Shl => (0..64).contains(&b).then(|| a.checked_shl(b as u32))??,
+            ConstOp::Shr => (0..64).contains(&b).then(|| a.checked_shr(b as u32))??,
+            ConstOp::Mul => a.checked_mul(b)?,
+            ConstOp::Add => a.checked_add(b)?,
+            ConstOp::Sub => a.checked_sub(b)?,
+            _ => return None,
+        };
+        vals.push(r);
+    }
+    Some(())
+}
+
+fn parse_const_int_expr(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    let mut vals: Vec<i64> = Vec::new();
+    let mut ops: Vec<ConstOp> = Vec::new();
+    let mut prev_val = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            ops.push(ConstOp::LParen);
+            prev_val = false;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            loop {
+                match ops.pop()? {
+                    ConstOp::LParen => break,
+                    op => apply_const_op(&mut vals, op)?,
+                }
+            }
+            prev_val = true;
+            i += 1;
+            continue;
+        }
+        let op_opt = if bytes[i..].starts_with(b"<<") {
+            Some((ConstOp::Shl, 2))
+        } else if bytes[i..].starts_with(b">>") {
+            Some((ConstOp::Shr, 2))
+        } else if b == b'*' {
+            Some((ConstOp::Mul, 1))
+        } else if b == b'+' {
+            Some((if prev_val { ConstOp::Add } else { ConstOp::Pos }, 1))
+        } else if b == b'-' {
+            Some((if prev_val { ConstOp::Sub } else { ConstOp::Neg }, 1))
+        } else {
+            None
+        };
+        if let Some((op, step)) = op_opt {
+            if op.is_unary() {
+                ops.push(op);
+            } else {
+                if !prev_val {
+                    return None;
+                }
+                while let Some(&top) = ops.last() {
+                    if top != ConstOp::LParen && top.prec() >= op.prec() {
+                        ops.pop();
+                        apply_const_op(&mut vals, top)?;
+                    } else {
+                        break;
+                    }
+                }
+                ops.push(op);
+            }
+            prev_val = false;
+            i += step;
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            vals.push(parse_int_lit(&s[start..i])?);
+            prev_val = true;
+            continue;
+        }
+        return None;
+    }
+    while let Some(op) = ops.pop() {
+        if op == ConstOp::LParen {
+            return None;
+        }
+        apply_const_op(&mut vals, op)?;
+    }
+    (vals.len() == 1).then(|| vals[0])
+}
+
+fn parse_const_macro(lang: &str, raw: &str) -> Option<HirLiteral> {
+    let s = strip_outer_parens(raw);
     if let Some(lit) = parse_literal(lang, s) {
         return Some(lit);
     }
-    // Negative integer literal `#define ERR (-1)`
-    if let Some(rest) = s.strip_prefix('-')
-        && let Some(v) = parse_int_lit(rest.trim())
-    {
-        return v.checked_neg().map(HirLiteral::Int);
-    }
-    // Simple constant integer binary expression (`1 << 10`, `4 * 1024`, `1024 + 64`, `1024 - 1`)
-    for (op, f) in [
-        (
-            "<<",
-            (|a: i64, b: i64| {
-                (0..64)
-                    .contains(&b)
-                    .then(|| a.checked_shl(b as u32))
-                    .flatten()
-            }) as fn(i64, i64) -> Option<i64>,
-        ),
-        (">>", |a, b| {
-            (0..64)
-                .contains(&b)
-                .then(|| a.checked_shr(b as u32))
-                .flatten()
-        }),
-        ("*", |a, b| a.checked_mul(b)),
-        ("+", |a, b| a.checked_add(b)),
-        ("-", |a, b| a.checked_sub(b)),
-    ] {
-        if let Some((l, r)) = s.split_once(op)
-            && let Some(HirLiteral::Int(a)) = parse_const_macro(lang, l)
-            && let Some(HirLiteral::Int(b)) = parse_const_macro(lang, r)
-            && let Some(res) = f(a, b)
-        {
-            return Some(HirLiteral::Int(res));
-        }
-    }
-    None
+    // Constant integer expression (`-1`, `1 << 10`, `4 * 1024`, `1024 + 64`, `1024 - 1`)
+    parse_const_int_expr(s).map(HirLiteral::Int)
 }
 
 fn push_lit(parts: &mut Vec<HirTemplatePart>, s: String) {
@@ -3551,14 +3738,32 @@ fn lit_or_id(lang: &str, t: &str, sp: Span) -> HirExpr {
 }
 
 fn parse_mini_expr(lang: &str, t: &str, sp: Span) -> HirExpr {
-    let t = t.trim();
-    if let Some(v) = parse_literal(lang, t) {
+    let mut cur = t.trim();
+    if let Some(v) = parse_literal(lang, cur) {
         return lit_e(v, sp);
     }
-    if let Some((b, f)) = t.rsplit_once('.') {
-        return fld_e(parse_mini_expr(lang, b, sp), f.trim().into(), false, sp);
+    let mut dot_count = cur.bytes().filter(|&b| b == b'.').count();
+    let mut fields = Vec::new();
+    let mut base = None;
+    while let Some((b, f)) = cur.rsplit_once('.') {
+        fields.push(f.trim());
+        dot_count = dot_count.saturating_sub(1);
+        cur = b.trim();
+        let maybe_lit = dot_count <= 1
+            || matches!(
+                cur.as_bytes().first(),
+                Some(b'"' | b'\'' | b'`' | b'/' | b'$' | b'@' | b'#')
+            );
+        if maybe_lit && let Some(v) = parse_literal(lang, cur) {
+            base = Some(lit_e(v, sp));
+            break;
+        }
     }
-    id_e(norm_id(lang, t), sp)
+    let mut acc = base.unwrap_or_else(|| id_e(norm_id(lang, cur), sp));
+    for f in fields.into_iter().rev() {
+        acc = fld_e(acc, f.into(), false, sp);
+    }
+    acc
 }
 
 pub(crate) fn is_test_annotation(ann: &str) -> bool {
@@ -3719,14 +3924,26 @@ pub(crate) fn parse_unary_op(op: &str) -> Option<UnaryOp> {
 }
 
 pub(crate) fn expr_to_target(expr: HirExpr) -> HirTarget {
+    expr_to_target_d(expr, 0)
+}
+
+fn expr_to_target_d(mut expr: HirExpr, depth: usize) -> HirTarget {
+    while let HirExpr::Deref { expr: inner, .. } = expr {
+        expr = *inner;
+    }
+    if depth >= MAX_DEPTH {
+        return HirTarget::Wildcard;
+    }
     match expr {
         HirExpr::Ident { name, .. } => id_or_wild(name),
         HirExpr::Field { base, field, .. } => HirTarget::Field { base, field },
         HirExpr::Index { base, index, .. } => HirTarget::Index { base, index },
-        HirExpr::List { elements, .. } => {
-            HirTarget::Destructure(elements.into_iter().map(expr_to_target).collect())
-        }
-        HirExpr::Deref { expr, .. } => expr_to_target(*expr),
+        HirExpr::List { elements, .. } => HirTarget::Destructure(
+            elements
+                .into_iter()
+                .map(|e| expr_to_target_d(e, depth + 1))
+                .collect(),
+        ),
         HirExpr::Raw { text, .. } => id_or_wild(text.trim().into()),
         _ => HirTarget::Wildcard,
     }

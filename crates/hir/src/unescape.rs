@@ -279,6 +279,11 @@ fn scan_single_delimited<'a>(
     closing: &str,
     backslash: bool,
 ) -> Option<&'a str> {
+    if !backslash && closing.len() > 4 {
+        let prefix = after_open.strip_suffix(closing)?;
+        return (kmp_find(after_open.as_bytes(), closing.as_bytes()) == Some(prefix.len()))
+            .then_some(prefix);
+    }
     let mut iter = after_open.char_indices();
     while let Some((idx, ch)) = iter.next() {
         if backslash && ch == '\\' {
@@ -289,6 +294,44 @@ fn scan_single_delimited<'a>(
             && rest.starts_with(closing)
         {
             return (rest.len() == closing.len()).then(|| &after_open[..idx]);
+        }
+    }
+    None
+}
+
+fn kmp_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let mut lps = vec![0usize; needle.len()];
+    let (mut len, mut i) = (0usize, 1usize);
+    while i < needle.len() {
+        if needle[i] == needle[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len > 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    let (mut h, mut n) = (0usize, 0usize);
+    while h < haystack.len() {
+        if haystack[h] == needle[n] {
+            h += 1;
+            n += 1;
+            if n == needle.len() {
+                return Some(h - n);
+            }
+        } else if n > 0 {
+            n = lps[n - 1];
+        } else {
+            h += 1;
         }
     }
     None
