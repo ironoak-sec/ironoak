@@ -456,6 +456,7 @@ fn build() -> OwnedGrammar {
     let field_declarator = g.nonterminal("field_declarator", true);
     let enum_def = g.nonterminal("enum_specifier", true);
     let enum_field_spec = g.nonterminal("enum_field_specifier", true);
+    let enum_decl_spec = g.nonterminal("enum_declaration_specifiers", false);
     let enum_list = g.nonterminal("enumerator_list", false);
     let enumerator = g.nonterminal("enumerator", true);
     let conditional_enumerator = g.nonterminal("conditional_enumerator", true);
@@ -766,7 +767,7 @@ fn build() -> OwnedGrammar {
     g.production(gnu_attribute, [k_attribute, lp, lp, rp, rp]);
     let c23_attribute_rule =
         g.production_id(c23_attribute, [attribute_open, attribute_list, rs, rs]);
-    let ms_declspec_rule = g.production_id(ms_declspec, [k_declspec, lp, attribute_name, rp]);
+    let ms_declspec_rule = g.production_id(ms_declspec, [k_declspec, lp, attribute_list, rp]);
     g.production(attribute_group, [gnu_attribute]);
     let c23_attribute_group_rule = g.production_id(attribute_group, [c23_attribute]);
     g.production(attribute_group, [ms_declspec]);
@@ -811,6 +812,8 @@ fn build() -> OwnedGrammar {
     g.production(top_item, [semi]);
     g.production(top_item, [macro_invocation]);
     g.production(top_item, [macro_definition]);
+    g.production(top_item, [storage, macro_statement_call]);
+    g.production(top_item, [storage, macro_statement_call, compound_stmt]);
     g.production(top_item, [linkage_spec]);
     g.production(top_item, [attributes, semi]);
     g.production(top_item, [asm_expression, semi]);
@@ -859,11 +862,11 @@ fn build() -> OwnedGrammar {
     g.production(preproc_include, [preproc_include_tok, pp_id]);
     g.production(preproc_include, [preproc_include_tok, pp_id, args]);
     let identifier_name_rule = g.production_id(name_token, [id]);
-    g.production(declarator_name, [id]);
+    let identifier_decl_name_rule = g.production_id(declarator_name, [id]);
     let known_name_rule = g.production_id(name_token, [type_id]);
-    g.production(declarator_name, [type_id]);
+    let known_decl_name_rule = g.production_id(declarator_name, [type_id]);
     let ordinary_name_rule = g.production_id(name_token, [ordinary_id]);
-    g.production(declarator_name, [ordinary_id]);
+    let ordinary_decl_name_rule = g.production_id(declarator_name, [ordinary_id]);
     g.production(typedef_declarator_name, [name_token]);
     g.production(preproc_replacement, [preproc_token]);
     g.production(preproc_replacement, [preproc_replacement, preproc_token]);
@@ -1151,9 +1154,16 @@ fn build() -> OwnedGrammar {
     g.production(function_pointer_prefix, [declaration_pointer]);
     g.production(function_pointer_prefix, [call_modifier, ptr_stars]);
     g.production(function_pointer_prefix, [unresolved_modifiers, ptr_stars]);
+    // ISO C11 §6.7.6 non-empty array declarator suffix (shared by `function_pointer`,
+    // pointer-to-array parameters like `int (*pipes)[2]`, and abstract pointer-to-array casts).
+    let nonempty_param_array = g.nonterminal("nonempty_parameter_array_declarator", false);
     g.production(
         abstract_function_pointer,
         [lp, pointer_chain, rp, prototype_params],
+    );
+    g.production(
+        abstract_function_pointer,
+        [lp, pointer_chain, rp, nonempty_param_array],
     );
     // Parameter declarators share their outer scope with named function pointers.
     g.production(
@@ -1433,6 +1443,15 @@ fn build() -> OwnedGrammar {
     );
     g.production(
         declaration_base,
+        [
+            type_qualifiers,
+            storage,
+            unresolved_modifiers,
+            declaration_type_spec,
+        ],
+    );
+    g.production(
+        declaration_base,
         [storage, type_qualifiers, storage, declaration_type_spec],
     );
     g.production(
@@ -1463,6 +1482,7 @@ fn build() -> OwnedGrammar {
     );
     g.production(declaration_specifiers, [declaration_base]);
     // g.production(param_type_spec, [spec_prefix, param_core]);
+    // g.production(param_type_spec, [preproc_lines, spec_prefix, param_core]);
     g.production(declaration_specifiers, [spec_prefix, declaration_base]);
     g.production(
         declaration_specifiers,
@@ -1515,6 +1535,15 @@ fn build() -> OwnedGrammar {
         ],
     );
     g.production(
+        function_header,
+        [
+            enum_decl_spec,
+            declaration_pointer,
+            declarator_name,
+            definition_params,
+        ],
+    );
+    g.production(
         func_decl,
         [declaration_pointer, declarator_name, prototype_params],
     );
@@ -1560,6 +1589,14 @@ fn build() -> OwnedGrammar {
     g.production(variadic_param_items, [param_items, comma, ellipsis]);
     g.production(variadic_param_items, [ellipsis]);
     g.production(param, [param_type_spec, named_parameter_declarator]);
+    g.production(
+        param,
+        [kregister, param_type_spec, named_parameter_declarator],
+    );
+    g.production(
+        param,
+        [kregister, param_type_spec, abstract_parameter_declarator],
+    );
     g.production(
         param,
         [
@@ -1643,9 +1680,6 @@ fn build() -> OwnedGrammar {
             unresolved_attributes,
         ],
     );
-    // ISO C11 §6.7.6 non-empty array declarator suffix (shared by `function_pointer`
-    // in both ordinary declarations and pointer-to-array parameters like `int (*pipes)[2]`).
-    let nonempty_param_array = g.nonterminal("nonempty_parameter_array_declarator", false);
     g.production(nonempty_param_array, [ls, rs]);
     g.production(nonempty_param_array, [ls, assign_expr, rs]);
     g.production(nonempty_param_array, [ls, star, rs]);
@@ -1695,28 +1729,29 @@ fn build() -> OwnedGrammar {
         ],
     );
 
+    g.production(enum_decl_spec, [enum_field_spec]);
+    g.production(enum_decl_spec, [storage, enum_field_spec]);
+    g.production(enum_decl_spec, [type_qualifiers, enum_field_spec]);
+    g.production(enum_decl_spec, [storage, type_qualifiers, enum_field_spec]);
     g.production(decl, [declaration_specifiers, init_declarator_list, semi]);
-    g.production(decl, [enum_field_spec, init_declarator_list, semi]);
-    g.production(decl, [storage, enum_field_spec, init_declarator_list, semi]);
-    g.production(
-        decl,
-        [type_qualifiers, enum_field_spec, init_declarator_list, semi],
-    );
-    g.production(
-        decl,
-        [
-            storage,
-            type_qualifiers,
-            enum_field_spec,
-            init_declarator_list,
-            semi,
-        ],
-    );
+    g.production(decl, [enum_decl_spec, init_declarator_list, semi]);
     g.production(decl, [kstruct, name_token, semi]);
     g.production(decl, [kunion, name_token, semi]);
     g.production(
         decl,
         [declaration_specifiers, function_pointer, opt_init, semi],
+    );
+    g.production(
+        decl,
+        [
+            declaration_specifiers,
+            lp,
+            declarator_name,
+            nonempty_param_array,
+            rp,
+            opt_init,
+            semi,
+        ],
     );
     for prefix in [pointer_chain, unresolved_modifiers] {
         g.production(
@@ -1725,6 +1760,19 @@ fn build() -> OwnedGrammar {
                 declaration_specifiers,
                 prefix,
                 function_pointer,
+                opt_init,
+                semi,
+            ],
+        );
+        g.production(
+            decl,
+            [
+                declaration_specifiers,
+                prefix,
+                lp,
+                declarator_name,
+                nonempty_param_array,
+                rp,
                 opt_init,
                 semi,
             ],
@@ -1832,8 +1880,18 @@ fn build() -> OwnedGrammar {
         init_declarator,
         [ordinary_declarator, asm_expression, opt_init],
     );
+    // let sec_attr = g.nonterminal("unresolved_call_attribute", false);
+    // g.production(sec_attr, [name_token, args]);
+    // g.production(init_declarator, [ordinary_declarator, sec_attr, opt_init]);
     g.production(init_declarator, [func_decl]);
     g.production(init_declarator, [parenthesized_func_decl]);
+    for (decl_rule, lookahead) in [
+        (identifier_decl_name_rule, id),
+        (known_decl_name_rule, type_id),
+        (ordinary_decl_name_rule, ordinary_id),
+    ] {
+        g.allow_conflict(empty_pointer_rule, decl_rule, lookahead);
+    }
     g.production(
         parenthesized_func_decl,
         [
@@ -1881,7 +1939,24 @@ fn build() -> OwnedGrammar {
     g.production(opt_array, [opt_array, ls, star, rs]);
     g.production(opt_init, []);
     g.production(opt_init, [assign, init_value]);
-    g.production(init_value, [assign_expr]);
+    let conditional_else_expr = g.nonterminal("conditional_else_expression", false);
+    let cond_else_expr_rule = g.production_id(
+        conditional_else_expr,
+        [preproc_else_tok, directive_newline, assign_expr],
+    );
+    let cond_else_expr_rules = [(cond_else_expr_rule, preproc_else_tok)];
+    let opt_init_else_rule =
+        g.production_id(opt_init, [assign, assign_expr, conditional_else_expr]);
+    for &(shift_rule, lookahead) in &conditional_shift_rules {
+        g.allow_conflict(opt_init_else_rule, shift_rule, lookahead);
+    }
+    g.production(
+        opt_init,
+        [assign, assign_expr, conditional_else_expr, conditional_line],
+    );
+    let init_value_expr_rule = g.production_id(init_value, [assign_expr]);
+    g.allow_conflict(init_value_expr_rule, cond_else_expr_rule, preproc_else_tok);
+    g.allow_conflict(opt_init_else_rule, cond_else_expr_rule, preproc_else_tok);
     g.production(init_value, [init_list]);
     g.production(init_list, [lb, rb]);
     g.production(init_list, [lb, preproc_lines, rb]);
@@ -1891,12 +1966,51 @@ fn build() -> OwnedGrammar {
     g.production(init_items, [init_item]);
     g.production(init_items, [init_items, comma, init_item]);
     g.production(init_items, [init_items, conditional_line]);
-    for directive in [preproc_def, preproc_undef] {
+    let conditional_else_init_rule = g.production_id(
+        init_items,
+        [init_items, preproc_else_tok, directive_newline, init_item],
+    );
+    for directive in [preproc_def, preproc_undef, preproc_error] {
         g.production(init_items, [init_items, directive, directive_newline]);
     }
+    g.production(
+        init_items,
+        [init_items, comma, preproc_error, directive_newline],
+    );
+    let init_comma_pp_error_rule = g.production_id(
+        init_items,
+        [
+            init_items,
+            comma,
+            preproc_lines,
+            preproc_error,
+            directive_newline,
+        ],
+    );
+    for &(shift_rule, lookahead) in &conditional_shift_rules {
+        g.allow_conflict(init_comma_pp_error_rule, shift_rule, lookahead);
+    }
+    g.production(
+        init_items,
+        [
+            init_items,
+            comma,
+            preproc_lines,
+            preproc_error,
+            directive_newline,
+            conditional_operand,
+        ],
+    );
     g.production(init_list, [lb, init_items, comma, preproc_lines, rb]);
+    for directive in [preproc_def, preproc_undef] {
+        g.production(
+            init_list,
+            [lb, init_items, comma, directive, directive_newline, rb],
+        );
+    }
     g.production(init_item, [init_value]);
     g.production(init_item, [preproc_lines, init_list]);
+    g.production(init_item, [preproc_lines, designators, assign, init_value]);
     for directive in [preproc_def, preproc_undef] {
         g.production(init_item, [directive, directive_newline, init_item]);
     }
@@ -2071,8 +2185,21 @@ fn build() -> OwnedGrammar {
                 conditional_do_block_empty_tail_rule,
                 conditional_do_block_both_empty_rule,
                 conditional_do_statement_rule,
+                conditional_else_init_rule,
             ] {
                 g.allow_conflict(directive_rule, rule, directive_newline);
+            }
+        }
+        for &(alt_rule, alt_tok) in &cond_else_expr_rules {
+            if lookahead == alt_tok {
+                let conflict_la = if alt_tok == preproc_else_tok {
+                    directive_newline
+                } else if alt_tok == preproc_elif_tok {
+                    lp
+                } else {
+                    pp_id
+                };
+                g.allow_conflict(directive_rule, alt_rule, conflict_la);
             }
         }
     }
@@ -2171,7 +2298,7 @@ fn build() -> OwnedGrammar {
         unmatched_if,
         [conditional_if_header, matched_stmt, kelse, unmatched_stmt],
     );
-    g.production(
+    let if_else_preproc_rule = g.production_id(
         if_stmt,
         [
             kif,
@@ -2184,6 +2311,37 @@ fn build() -> OwnedGrammar {
             matched_stmt,
         ],
     );
+    let conditional_double_else_rule = g.production_id(
+        if_stmt,
+        [
+            kif,
+            lp,
+            expr,
+            rp,
+            matched_stmt,
+            preproc_lines,
+            kelse,
+            matched_stmt,
+            preproc_else_tok,
+            directive_newline,
+            kelse,
+            matched_stmt,
+        ],
+    );
+    g.allow_conflict(
+        if_else_preproc_rule,
+        conditional_double_else_rule,
+        preproc_else_tok,
+    );
+    for &(directive_rule, lookahead) in &conditional_shift_rules {
+        if lookahead == preproc_else_tok {
+            g.allow_conflict(
+                directive_rule,
+                conditional_double_else_rule,
+                directive_newline,
+            );
+        }
+    }
     g.production(
         unmatched_if,
         [
@@ -2201,6 +2359,47 @@ fn build() -> OwnedGrammar {
     g.production(while_stmt, [kwhile, lp, expr, rp, matched_stmt]);
     g.production(unmatched_while, [kwhile, lp, expr, rp, unmatched_stmt]);
     g.production(do_stmt, [kdo, stmt, kwhile, lp, expr, rp, semi]);
+    let conditional_do_else_rule = g.production_id(
+        do_stmt,
+        [
+            kdo,
+            stmt,
+            preproc_else_tok,
+            directive_newline,
+            stmt,
+            kwhile,
+            lp,
+            expr,
+            rp,
+            semi,
+        ],
+    );
+    let conditional_do_else_endif_rule = g.production_id(
+        do_stmt,
+        [
+            kdo,
+            stmt,
+            preproc_else_tok,
+            directive_newline,
+            stmt,
+            conditional_line,
+            kwhile,
+            lp,
+            expr,
+            rp,
+            semi,
+        ],
+    );
+    for &(directive_rule, lookahead) in &conditional_shift_rules {
+        if lookahead == preproc_else_tok {
+            g.allow_conflict(directive_rule, conditional_do_else_rule, directive_newline);
+            g.allow_conflict(
+                directive_rule,
+                conditional_do_else_endif_rule,
+                directive_newline,
+            );
+        }
+    }
 
     g.production(
         for_header,
@@ -2225,6 +2424,29 @@ fn build() -> OwnedGrammar {
     let matched_default_rule = g.production_id(case_stmt, [kdefault, colon, matched_stmt]);
     g.production(unmatched_case, [kcase, expr, colon, unmatched_stmt]);
     g.production(unmatched_case, [kdefault, colon, unmatched_stmt]);
+    let case_pragma_block = g.nonterminal("case_pragma_block", false);
+    let pragma_line = g.nonterminal("pragma_line", false);
+    g.production(pragma_line, [preproc_pragma, directive_newline]);
+    g.production(case_pragma_block, [pragma_line]);
+    g.production(case_pragma_block, [conditional_line, pragma_line]);
+    g.production(case_pragma_block, [case_pragma_block, pragma_line]);
+    // g.production(case_pragma_block, [case_pragma_block, conditional_line]);
+    g.production(
+        case_stmt,
+        [kcase, expr, colon, case_pragma_block, matched_stmt],
+    );
+    g.production(
+        unmatched_case,
+        [kcase, expr, colon, case_pragma_block, unmatched_stmt],
+    );
+    g.production(
+        case_stmt,
+        [kdefault, colon, case_pragma_block, matched_stmt],
+    );
+    g.production(
+        unmatched_case,
+        [kdefault, colon, case_pragma_block, unmatched_stmt],
+    );
 
     g.production(return_stmt, [kreturn, semi]);
     g.production(return_stmt, [kreturn, expr, semi]);
@@ -2269,7 +2491,25 @@ fn build() -> OwnedGrammar {
     let comma_expr_base_rule = g.production_id(comma_expr, [assign_expr]);
     g.production(comma_expr, [comma_expr, comma, assign_expr]);
     g.production(assign_expr, [cond_expr]);
-    g.production(assign_expr, [unary, assign_op, assign_expr]);
+    let assign_expr_op_rule = g.production_id(assign_expr, [unary, assign_op, assign_expr]);
+    g.allow_conflict(assign_expr_op_rule, cond_else_expr_rule, preproc_else_tok);
+    let assign_expr_else_rule = g.production_id(
+        assign_expr,
+        [unary, assign_op, assign_expr, conditional_else_expr],
+    );
+    for &(shift_rule, lookahead) in &conditional_shift_rules {
+        g.allow_conflict(assign_expr_else_rule, shift_rule, lookahead);
+    }
+    g.production(
+        assign_expr,
+        [
+            unary,
+            assign_op,
+            assign_expr,
+            conditional_else_expr,
+            conditional_line,
+        ],
+    );
     for op in [
         assign,
         plus_assign,
@@ -2288,24 +2528,71 @@ fn build() -> OwnedGrammar {
 
     g.production(cond_expr, [logical_or]);
     g.production(cond_expr, [logical_or, question, expr, colon, cond_expr]);
+    let conditional_else_bit_or = g.nonterminal("conditional_else_bitwise_or", false);
+    let cond_else_bit_or_rule = g.production_id(
+        conditional_else_bit_or,
+        [preproc_else_tok, directive_newline, bit_or],
+    );
     let logical_or_base_rule = g.production_id(logical_or, [logical_and]);
     let logical_or_chain_rule = g.production_id(logical_or, [logical_or, or, logical_and]);
+    let logical_or_else_rule = g.production_id(
+        logical_or,
+        [logical_or, or, logical_and, conditional_else_bit_or],
+    );
     let logical_and_base_rule = g.production_id(logical_and, [bit_or]);
     let logical_and_chain_rule = g.production_id(logical_and, [logical_and, and, bit_or]);
+    let logical_and_else_rule = g.production_id(
+        logical_and,
+        [logical_and, and, bit_or, conditional_else_bit_or],
+    );
     g.production(logical_and, [logical_and, conditional_line]);
     for &(shift_rule, lookahead) in &conditional_shift_rules {
-        g.commit_shift(logical_or_base_rule, shift_rule, lookahead);
-        g.commit_shift(logical_or_chain_rule, shift_rule, lookahead);
-        g.commit_shift(logical_and_base_rule, shift_rule, lookahead);
-        g.commit_shift(logical_and_chain_rule, shift_rule, lookahead);
+        for base in [
+            logical_or_base_rule,
+            logical_or_chain_rule,
+            logical_or_else_rule,
+            logical_and_base_rule,
+            logical_and_chain_rule,
+            logical_and_else_rule,
+        ] {
+            if lookahead == preproc_else_tok {
+                g.allow_conflict(base, shift_rule, lookahead);
+            } else {
+                g.commit_shift(base, shift_rule, lookahead);
+            }
+        }
+        if lookahead == preproc_else_tok {
+            g.allow_conflict(shift_rule, cond_else_bit_or_rule, directive_newline);
+        }
+        g.allow_conflict(cond_else_bit_or_rule, shift_rule, lookahead);
     }
+    g.allow_conflict(
+        logical_or_chain_rule,
+        cond_else_bit_or_rule,
+        preproc_else_tok,
+    );
+    g.allow_conflict(
+        logical_and_chain_rule,
+        cond_else_bit_or_rule,
+        preproc_else_tok,
+    );
     g.production(bit_or, [bit_xor]);
     g.production(bit_or, [bit_or, pipe, bit_xor]);
     g.production(bit_or, [bit_or, conditional_line]);
-    g.production(bit_xor, [bit_and]);
-    g.production(bit_xor, [bit_xor, caret, bit_and]);
+    let bit_xor_base_rule = g.production_id(bit_xor, [bit_and]);
+    let bit_xor_chain_rule = g.production_id(bit_xor, [bit_xor, caret, bit_and]);
     g.production(bit_and, [equality]);
     g.production(bit_and, [bit_and, amp, equality]);
+    g.production(bit_and, [bit_and, conditional_line]);
+    for &(shift_rule, lookahead) in &conditional_shift_rules {
+        for base in [bit_xor_base_rule, bit_xor_chain_rule] {
+            if lookahead == preproc_else_tok {
+                g.allow_conflict(base, shift_rule, lookahead);
+            } else {
+                g.commit_shift(base, shift_rule, lookahead);
+            }
+        }
+    }
     g.production(equality, [relational]);
     for op in [eq, neq] {
         g.production(equality, [equality, op, relational]);
@@ -2314,13 +2601,21 @@ fn build() -> OwnedGrammar {
     for op in [lt, lte, gt, gte] {
         g.production(relational, [relational, op, shift]);
     }
-    g.production(shift, [additive]);
-    for op in [shl, shr] {
-        g.production(shift, [shift, op, additive]);
-    }
+    let shift_base_rule = g.production_id(shift, [additive]);
+    let shift_ops = [shl, shr].map(|op| g.production_id(shift, [shift, op, additive]));
     g.production(additive, [multiplicative]);
     for op in [plus, minus] {
         g.production(additive, [additive, op, multiplicative]);
+    }
+    g.production(additive, [additive, conditional_line]);
+    for &(shift_rule, lookahead) in &conditional_shift_rules {
+        for base in [shift_base_rule].into_iter().chain(shift_ops) {
+            if lookahead == preproc_else_tok {
+                g.allow_conflict(base, shift_rule, lookahead);
+            } else {
+                g.commit_shift(base, shift_rule, lookahead);
+            }
+        }
     }
     g.production(multiplicative, [unary]);
     for op in [star, slash, percent] {
@@ -2401,6 +2696,15 @@ fn build() -> OwnedGrammar {
     g.production(arg_items, [arg_item]);
     g.production(arg_items, [arg_items, comma, arg_item]);
     g.production(arg_items, [arg_items, conditional_line]);
+    let conditional_else_arg_rule = g.production_id(
+        arg_items,
+        [arg_items, preproc_else_tok, directive_newline, arg_item],
+    );
+    for &(directive_rule, lookahead) in &conditional_shift_rules {
+        if lookahead == preproc_else_tok {
+            g.allow_conflict(directive_rule, conditional_else_arg_rule, directive_newline);
+        }
+    }
     for operator in [eq, neq, lt, gt, lte, gte] {
         g.production(operator_argument, [operator]);
     }
@@ -2412,6 +2716,7 @@ fn build() -> OwnedGrammar {
     g.production(arg_item, [assign_expr]);
     g.production(arg_item, [assign_expr, semi]);
     g.production(arg_item, [operator_argument]);
+    g.production(arg_item, [storage]);
     g.production(arg_item, [compound_stmt]);
     g.production(arg_item, [macro_init_arg]);
     g.production(arg_item, [type_argument]);
@@ -3199,6 +3504,89 @@ mod tests {
             "#include MACRO(a,, b)\n",
             "int f(void) { return container_of(p, const struct, node); }\n",
             "MY_IMPORT int __cdecl (void);\n",
+        ];
+        for src in invalid {
+            let tree = parser.parse(src).expect("parse C");
+            assert!(
+                tree.root().has_error(),
+                "expected C syntax error for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+    }
+
+    #[test]
+    fn deep_c_spec_completeness_positive_and_negative() {
+        let language = ironoak::Language::from_grammar(tables()).expect("load C grammar");
+        let mut parser = ironoak::Parser::new(language);
+
+        let valid = [
+            // Storage-class before macro declarations/invocations and as macro argument
+            "static LIST_HEAD(entries);\n",
+            "static PATH_FUNC(path_fn, \"file\")\n",
+            "DEFINE_LIST_SORT(static, sort_nodes, struct node, next);\n",
+            // ISO C11 §6.7.2.2 enum return type with storage class
+            "static enum { M_A = 0, M_B = 1 } pick_mode(int x) { return x ? M_A : M_B; }\n",
+            // Attributes before storage + unresolved modifier + type
+            "__attribute__((unused)) static MY_NORETURN void die_now(const char *msg, ...) { (void)msg; }\n",
+            // ISO C11 §6.7.6.3 register parameter storage class
+            "static void walk(register struct node const *n, register unsigned int d) { (void)n; (void)d; }\n",
+            // ISO C11 §6.7.6 parenthesized array declarator & §6.7.7 abstract pointer-to-array cast
+            "void arrays(void *p) {\n  static const char *(matchbuf[1]);\n  struct node *(buckets[16]);\n  char (*b)[64] = (char (*)[64])p;\n  matchbuf[0] = 0;\n  (void)buckets; (void)b;\n}\n",
+            // MSVC __declspec with attribute arguments
+            "void aligned(void) { __declspec(align(8)) char buf[64]; (void)buf; }\n",
+            // Trailing #define and #ifndef/#error inside initializer lists
+            "static int table[] = { 1, 2,\n#define TABLE_LAST 2\n};\n",
+            "static int features[] = {\n  1,\n#ifndef HAVE_X\n#error \"missing X\"\n#endif\n  2\n};\n",
+            // #if/#else/#endif across initializer items, = RHS, call args, ||, &&, do-while, double else
+            "static int ops[] = {\n  1,\n#if USE_FAST\n  2,\n  3\n#else\n  4,\n  0\n#endif\n};\n",
+            "int init_cond(int a, int b) {\n  int v =\n#ifdef USE_A\n    a\n#else\n    b\n#endif\n    ;\n  v =\n#ifdef USE_A\n    a\n#else\n    b\n#endif\n    ;\n  return v;\n}\n",
+            "int arg_cond(int a, int b, int c) {\n  return call(a,\n#ifdef WIN32\n    b & (c | 1)\n#else\n    (int)b\n#endif\n  );\n}\n",
+            "int logic_cond(int a, int b, int c) {\n  if (a && (b ||\n#ifdef DBG\n    c\n#else\n    0\n#endif\n  )) return 1;\n  if (a &&\n#ifdef ALT\n    (b || c)\n#else\n    b\n#endif\n  ) return 2;\n  return 0;\n}\n",
+            "int arith_cond(int a, int b) {\n  if (a\n#if FLAG\n    & ~b\n#endif\n  ) return 1;\n  if (a\n#if FLAG\n    + b\n#endif\n    > 0) return 2;\n  return 0;\n}\n",
+            "void do_cond(int *r, int fd) {\n  do\n#ifdef USE_EX\n    *r = ex_call(fd);\n#else\n    *r = base_call(fd);\n#endif\n  while (*r < 0);\n}\n",
+            "int else_cond(int x) {\n  if (x) { return 1; }\n#ifdef A\n  else { return 2; }\n#else\n  else { return 3; }\n#endif\n}\n",
+            "int case_pragma(int fam) {\n  switch (fam) {\n  case 1:\n#if defined(__clang__)\n#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Wsign-compare\"\n#endif\n    for (;;) { break; }\n    break;\n  default:\n    break;\n  }\n  return 0;\n}\n",
+            // extern "C" linkage must remain clean
+            "extern \"C\" { int c_api(void); }\n",
+        ];
+        for src in valid {
+            let tree = parser.parse(src).expect("parse C");
+            assert!(
+                !tree.root().has_error(),
+                "expected clean C parse for:\n{src}\ngot:\n{}",
+                tree.sexp()
+            );
+        }
+
+        // Calls with single identifier argument must stay calls, never declarations
+        let calls = parser
+            .parse("void cleanup(void *p) { free(p); printf(p); }\n")
+            .expect("parse C calls");
+        assert!(!calls.root().has_error(), "{}", calls.sexp());
+        assert!(
+            !calls
+                .sexp()
+                .contains("ordinary_function_pointer_declarator"),
+            "call misparsed as declaration:\n{}",
+            calls.sexp()
+        );
+
+        let invalid = [
+            "static int a[] = { 1 2 };\n",
+            "void f(void) { call(1 2); }\n",
+            "void f(void) { return a b; }\n",
+            "void f(void) { call(,); }\n",
+            "#include MACRO(a,, b)\n",
+            "void f(void) { int v = 0 1; }\n",
+            "void f(void) { int v = 0; v = 1 2; }\n",
+            "static enum { A = } f(void) { return A; }\n",
+            "void f(void *p) { char (*b)[64] = (char (*)[)p; }\n",
+            "void f(void) { static const char *(bad[1); }\n",
+            "void f(void) { do a = 1; b = 2; while (c); }\n",
+            "void f(void) { if (a + ) return; }\n",
+            "void f(void) { if (a b) return; }\n",
+            "void f(void) { return; }\nstatic enum { X = } y;\n",
         ];
         for src in invalid {
             let tree = parser.parse(src).expect("parse C");
