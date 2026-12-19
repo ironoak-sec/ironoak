@@ -795,3 +795,85 @@ fn switch_default_label_and_linq_select_expressions() {
         assert_eq!(tree.root().text(), invalid.as_bytes());
     }
 }
+
+#[test]
+fn csharp14_lambda_mods_nullable_tuple_fn_and_pp_lists() {
+    let mut parser = parser();
+    let image = Language::from_grammar(&crate::build()).unwrap().to_bytes();
+    let restored = ironoak::PrecompiledGrammar::from_bytes(&image).unwrap();
+    let mut restored_parser = Parser::new(restored.language());
+
+    for valid in [
+        // C# 14 simple lambda parameters with modifiers.
+        "class C { void M() { f = (ref _) => 1; } }",
+        "class C { void M() { f = (in x) => x; } }",
+        "class C { void M() { f = (out x) => { x = 1; }; } }",
+        "class C { void M() { f = (scoped ref x) => x; } }",
+        "class C { void M() { f = (ref x = 0) => x; } }",
+        "class C { void M() { f = (ref x, int y) => x + y; } }",
+        "class C { void M() { f = ([Attr] ref x) => x; } }",
+        // Top-level / local functions returning nullable tuple types.
+        "(double Line, double Branch, double Method)? Get() => null;",
+        "void Outer() { (int A, int B)? Inner(int x) { return x > 0 ? (x, x) : null; } }",
+        // Structured #if/#elif/#else/#endif in base lists.
+        "public class C : Base\n#if NET\n, IFace\n#endif\n{ }",
+        "public class C\n#if NET\n: IFace\n#endif\n{ }",
+        // Enum members (with and without trailing comma inside #if).
+        "public enum E { A,\n#if NET\nB,\n#endif\nC }",
+        "public enum E { A,\n#if NET\nB\n#endif\n}",
+        // Switch statement sections and switch expression arms.
+        "class C { int M(int x) { switch (x) { case 1: return 1;\n#if NET\ncase 2: return 2;\n#endif\ndefault: return 0; } } }",
+        "class C { int M(int x) => x switch { 1 => 1,\n#if NET\n2 => 2,\n#else\n3 => 3,\n#endif\n_ => 0 }; }",
+        "class C { int M(int x) => x switch { 1 => 1,\n#if NET\n2 => 2,\n#endif\n_ => 0 }; }",
+        // Parameter lists and argument lists (`new` and calls).
+        "class C { void M(\n#if NET\nReadOnlySpan<char> s,\n#else\nstring s,\n#endif\nint n) {} }",
+        "class C { C() { var x = new C(a,\n#if NET\nnull,\n#endif\nb); F(a,\n#if NET\nb,\n#endif\nc); } }",
+        // Expression-bodied members and field initializers with #if/#else.
+        "class C { public static string F() =>\n#if NET\n\"a\";\n#else\n\"b\";\n#endif\n}",
+        "interface I { I M()\n#if NET\n=> this\n#endif\n; }",
+        "class C { static int[] X =\n#if NET\nnew[] { 1 };\n#else\nnew[] { 2 };\n#endif\n}",
+        // Initializer elements without trailing comma inside #if.
+        "class C { Type[] T = new[] { typeof(int),\n#if NET\ntypeof(long)\n#endif\n}; }",
+        // Member modifier and type parameter variance inside #if.
+        "class C { public\n#if NET\noverride\n#endif\nvoid M() {} }",
+        "interface I<\n#if NET\nout\n#endif\nT> {}",
+    ] {
+        let tree = parser.parse(valid).expect("parse C# feature fixture");
+        assert!(
+            !tree.root().has_error(),
+            "expected clean parse for:\n{valid}\nsexp:\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.root().text(), valid.as_bytes());
+        let rt = restored_parser.parse(valid).unwrap();
+        assert_eq!(tree.nodes(), rt.nodes(), "round-trip mismatch for {valid}");
+    }
+
+    // Adversarial negative tests: unparenthesized modifier lambda, invalid param/tuple forms,
+    // and unbalanced #if/#else/#endif inside the newly supported constructs must be rejected.
+    for invalid in [
+        "class C { void M() { var f = in x => x; } }",
+        "class C { void M() { var f = out x => x; } }",
+        "class C { void M() { f = (ref int) => 1; } }",
+        "class C { void M() { f = (ref 123) => 1; } }",
+        "class C { void M() { f = (ref with) => 1; } }",
+        "(int A, int B)? () => null;",
+        "(int A, int B)?? Get() => null;",
+        "public class C : Base\n#if NET\n, IFace\n{ }",
+        "public enum E { A,\n#if NET\nB,\nC }",
+        "class C { int M(int x) { switch (x) { case 1: return 1;\n#if NET\ncase 2: return 2; } } }",
+        "class C { int M(int x) => x switch { 1 => 1,\n#if NET\n2 => 2,\n_ => 0 }; }",
+        "class C { void M(\n#if NET\nint a,\nint b) {} }",
+        "class C { static int[] X =\n#if NET\nnew[] { 1 };\n}",
+        "interface I<\n#if NET\nout\nT> {}",
+        "class C { public\n#if NET\noverride\nvoid M() {} }",
+    ] {
+        let tree = parser.parse(invalid).expect("error recovery returns tree");
+        assert!(
+            tree.root().has_error(),
+            "expected syntax error for:\n{invalid}\nsexp:\n{}",
+            tree.sexp()
+        );
+        assert_eq!(tree.root().text(), invalid.as_bytes());
+    }
+}

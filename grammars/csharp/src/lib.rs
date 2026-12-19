@@ -943,10 +943,12 @@ fn build() -> OwnedGrammar {
     ] {
         b.production(modifier, [m]);
     }
+    let pp_mods_opt = pp_opt_group(&mut b, "pp_mods_opt", mods_ne);
     b.production(mods, []);
     b.production(mods, [mods_ne]);
     b.production(mods_ne, [modifier]);
     b.production(mods_ne, [mods_ne, modifier]);
+    b.production(mods_ne, [mods_ne, pp_mods_opt]);
 
     // Top-level compilation unit.
     let ty_decl_bare = nt_u(&mut b, "type_declaration_bare");
@@ -1016,9 +1018,15 @@ fn build() -> OwnedGrammar {
     b.production(type_params, [lt, type_param_list, gt]);
     b.production(type_param_list, [type_param]);
     b.production(type_param_list, [type_param_list, comma, type_param]);
+    let variance_kw = nt_u(&mut b, "variance_keyword");
+    b.production(variance_kw, [k_in]);
+    b.production(variance_kw, [k_out]);
+    let pp_variance = pp_opt_group(&mut b, "pp_variance", variance_kw);
     b.production(type_param, [attributes, id]);
     b.production(type_param, [attributes, k_in, id]);
     b.production(type_param, [attributes, k_out, id]);
+    b.production(type_param, [pp_variance, id]);
+    b.production(type_param, [attributes_ne, pp_variance, id]);
 
     b.production(where_clauses, []);
     b.production(where_clauses, [where_clauses, where_clause]);
@@ -1039,10 +1047,19 @@ fn build() -> OwnedGrammar {
     b.production(base_gen_tail, [dot, id, lt, base_args, gt]);
     b.production(base_gen_tail, [base_gen_tail, dot, id]);
     b.production(base_gen_tail, [base_gen_tail, dot, id, lt, base_args, gt]);
+    let base_comma_items = nt_u(&mut b, "base_comma_items");
+    b.production(base_comma_items, [comma, base_ty]);
+    b.production(base_comma_items, [base_comma_items, comma, base_ty]);
+    let pp_base_comma_items = pp_opt_group(&mut b, "pp_base_comma_items", base_comma_items);
+    let base_colon_items = nt_u(&mut b, "base_colon_items");
+    b.production(base_colon_items, [colon, base_items]);
+    let pp_base_colon_items = pp_opt_group(&mut b, "pp_base_colon_items", base_colon_items);
     b.production(bases, []);
     b.production(bases, [colon, base_items]);
+    b.production(bases, [pp_base_colon_items]);
     b.production(base_items, [base_ty]);
     b.production(base_items, [base_items, comma, base_ty]);
+    b.production(base_items, [base_items, pp_base_comma_items]);
     b.production(base_ty, [name]);
     b.production(base_ty, [name, lt, base_args, gt]);
     b.production(base_ty, [name, lt, base_args, gt, base_gen_tail]);
@@ -1152,13 +1169,27 @@ fn build() -> OwnedGrammar {
         ty_decl_bare,
         [k_enum, id, opt_enum_base, lb, enum_members, rb],
     );
-    b.production(
-        ty_decl_bare,
-        [k_enum, id, opt_enum_base, lb, enum_members, comma, rb],
-    );
     b.production(ty_decl_bare, [k_enum, id, opt_enum_base, semi]);
+    let enum_members_nocomma = nt_u(&mut b, "enum_members_nocomma");
+    let enum_pp_branch = nt_u(&mut b, "enum_pp_branch");
+    b.production(enum_members_nocomma, [enum_member]);
+    b.production(
+        enum_members_nocomma,
+        [enum_members_nocomma, comma, enum_member],
+    );
+    b.production(enum_pp_branch, [enum_members_nocomma]);
+    b.production(enum_pp_branch, [enum_members_nocomma, comma]);
+    let pp_enum_entries = pp_opt_group(&mut b, "pp_enum_entries", enum_pp_branch);
+    let enum_member_comma = nt_u(&mut b, "enum_member_comma");
+    b.production(enum_member_comma, [enum_member, comma]);
+    let enum_member_seq = nt_u(&mut b, "enum_member_seq");
+    b.production(enum_member_seq, [enum_member_comma]);
+    b.production(enum_member_seq, [pp_enum_entries]);
+    b.production(enum_member_seq, [enum_member_seq, enum_member_comma]);
+    b.production(enum_member_seq, [enum_member_seq, pp_enum_entries]);
     b.production(enum_members, [enum_member]);
-    b.production(enum_members, [enum_members, comma, enum_member]);
+    b.production(enum_members, [enum_member_seq]);
+    b.production(enum_members, [enum_member_seq, enum_member]);
     b.production(enum_member, [attributes, id]);
     b.production(enum_member, [attributes, id, assign, expr]);
 
@@ -1218,10 +1249,6 @@ fn build() -> OwnedGrammar {
     b.production(
         file_ty_decl_bare,
         [k_enum, id, opt_enum_base, lb, enum_members, rb],
-    );
-    b.production(
-        file_ty_decl_bare,
-        [k_enum, id, opt_enum_base, lb, enum_members, comma, rb],
     );
     b.production(file_ty_decl_bare, [k_enum, id, opt_enum_base, semi]);
 
@@ -1323,9 +1350,19 @@ fn build() -> OwnedGrammar {
     // Method / constructor / destructor / operator bodies.
     let member_body = nt_u(&mut b, "member_body");
     let pp_member_body = pp_group(&mut b, "pp_member_body", member_body);
+    let expr_semi = nt_u(&mut b, "expr_semi");
+    b.production(expr_semi, [expr, semi]);
+    b.production(expr_semi, [k_ref, expr, semi]);
+    let pp_expr_semi = pp_group(&mut b, "pp_expr_semi", expr_semi);
+    let opt_arrow_expr_no_semi = nt_u(&mut b, "opt_arrow_expr_no_semi");
+    b.production(opt_arrow_expr_no_semi, [arrow, expr]);
+    b.production(opt_arrow_expr_no_semi, [arrow, k_ref, expr]);
+    let pp_opt_arrow_body = pp_opt_group(&mut b, "pp_opt_arrow_body", opt_arrow_expr_no_semi);
     b.production(member_body, [stmt_block]);
     b.production(member_body, [arrow, expr, semi]);
     b.production(member_body, [arrow, k_ref, expr, semi]);
+    b.production(member_body, [arrow, pp_expr_semi]);
+    b.production(member_body, [pp_opt_arrow_body, semi]);
     b.production(member_body, [semi]);
     b.production(member_body, [pp_member_body]);
 
@@ -1547,6 +1584,7 @@ fn build() -> OwnedGrammar {
 
     // Fields & events.
     b.production(field, [mods, member_ty, vars, semi]);
+    b.production(field, [mods, member_ty, id, assign, pp_expr_semi]);
     b.production(vars, [var_decl]);
     b.production(vars, [vars, comma, var_decl]);
     b.production(var_decl, [id]);
@@ -1569,8 +1607,20 @@ fn build() -> OwnedGrammar {
     b.production(params, [lp, rp]);
     b.production(params, [lp, param_items, rp]);
     b.production(bracket_params, [ls, param_items, rs]);
+    let param_comma = nt_u(&mut b, "param_comma");
+    b.production(param_comma, [param, comma]);
+    let param_entries = nt_u(&mut b, "param_entries");
+    b.production(param_entries, [param_comma]);
+    b.production(param_entries, [param_entries, param_comma]);
+    let pp_param_entries = pp_opt_group(&mut b, "pp_param_entries", param_entries);
+    let param_seq = nt_u(&mut b, "param_seq");
+    b.production(param_seq, [param_comma]);
+    b.production(param_seq, [pp_param_entries]);
+    b.production(param_seq, [param_seq, param_comma]);
+    b.production(param_seq, [param_seq, pp_param_entries]);
     b.production(param_items, [param]);
-    b.production(param_items, [param_items, comma, param]);
+    b.production(param_items, [param_seq]);
+    b.production(param_items, [param_seq, param]);
     for pp in [
         vec![],
         vec![param_mods_ne],
@@ -1611,7 +1661,15 @@ fn build() -> OwnedGrammar {
 
     // Statements.
     let stmts_ne = nt_u(&mut b, "statements_nonempty");
-    let pp_stmts = pp_opt_group(&mut b, "pp_statements", stmts_ne);
+    let pp_stmts_head = nt_u(&mut b, "pp_statements_head");
+    let p_pp_stmts_empty = b.production_id(pp_stmts_head, [pp_if]);
+    let p_pp_stmts_items = b.production_id(pp_stmts_head, [pp_if, stmts_ne]);
+    b.production(pp_stmts_head, [pp_stmts_head, pp_elif]);
+    b.production(pp_stmts_head, [pp_stmts_head, pp_elif, stmts_ne]);
+    let pp_stmts = nt_u(&mut b, "pp_statements");
+    b.production(pp_stmts, [pp_stmts_head, pp_endif]);
+    b.production(pp_stmts, [pp_stmts_head, pp_else, pp_endif]);
+    b.production(pp_stmts, [pp_stmts_head, pp_else, stmts_ne, pp_endif]);
     b.production(stmt_block, [lb, stmts, rb]);
     b.production(stmts, []);
     b.production(stmts, [stmts_ne]);
@@ -1703,8 +1761,33 @@ fn build() -> OwnedGrammar {
     b.production(switch_label, [k_default, colon]);
     let p_switch_empty = b.production_id(switch_section, [switch_label]);
     let p_switch_stmts = b.production_id(switch_section, [switch_label, stmts_ne]);
+    let switch_sections_ne = nt_u(&mut b, "switch_sections_ne");
+    b.production(switch_sections_ne, [switch_section]);
+    b.production(switch_sections_ne, [switch_sections_ne, switch_section]);
+    let pp_ss_head = nt_u(&mut b, "pp_switch_sections_head");
+    let p_pp_ss_empty = b.production_id(pp_ss_head, [pp_if]);
+    let p_pp_ss_items = b.production_id(pp_ss_head, [pp_if, switch_sections_ne]);
+    b.production(pp_ss_head, [pp_ss_head, pp_elif]);
+    b.production(pp_ss_head, [pp_ss_head, pp_elif, switch_sections_ne]);
+    let pp_switch_sections = nt_u(&mut b, "pp_switch_sections");
+    b.production(pp_switch_sections, [pp_ss_head, pp_endif]);
+    b.production(pp_switch_sections, [pp_ss_head, pp_else, pp_endif]);
+    b.production(
+        pp_switch_sections,
+        [pp_ss_head, pp_else, switch_sections_ne, pp_endif],
+    );
     b.production(switch_sections, []);
     b.production(switch_sections, [switch_sections, switch_section]);
+    b.production(switch_sections, [switch_sections, pp_switch_sections]);
+    for p_ss in [
+        p_pp_ss_empty,
+        p_pp_ss_items,
+        p_pp_stmts_empty,
+        p_pp_stmts_items,
+    ] {
+        b.allow_conflict(p_switch_empty, p_ss, pp_if);
+        b.allow_conflict(p_switch_stmts, p_ss, pp_if);
+    }
     b.production(
         simple_stmt,
         [k_switch, lp, arg_items, rp, lb, switch_sections, rb],
@@ -1738,6 +1821,7 @@ fn build() -> OwnedGrammar {
     let p_pp_ei_chain_one = b.production_id(pp_else_if_chain, [pp_else_if_group]);
     let p_pp_ei_chain_more =
         b.production_id(pp_else_if_chain, [pp_else_if_chain, pp_else_if_group]);
+
     b.production(
         closed_if,
         [k_if, lp, condition, rp, closed_stmt, k_else, closed_stmt],
@@ -2017,6 +2101,20 @@ fn build() -> OwnedGrammar {
             member_body,
         ],
     );
+    b.production(
+        top_method,
+        [
+            lp,
+            tuple_lit_items,
+            rp,
+            question,
+            id,
+            opt_type_params,
+            params,
+            where_clauses,
+            member_body,
+        ],
+    );
 
     let coll_item = nt_u(&mut b, "coll_item");
     b.production(coll_item, [expr]);
@@ -2033,6 +2131,33 @@ fn build() -> OwnedGrammar {
     let p_coll_with_items_trail =
         b.production_id(coll_expr, [ls, k_with, args, comma, coll_items, comma, rs]);
     b.production(assign_expr, [coll_expr]);
+
+    // C# 14 simple lambda parameters with modifiers (kept separate from `tuple_lit_item`
+    // so `(ref _) => ...` never interferes with tuple literals or `with` expressions).
+    let mod_only_lambda_param = nt_u(&mut b, "mod_only_lambda_param");
+    b.production(mod_only_lambda_param, [lambda_param_mods_ne, pat_id]);
+    b.production(
+        mod_only_lambda_param,
+        [lambda_param_mods_ne, pat_id, assign, expr],
+    );
+    b.production(
+        mod_only_lambda_param,
+        [lambda_attrs_ne, lambda_param_mods_ne, pat_id],
+    );
+    b.production(
+        mod_only_lambda_param,
+        [lambda_attrs_ne, lambda_param_mods_ne, pat_id, assign, expr],
+    );
+    let mod_lambda_param_list = nt_u(&mut b, "mod_lambda_param_list");
+    b.production(mod_lambda_param_list, [mod_only_lambda_param]);
+    b.production(
+        mod_lambda_param_list,
+        [mod_lambda_param_list, comma, mod_only_lambda_param],
+    );
+    b.production(
+        mod_lambda_param_list,
+        [mod_lambda_param_list, comma, typed_param],
+    );
 
     for lpfx in [
         vec![],
@@ -2062,6 +2187,9 @@ fn build() -> OwnedGrammar {
         let mut r4 = lpfx.clone();
         r4.extend([lp, typed_param, rp, arrow, lambda_body]);
         b.production(lambda, r4);
+        let mut r4_mod = lpfx.clone();
+        r4_mod.extend([lp, mod_lambda_param_list, rp, arrow, lambda_body]);
+        b.production(lambda, r4_mod);
         let mut r5 = lpfx.clone();
         r5.extend([lp, tuple_lit_items, rp, arrow, lambda_body]);
         b.production(lambda, r5);
@@ -2180,12 +2308,23 @@ fn build() -> OwnedGrammar {
     let switch_arms = nt_u(&mut b, "switch_arms");
     let switch_arm = nt_u(&mut b, "switch_arm");
     b.production(switch_arm, [case_pattern, opt_case_when, arrow, expr]);
+    let switch_arm_comma = nt_u(&mut b, "switch_arm_comma");
+    b.production(switch_arm_comma, [switch_arm, comma]);
+    let switch_arm_entries = nt_u(&mut b, "switch_arm_entries");
+    b.production(switch_arm_entries, [switch_arm_comma]);
+    b.production(switch_arm_entries, [switch_arm_entries, switch_arm_comma]);
+    let pp_switch_arm_entries = pp_opt_group(&mut b, "pp_switch_arm_entries", switch_arm_entries);
+    let switch_arm_seq = nt_u(&mut b, "switch_arm_seq");
+    b.production(switch_arm_seq, [switch_arm_comma]);
+    b.production(switch_arm_seq, [pp_switch_arm_entries]);
+    b.production(switch_arm_seq, [switch_arm_seq, switch_arm_comma]);
+    b.production(switch_arm_seq, [switch_arm_seq, pp_switch_arm_entries]);
     b.production(switch_arms, [switch_arm]);
-    b.production(switch_arms, [switch_arms, comma, switch_arm]);
+    b.production(switch_arms, [switch_arm_seq]);
+    b.production(switch_arms, [switch_arm_seq, switch_arm]);
     let switch_expr_body = nt_u(&mut b, "switch_expr_body");
     b.production(switch_expr_body, [lb, rb]);
     b.production(switch_expr_body, [lb, switch_arms, rb]);
-    b.production(switch_expr_body, [lb, switch_arms, comma, rb]);
 
     b.production(switch_with, [range_expr]);
     b.production(switch_with, [switch_with, k_switch, switch_expr_body]);
@@ -2379,8 +2518,19 @@ fn build() -> OwnedGrammar {
     b.production(new_arg_item, [predefined_ty]);
     b.production(new_arg_item, [non_expr_cast_ty]);
     b.production(new_arg_item, [simple_typed_param]);
+    let new_arg_comma = nt_u(&mut b, "new_arg_comma");
+    b.production(new_arg_comma, [new_arg_item, comma]);
+    let new_arg_entries = nt_u(&mut b, "new_arg_entries");
+    b.production(new_arg_entries, [new_arg_comma]);
+    b.production(new_arg_entries, [new_arg_entries, new_arg_comma]);
+    let pp_new_arg_entries = pp_opt_group(&mut b, "pp_new_arg_entries", new_arg_entries);
+    let new_arg_seq = nt_u(&mut b, "new_arg_seq");
+    b.production(new_arg_seq, [new_arg_comma]);
+    b.production(new_arg_seq, [pp_new_arg_entries]);
+    b.production(new_arg_seq, [new_arg_seq, new_arg_comma]);
+    b.production(new_arg_seq, [new_arg_seq, pp_new_arg_entries]);
     b.production(new_arg_items, [new_arg_item]);
-    b.production(new_arg_items, [new_arg_items, comma, new_arg_item]);
+    b.production(new_arg_items, [new_arg_seq, new_arg_item]);
     b.production(new_args, [lp, rp]);
     b.production(new_args, [lp, new_arg_items, rp]);
 
@@ -2491,7 +2641,13 @@ fn build() -> OwnedGrammar {
     b.production(primary, [k_refvalue, lp, expr, comma, ty, rp]);
 
     // Object / collection / anonymous initializers `{ ... }`.
-    let pp_init_entries = pp_opt_group(&mut b, "pp_init_entries", init_items);
+    let init_items_nocomma = nt_u(&mut b, "initializer_items_nocomma");
+    let init_branch = nt_u(&mut b, "initializer_pp_branch");
+    b.production(init_items_nocomma, [init_item]);
+    b.production(init_items_nocomma, [init_items_nocomma, comma, init_item]);
+    b.production(init_branch, [init_items_nocomma]);
+    b.production(init_branch, [init_items_nocomma, comma]);
+    let pp_init_entries = pp_opt_group(&mut b, "pp_init_entries", init_branch);
     b.production(init_items, [init_item, comma]);
     b.production(init_items, [pp_init_entries]);
     b.production(init_items, [init_items, init_item, comma]);
@@ -2511,8 +2667,16 @@ fn build() -> OwnedGrammar {
     let p_args_items = b.production_id(args, [lp, arg_items, rp]);
     b.allow_conflict(p_postfix_with, p_args_empty, lp);
     b.allow_conflict(p_postfix_with, p_args_items, lp);
+    let arg_comma = nt_u(&mut b, "arg_comma");
+    b.production(arg_comma, [arg, comma]);
+    let arg_entries = nt_u(&mut b, "arg_entries");
+    b.production(arg_entries, [arg_comma]);
+    b.production(arg_entries, [arg_entries, arg_comma]);
+    let pp_arg_entries = pp_opt_group(&mut b, "pp_arg_entries", arg_entries);
     b.production(arg_items, [arg]);
     b.production(arg_items, [arg_items, comma, arg]);
+    b.production(arg_items, [arg_items, comma, pp_arg_entries, arg]);
+    b.production(arg_items, [pp_arg_entries, arg]);
     b.production(arg, [expr]);
     b.production(arg, [id, colon, expr]);
     b.production(arg, [k_ref, expr]);

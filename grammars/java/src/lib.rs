@@ -612,12 +612,14 @@ fn build() -> OwnedGrammar {
     b.production(items, [items, item]);
     b.production(items, [items, stmt]);
     b.production(items, [items, method_decl]);
+    b.production(items, [items, modifiers_nonempty, method_decl]);
     b.production(items, [items, module_decl]);
 
     b.production(package_decl, [k_package, any_qualified, semi]);
     b.production(package_decl, [annotations, k_package, any_qualified, semi]);
     b.production(import_decl, [k_import, any_qualified, semi]);
     b.production(import_decl, [k_import, any_qualified, dot, star, semi]);
+    b.production(import_decl, [k_import, module_kw, any_qualified, semi]);
     b.production(import_decl, [k_import, static_kw, any_qualified, semi]);
     b.production(
         import_decl,

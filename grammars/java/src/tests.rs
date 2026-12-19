@@ -628,3 +628,53 @@ fn varargs_type_use_annotations_follow_jls() {
         );
     }
 }
+
+#[test]
+fn module_import_declarations_follow_jls_25() {
+    let mut parser = parser();
+    let image = Language::from_grammar(&build()).unwrap().to_bytes();
+    let restored = ironoak::PrecompiledGrammar::from_bytes(&image).unwrap();
+    let mut restored_parser = Parser::new(restored.language());
+
+    for source in [
+        "import module java.base;",
+        "import module org.junit.start;\nvoid main() { JUnit.run(); }\n",
+        "package p;\nimport module org.junit.jupiter.api;\nclass T { @Test void m() {} }\n",
+        "import module my.module.name;",
+        // Contextual `module` as package/type name must remain valid.
+        "import module.Foo;",
+        "import module.Foo.*;",
+        // Compact source file combining module import with annotated top-level methods.
+        "import module org.junit.start;\nvoid main() {\n    JUnit.run();\n}\n@Test\nvoid addition() {\n    Assertions.assertEquals(2, 1 + 1);\n}\n",
+    ] {
+        let tree = parser.parse(source).unwrap();
+        assert!(
+            !tree.root().has_error(),
+            "rejected valid module import syntax: {source}\n{}",
+            tree.sexp()
+        );
+        let rt = restored_parser.parse(source).unwrap();
+        assert_eq!(tree.nodes(), rt.nodes(), "round-trip mismatch for {source}");
+    }
+
+    // Adversarial negative tests: JLS §7.5.5 forbids wildcards and `static` on module imports,
+    // and malformed qualified names must still be rejected.
+    for invalid in [
+        "import module java.base.*;",
+        "import static module java.base;",
+        "import module static java.base;",
+        "import module 123;",
+        "import module java.base.;",
+        "import module java.base",
+        "import module class;",
+        "@Test 123;",
+        "@Test void;",
+    ] {
+        let tree = parser.parse(invalid).unwrap();
+        assert!(
+            tree.root().has_error(),
+            "accepted invalid module import syntax: {invalid}\n{}",
+            tree.sexp()
+        );
+    }
+}
