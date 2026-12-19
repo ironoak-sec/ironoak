@@ -1456,8 +1456,15 @@ fn decl_item(cx: Ctx<'_>, n: N<'_, '_>, base_ty: Option<&str>, is_c: bool) -> Ve
             })
             .collect();
     }
-    let (mut tgt, mut ty, mut init, mut eq, mut col) =
-        (None, base_ty.map(str::to_string), None, false, false);
+    let (mut tgt, mut ty, mut init, mut eq, mut col, mut outer_ptrs, mut outer_refs) = (
+        None,
+        base_ty.map(str::to_string),
+        None,
+        false,
+        false,
+        0usize,
+        0usize,
+    );
     for x in cx.flat(kids, DECL_FLAT) {
         let (ck, ct, cr) = (x.kind(), cx.trim(x), cx.role(x));
         if in_words("let const static pub mut ;", ct) {
@@ -1477,6 +1484,13 @@ fn decl_item(cx: Ctx<'_>, n: N<'_, '_>, base_ty: Option<&str>, is_c: bool) -> Ve
                 ty = Some(ct.into());
                 col = false;
             }
+            ("pointer_indirection" | "pointer_qualifier_list", _, _) | (_, "*", _) => {
+                outer_ptrs += ct.bytes().filter(|&b| b == b'*').count();
+                outer_refs += ct.bytes().filter(|&b| b == b'&').count();
+            }
+            (_, "&" | "&&", _) => {
+                outer_refs += ct.len();
+            }
             (
                 "ordinary_declarator"
                 | "declarator"
@@ -1485,15 +1499,25 @@ fn decl_item(cx: Ctx<'_>, n: N<'_, '_>, base_ty: Option<&str>, is_c: bool) -> Ve
                 _,
                 _,
             ) => {
-                let (mut nm, mut ptrs, mut arr, mut st) =
-                    (String::new(), 0usize, String::new(), vec![x]);
+                let (mut nm, mut ptrs, mut refs, mut arr, mut st) = (
+                    String::new(),
+                    outer_ptrs,
+                    outer_refs,
+                    String::new(),
+                    vec![x],
+                );
+                outer_ptrs = 0;
+                outer_refs = 0;
                 while let Some(y) = st.pop() {
                     let (xk, xt) = (y.kind(), cx.trim(y));
                     if matches!(xk, "prototype_parameters" | "parameter_list") {
                         continue;
                     }
-                    if matches!(xk, "pointer_indirection" | "pointer_qualifier_list") {
+                    if matches!(xk, "pointer_indirection" | "pointer_qualifier_list") || xt == "*" {
                         ptrs += xt.bytes().filter(|&b| b == b'*').count();
+                        refs += xt.bytes().filter(|&b| b == b'&').count();
+                    } else if matches!(xt, "&" | "&&") {
+                        refs += xt.len();
                     } else if matches!(
                         xk,
                         "optional_array_declarator" | "unresolved_array_declarator"
@@ -1510,7 +1534,12 @@ fn decl_item(cx: Ctx<'_>, n: N<'_, '_>, base_ty: Option<&str>, is_c: bool) -> Ve
                     tgt = Some(HirTarget::Ident(nm));
                 }
                 if let Some(bt) = base_ty {
-                    ty = Some(format!("{bt}{}{arr}", "*".repeat(ptrs)));
+                    let ref_s = match refs {
+                        0 => "",
+                        1 => "&",
+                        _ => "&&",
+                    };
+                    ty = Some(format!("{bt}{}{ref_s}{arr}", "*".repeat(ptrs)));
                 }
             }
             _ if in_words(BIND_K, ck) => tgt = Some(binding_target(cx, x)),
@@ -1519,6 +1548,16 @@ fn decl_item(cx: Ctx<'_>, n: N<'_, '_>, base_ty: Option<&str>, is_c: bool) -> Ve
                 tgt = Some(HirTarget::Ident(norm_id(cx.lang, ct)))
             }
             _ => {}
+        }
+    }
+    if (outer_ptrs > 0 || outer_refs > 0)
+        && let Some(ref mut t) = ty
+    {
+        t.push_str(&"*".repeat(outer_ptrs));
+        match outer_refs {
+            0 => {}
+            1 => t.push('&'),
+            _ => t.push_str("&&"),
         }
     }
     tgt.map(|t| vec![var_stmt(t, ty, init, is_c, sp)])

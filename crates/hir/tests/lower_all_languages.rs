@@ -3444,3 +3444,42 @@ def f(x, y):
         other => panic!("Python match mismatch: {other:?}"),
     }
 }
+
+#[test]
+fn cpp_local_reference_declarators_preserve_reference_type() {
+    let src = r#"
+void refs() {
+    int data;
+    int &dataRef = data;
+    int *ptr = nullptr;
+    int *&ptrRef = ptr;
+    int &&rref = 5;
+}
+"#;
+    let hir = parse_and_lower("cpp", src);
+    assert!(collect_raw_leaks_in_file(&hir).is_empty());
+    let f = hir.functions.iter().find(|f| f.name == "refs").unwrap();
+    let find_ty = |var: &str| {
+        f.body
+            .iter()
+            .find_map(|s| match s {
+                HirStmt::VarDecl {
+                    target: HirTarget::Ident(n),
+                    ty,
+                    ..
+                } if n == var => ty.as_deref(),
+                _ => None,
+            })
+            .map(|t| ironoak_hir::parse_type("cpp", t))
+    };
+    let dr = find_ty("dataRef").expect("dataRef ty");
+    assert!(dr.is_reference, "expected dataRef to be reference: {dr:?}");
+    assert_eq!(dr.pointer_depth, 0);
+
+    let pr = find_ty("ptrRef").expect("ptrRef ty");
+    assert!(pr.is_reference, "expected ptrRef to be reference: {pr:?}");
+    assert_eq!(pr.pointer_depth, 1);
+
+    let rr = find_ty("rref").expect("rref ty");
+    assert!(rr.is_reference, "expected rref to be reference: {rr:?}");
+}
