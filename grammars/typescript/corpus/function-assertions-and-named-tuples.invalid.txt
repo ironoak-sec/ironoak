@@ -22,6 +22,5 @@
 /* Malformed: unparenthesized function after intersection separator */ const invalid = handler as A & () => B;
 /* Malformed: missing chained assertion target */ const invalid = handler as () => A as;
 /* ValidTS unsupported: nullable named tuple type */ type Unsupported = [value: A?];
-/* ValidTS unsupported: constructor assertion target */ const unsupported = handler as new () => Result;
 /* Malformed: missing named tuple assertion type */ const invalid = value as [value:];
 /* ValidTS unsupported: ungrouped arithmetic after assertion */ const unsupported = handler as (value: T) => Result + next;

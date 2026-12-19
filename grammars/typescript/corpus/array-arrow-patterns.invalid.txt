@@ -19,5 +19,4 @@
 /* Malformed: missing body */ const invalid = ([x]) => ;
 /* Malformed: missing async array body */ const invalid = async ([x]) => ;
 /* Malformed: missing array parameter type */ const invalid = ([x]:) => x;
-/* ValidTS unsupported: element default */ const unsupported = ([x=1]) => x;
 /* ValidTS unsupported: parameter comma */ const unsupported = ([x],) => x;

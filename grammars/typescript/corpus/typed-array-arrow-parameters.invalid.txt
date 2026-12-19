@@ -10,6 +10,4 @@ const invalid = ([value]: Item[) => value;
 const invalid = ([value]: Item[] => value;
 const invalid = async ([value]: Item[],,) => value;
 const invalid = async <T>([value]: T[]) => { return value +; };
-const unsupported = ([value = fallback]: Item[]) => value;
-const unsupported = (...[value]: Item[]) => value;
 type Unsupported = ([value]: Item[]) => Item;

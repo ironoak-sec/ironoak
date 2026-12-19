@@ -15,6 +15,3 @@ type Invalid = (typeof value)[Key]<Item>;
 type Invalid = (typeof value).Member;
 type Unsupported = ((typeof value));
 type Unsupported = ((typeof value))[number];
-const unsupported = value as (typeof api.value);
-const unsupported = value as (typeof api.value)[];
-const unsupported = value as (typeof api.value)[Key];

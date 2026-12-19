@@ -10,4 +10,3 @@
 /* Malformed: missing intersection member */ type Invalid = new () => A & ;
 /* Malformed: missing satisfies return type */ const invalid = value satisfies new () => ;
 /* Malformed: missing tuple constructor return type */ const invalid = value as [new () => ];
-/* ValidTS unsupported: direct constructor assertion target */ const unsupported = value as new () => Item;

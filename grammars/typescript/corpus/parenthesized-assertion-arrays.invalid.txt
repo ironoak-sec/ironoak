@@ -10,4 +10,3 @@ const invalidMissingOptionalComma = (data? ...pipes: Item[]) => data;
 const invalidDoubleQuestionHead = (data??, other: Item) => data;
 const invalidNewPropertyMissingValue = { new: };
 const invalidNewPropertyMissingColon = { new true };
-const unsupportedGroupedQueryAssertion = values as (typeof RouteParamtypes)[];

@@ -9,7 +9,6 @@ const invalid = void setup() ? left :;
 const void = value;
 function invalid(void) {}
 const invalid = void => value;
-/* unsupported array default */ const unsupported = ([value = fallback]) => value;
 /* Malformed: missing array parameter type */ const invalid = ([value]:) => value;
 /* Malformed: missing async array body */ const invalid = async ([value]) => ;
 const invalid = ([value + other]) => value;

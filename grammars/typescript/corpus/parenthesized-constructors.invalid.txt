@@ -13,7 +13,6 @@ const invalid = new (C())().;
 new (C())(value;
 const invalid = (new (C())(,));
 const invalid = [new (C())(,)];
-const unsupported = new (C)();
 const unsupported = new (C())<Item>();
 const unsupported = new (C[x])<Item>();
 const unsupported = new (C = Factory)();

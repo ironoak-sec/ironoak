@@ -13,7 +13,6 @@
 /* ValidTS unsupported: direct class property access */ const unsupported = () => class {}.name;
 /* ValidTS unsupported: direct class index access */ const unsupported = () => class {}[key];
 /* ValidTS unsupported: direct class call */ const unsupported = () => class {}();
-/* ValidTS unsupported: direct class assertion */ const unsupported = () => class {} as Factory;
 /* ValidTS unsupported: direct class satisfies expression */ const unsupported = () => class {} satisfies Factory;
 /* ValidTS unsupported: trailing implements comma */ const unsupported = () => class implements Contract, {};
 /* ValidTS unsupported: object heritage operand; native parse-only form */ const unsupported = () => class extends {};
