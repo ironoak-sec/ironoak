@@ -7,6 +7,7 @@ pub mod cfg;
 pub mod dsl;
 pub mod extract;
 pub mod model;
+mod resolve;
 
 use std::fs;
 use std::path::{Path, PathBuf};
