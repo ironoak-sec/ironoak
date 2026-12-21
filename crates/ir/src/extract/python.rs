@@ -209,8 +209,8 @@ fn extract_function<'t, 'g>(
     ctx.push_symbol_context(sym_id, name);
     ctx.push_scope(ScopeKind::Function, Some(sym_id), ctx.span(node));
 
-    for (pname, pspan) in param_nodes {
-        ctx.emit_binding(
+    for (pname, pspan, pty) in param_nodes {
+        let bid = ctx.emit_binding(
             pname,
             BindingKind::Param,
             String::new(),
@@ -219,6 +219,7 @@ fn extract_function<'t, 'g>(
             None,
             pspan,
         );
+        ctx.set_binding_type(bid, pty);
     }
 
     if let Some(suite) = find_first(node, |n| n.kind() == "suite") {
@@ -234,7 +235,7 @@ fn collect_py_params<'t, 'g>(
     ctx: &ExtractCtx<'t, 'g>,
     pnode: NodeRef<'t, 'g>,
     names: &mut Vec<String>,
-    spans: &mut Vec<(String, crate::model::Span)>,
+    spans: &mut Vec<(String, crate::model::Span, Option<String>)>,
 ) {
     // Parse parameter names from parameter children without recursing into type annotations/defaults.
     let mut seen: HashSet<String> = names.iter().cloned().collect();
@@ -244,9 +245,15 @@ fn collect_py_params<'t, 'g>(
         if k.ends_with("parameter") || k == "typed_parameter" || k == "default_parameter" {
             if let Some(id_node) = find_first(cur, |n| n.kind() == "identifier") {
                 let pname = ctx.text(id_node).trim().to_string();
+                let pty = ctx
+                    .text(cur)
+                    .split('=')
+                    .next()
+                    .and_then(|h| h.split_once(':'))
+                    .and_then(|(_, ty)| super::extract_leaf_type_name(ty));
                 if seen.insert(pname.clone()) {
                     names.push(pname.clone());
-                    spans.push((pname, ctx.span(id_node)));
+                    spans.push((pname, ctx.span(id_node), pty));
                 }
             }
             continue;

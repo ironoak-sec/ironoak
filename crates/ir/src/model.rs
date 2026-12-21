@@ -348,6 +348,7 @@ pub struct Binding {
     pub id: BindingId,
     pub name: String,
     pub kind: BindingKind,
+    pub declared_type: Option<String>,
     pub rhs_text: String,
     pub rhs_identifiers: Vec<String>,
     pub rhs_literal: Option<String>,

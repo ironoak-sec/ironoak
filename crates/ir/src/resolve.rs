@@ -89,11 +89,21 @@ pub(crate) fn build_workspace_indices(files: &[FileIr]) -> ResolvedIndices {
         }
     }
 
+    let mut workspace_types: HashSet<&str> = HashSet::new();
+    for file in files {
+        for sym in &file.symbols {
+            if is_type_kind(sym.kind) {
+                workspace_types.insert(sym.name.as_str());
+            }
+        }
+    }
+
     let resolver = Resolver {
         files,
         file_pos_by_id: &file_pos_by_id,
         symbols_by_name: &symbols_by_name,
         symbols_by_parent: &symbols_by_parent,
+        workspace_types: &workspace_types,
         import_targets: &import_targets,
         path_index: &path_index,
     };
@@ -138,12 +148,21 @@ pub(crate) fn build_workspace_indices(files: &[FileIr]) -> ResolvedIndices {
                 .or_default()
                 .push(sym);
         }
+        let mut local_binding_types: HashMap<(Option<SymbolId>, &str), &str> = HashMap::new();
+        for b in &file.bindings {
+            if let Some(ref ty) = b.declared_type {
+                local_binding_types
+                    .entry((b.enclosing_symbol, b.name.as_str()))
+                    .or_insert(ty.as_str());
+            }
+        }
         let file_idx = FileCallIndex {
             scope_files: &scope_files,
             scope_file_set: &scope_file_set,
             imports_by_local: &imports_by_local,
             types: &file_types,
             symbols_by_name: &file_symbols_by_name,
+            local_binding_types: &local_binding_types,
         };
         for call in &file.calls {
             let target = resolver.resolve_call(file, meta, &file_idx, call);
@@ -185,6 +204,7 @@ struct FileMeta {
     norm_path: String,
     dir_path: String,
     language: &'static str,
+    rust_crate_root: Option<String>,
 }
 
 #[derive(Default)]
@@ -231,6 +251,29 @@ impl PathIndex {
             let stem = strip_file_ext(&norm);
             let file_name = norm.rsplit('/').next().unwrap_or(&norm);
 
+            let rust_crate_root = if file.language == "rust" {
+                let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+                if let Some(src_pos) = segs.iter().rposition(|&s| s == "src") {
+                    let crate_dir = segs[..=src_pos].join("/");
+                    if src_pos > 0 {
+                        let crate_name = segs[src_pos - 1].replace('-', "_");
+                        let entry = idx.rust_crates.entry(crate_name).or_default();
+                        entry.crate_dirs.push(crate_dir.clone());
+                        if segs.ends_with(&["src", "lib.rs"]) {
+                            match entry.lib_rs {
+                                Some(existing) if existing <= file.file => {}
+                                _ => entry.lib_rs = Some(file.file),
+                            }
+                        }
+                    }
+                    Some(crate_dir)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             idx.lang_by_id.insert(file.file, file.language);
             idx.metas.insert(
                 file.file,
@@ -238,26 +281,9 @@ impl PathIndex {
                     norm_path: norm.clone(),
                     dir_path: dir.clone(),
                     language: file.language,
+                    rust_crate_root,
                 },
             );
-
-            if file.language == "rust" {
-                let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-                if let Some(src_pos) = segs.iter().rposition(|&s| s == "src")
-                    && src_pos > 0
-                {
-                    let crate_name = segs[src_pos - 1].replace('-', "_");
-                    let crate_dir = segs[..=src_pos].join("/");
-                    let entry = idx.rust_crates.entry(crate_name).or_default();
-                    entry.crate_dirs.push(crate_dir);
-                    if segs.ends_with(&["src", "lib.rs"]) {
-                        match entry.lib_rs {
-                            Some(existing) if existing <= file.file => {}
-                            _ => entry.lib_rs = Some(file.file),
-                        }
-                    }
-                }
-            }
 
             if !norm.is_empty() {
                 push_raw(&mut idx.by_exact, norm.clone(), file.file);
@@ -1193,6 +1219,7 @@ struct FileCallIndex<'a> {
     imports_by_local: &'a HashMap<&'a str, (usize, &'a Import, &'a ImportedName)>,
     types: &'a HashSet<&'a str>,
     symbols_by_name: &'a HashMap<&'a str, Vec<&'a Symbol>>,
+    local_binding_types: &'a HashMap<(Option<SymbolId>, &'a str), &'a str>,
 }
 
 impl<'a> FileCallIndex<'a> {
@@ -1226,6 +1253,7 @@ struct Resolver<'a> {
     file_pos_by_id: &'a HashMap<FileId, usize>,
     symbols_by_name: &'a HashMap<String, Vec<(FileId, SymbolId)>>,
     symbols_by_parent: &'a HashMap<(&'a str, &'a str), Vec<(FileId, SymbolId)>>,
+    workspace_types: &'a HashSet<&'a str>,
     import_targets: &'a HashMap<(FileId, ImportId), ImportTarget>,
     path_index: &'a PathIndex,
 }
@@ -1250,10 +1278,80 @@ impl<'a> Resolver<'a> {
         if let Some(target) = self.resolve_tier2_explicit_import(file, meta, file_idx, call) {
             return target;
         }
+        if let Some(target) = self.resolve_local_receiver_type(file, meta, file_idx, call) {
+            return target;
+        }
         if let Some(target) = self.resolve_tier3a_scope_files(file_idx, call) {
             return target;
         }
-        self.resolve_tier3b_workspace(file, call)
+        self.resolve_tier3b_workspace(file, meta, call)
+    }
+
+    /// Resolve `recv.method(...)` using the receiver binding's syntactic `declared_type`.
+    fn resolve_local_receiver_type(
+        &self,
+        file: &FileIr,
+        meta: &FileMeta,
+        file_idx: &FileCallIndex<'_>,
+        call: &CallSite,
+    ) -> Option<CallTarget> {
+        let recv = call.receiver.as_deref()?;
+        if matches!(recv, "self" | "this" | "$this" | "Self" | "cls") {
+            return None;
+        }
+        let root = receiver_root(recv);
+        let type_leaf = file_idx
+            .local_binding_types
+            .get(&(call.enclosing_symbol, root))
+            .or_else(|| file_idx.local_binding_types.get(&(None, root)))
+            .copied()?;
+
+        if let Some(parent_locs) = self
+            .symbols_by_parent
+            .get(&(type_leaf, call.callee_name.as_str()))
+            && !parent_locs.is_empty()
+        {
+            let caller_crate = meta.rust_crate_root.as_deref();
+            let mut same_crate = Vec::new();
+            let mut same_lang = Vec::new();
+            let mut any = Vec::new();
+            for &(fid, sid) in parent_locs {
+                let Some(&pos) = self.file_pos_by_id.get(&fid) else {
+                    continue;
+                };
+                let f = &self.files[pos];
+                if languages_compatible(file.language, f.language) {
+                    if let Some(cc) = caller_crate
+                        && self.path_index.meta_for(fid).rust_crate_root.as_deref() == Some(cc)
+                    {
+                        same_crate.push((fid, sid));
+                    }
+                    same_lang.push((fid, sid));
+                }
+                any.push((fid, sid));
+            }
+            let cands = if !same_crate.is_empty() {
+                same_crate
+            } else if !same_lang.is_empty() {
+                same_lang
+            } else {
+                any
+            };
+            if !cands.is_empty() {
+                return Some(finalize_candidates(cands));
+            }
+        }
+
+        // Receiver has a known syntactic type that is not defined anywhere in the workspace
+        // (e.g. `let s = HashSet::new(); s.insert(x)`): classify as External instead of linking
+        // to an unrelated workspace method sharing the same leaf name.
+        if !self.workspace_types.contains(type_leaf) {
+            return Some(CallTarget::External {
+                import: None,
+                module: Some(type_leaf.to_string()),
+            });
+        }
+        None
     }
 
     /// Tier 1: Same-file lexical definition.
@@ -1472,14 +1570,23 @@ impl<'a> Resolver<'a> {
         (!cands.is_empty()).then(|| finalize_candidates(cands))
     }
 
-    /// Tier 3b: Workspace-wide fallback (preferring same language family and matching receiver).
-    fn resolve_tier3b_workspace(&self, file: &FileIr, call: &CallSite) -> CallTarget {
+    /// Tier 3b: Workspace-wide fallback (preferring same crate for Rust, same language family, and matching receiver).
+    fn resolve_tier3b_workspace(
+        &self,
+        file: &FileIr,
+        meta: &FileMeta,
+        call: &CallSite,
+    ) -> CallTarget {
         let Some(locs) = self.symbols_by_name.get(&call.callee_name) else {
             return CallTarget::External {
                 import: None,
                 module: None,
             };
         };
+
+        let caller_rust_crate = (file.language == "rust")
+            .then_some(meta.rust_crate_root.as_deref())
+            .flatten();
 
         // Fast O(1) receiver-parent lookup when a receiver is present.
         if let Some(ref recv) = call.receiver {
@@ -1489,6 +1596,7 @@ impl<'a> Resolver<'a> {
                 .get(&(root, call.callee_name.as_str()))
                 && !parent_locs.is_empty()
             {
+                let mut same_crate = Vec::new();
                 let mut same_lang_primary = Vec::new();
                 let mut any_primary = Vec::new();
                 for &(fid, sid) in parent_locs {
@@ -1497,11 +1605,22 @@ impl<'a> Resolver<'a> {
                     };
                     let f = &self.files[pos];
                     if languages_compatible(file.language, f.language) {
+                        if let Some(cc) = caller_rust_crate
+                            && self.path_index.meta_for(fid).rust_crate_root.as_deref() == Some(cc)
+                        {
+                            same_crate.push((fid, sid));
+                        }
                         same_lang_primary.push((fid, sid));
                     }
                     any_primary.push((fid, sid));
                 }
-                let narrowed = if !same_lang_primary.is_empty() {
+                let narrowed = if !same_crate.is_empty() {
+                    same_crate
+                } else if caller_rust_crate.is_some() {
+                    // For a Rust crate-rooted file, do not link an unimported receiver call
+                    // to a symbol in a different crate.
+                    Vec::new()
+                } else if !same_lang_primary.is_empty() {
                     same_lang_primary
                 } else {
                     any_primary
@@ -1512,6 +1631,8 @@ impl<'a> Resolver<'a> {
             }
         }
 
+        let mut primary_same_crate = Vec::new();
+        let mut secondary_same_crate = Vec::new();
         let mut primary_same = Vec::new();
         let mut secondary_same = Vec::new();
         let mut primary_any = Vec::new();
@@ -1525,10 +1646,18 @@ impl<'a> Resolver<'a> {
                 continue;
             };
             let same_lang = languages_compatible(file.language, f.language);
+            let same_crate = same_lang
+                && caller_rust_crate.is_some_and(|cc| {
+                    self.path_index.meta_for(fid).rust_crate_root.as_deref() == Some(cc)
+                });
             if is_primary_callable(sym.kind) {
+                if same_crate && primary_same_crate.len() <= MAX_AMBIGUOUS_CANDIDATES {
+                    primary_same_crate.push((fid, sid));
+                }
                 if same_lang {
                     primary_same.push((fid, sid));
-                    if primary_same.len() > MAX_AMBIGUOUS_CANDIDATES {
+                    if primary_same.len() > MAX_AMBIGUOUS_CANDIDATES && caller_rust_crate.is_none()
+                    {
                         break;
                     }
                 }
@@ -1536,6 +1665,9 @@ impl<'a> Resolver<'a> {
                     primary_any.push((fid, sid));
                 }
             } else if is_secondary_callable(sym.kind) {
+                if same_crate && secondary_same_crate.len() <= MAX_AMBIGUOUS_CANDIDATES {
+                    secondary_same_crate.push((fid, sid));
+                }
                 if same_lang && secondary_same.len() <= MAX_AMBIGUOUS_CANDIDATES {
                     secondary_same.push((fid, sid));
                 }
@@ -1545,7 +1677,15 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        let cands = if !primary_same.is_empty() {
+        // For Rust files inside a crate (`.../src/...`), unimported method/receiver calls
+        // must not fall back to symbols from unrelated crates (e.g. `.unwrap()` -> `Ctx::unwrap`).
+        let cands = if !primary_same_crate.is_empty() {
+            primary_same_crate
+        } else if !secondary_same_crate.is_empty() {
+            secondary_same_crate
+        } else if caller_rust_crate.is_some() && call.receiver.is_some() {
+            Vec::new()
+        } else if !primary_same.is_empty() {
             primary_same
         } else if !secondary_same.is_empty() {
             secondary_same

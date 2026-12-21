@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -9,15 +10,38 @@ use ironoak_ir::{WalkOptions, eval_dsl, lower_directory};
 fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
-        Err(err) => {
-            eprintln!("ironoak-ir: {err}");
+        Err(CliError::BrokenPipe) => ExitCode::from(0),
+        Err(CliError::Msg(err)) => {
+            let _ = writeln!(io::stderr(), "ironoak-ir: {err}");
             ExitCode::from(2)
         }
     }
 }
 
+enum CliError {
+    BrokenPipe,
+    Msg(String),
+}
+
+impl From<String> for CliError {
+    fn from(s: String) -> Self {
+        Self::Msg(s)
+    }
+}
+
+impl From<io::Error> for CliError {
+    fn from(err: io::Error) -> Self {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            Self::BrokenPipe
+        } else {
+            Self::Msg(err.to_string())
+        }
+    }
+}
+
 fn usage() {
-    eprintln!(
+    let _ = writeln!(
+        io::stderr(),
         "Usage:\n  \
          ironoak-ir stats [DIR] [--lang LANG,...]\n  \
          ironoak-ir query <DSL_OR_FILE> [DIR] [--json] [--lang LANG,...]\n  \
@@ -27,7 +51,7 @@ fn usage() {
     );
 }
 
-fn run() -> Result<u8, String> {
+fn run() -> Result<u8, CliError> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         usage();
@@ -44,7 +68,9 @@ fn run() -> Result<u8, String> {
         } else if args[i] == "--lang" {
             args.remove(i);
             if i >= args.len() {
-                return Err("--lang requires a comma-separated language list".into());
+                return Err("--lang requires a comma-separated language list"
+                    .to_string()
+                    .into());
             }
             let list: Vec<String> = args
                 .remove(i)
@@ -63,8 +89,11 @@ fn run() -> Result<u8, String> {
         ..Default::default()
     };
 
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+
     let cmd = args[0].as_str();
-    match cmd {
+    let exit_code = match cmd {
         "stats" => {
             let root = args
                 .get(1)
@@ -99,7 +128,8 @@ fn run() -> Result<u8, String> {
                 entry.4 += f.cfgs.len();
                 entry.5 += f.parse_errors as usize;
             }
-            println!(
+            writeln!(
+                out,
                 "Indexed {} files ({:.2} MB) in {:.1} ms — {} symbols, {} imports, {} calls, {} CFGs, {} parse errors",
                 ws.files.len(),
                 tot_bytes as f64 / (1024.0 * 1024.0),
@@ -109,15 +139,19 @@ fn run() -> Result<u8, String> {
                 tot_calls,
                 tot_cfgs,
                 tot_errs
-            );
-            println!(
+            )?;
+            writeln!(
+                out,
                 "{:<12} {:>6} {:>8} {:>8} {:>9} {:>7} {:>7}",
                 "language", "files", "symbols", "imports", "calls", "cfgs", "errors"
-            );
+            )?;
             for (lang, (fc, sc, ic, cc, cfgc, ec)) in by_lang {
-                println!("{lang:<12} {fc:>6} {sc:>8} {ic:>8} {cc:>9} {cfgc:>7} {ec:>7}");
+                writeln!(
+                    out,
+                    "{lang:<12} {fc:>6} {sc:>8} {ic:>8} {cc:>9} {cfgc:>7} {ec:>7}"
+                )?;
             }
-            Ok(0)
+            0
         }
         "query" => {
             let dsl_arg = args
@@ -136,14 +170,14 @@ fn run() -> Result<u8, String> {
             let reports = eval_dsl(&ws, &dsl_src).map_err(|e| e.to_string())?;
             if json_output {
                 let parts: Vec<String> = reports.iter().map(|r| r.format_json()).collect();
-                println!("[{}]", parts.join(","));
+                writeln!(out, "[{}]", parts.join(","))?;
             } else {
                 for r in &reports {
-                    print!("{}", r.format_table());
+                    write!(out, "{}", r.format_table())?;
                 }
             }
             let has_rule_findings = reports.iter().any(|r| r.is_rule && !r.matches.is_empty());
-            Ok(u8::from(has_rule_findings))
+            u8::from(has_rule_findings)
         }
         "defs" => {
             let name = args
@@ -155,9 +189,10 @@ fn run() -> Result<u8, String> {
                 .unwrap_or_else(|| PathBuf::from("."));
             let ws = lower_directory(&root, &opts)?;
             let defs = ws.definitions(name);
-            println!("Definitions of `{name}` ({}):", defs.len());
+            writeln!(out, "Definitions of `{name}` ({}):", defs.len())?;
             for (file, sym) in defs {
-                println!(
+                writeln!(
+                    out,
                     "  {}:{}:{}  [{} {}] {}",
                     file.path,
                     sym.span.start_line,
@@ -165,9 +200,9 @@ fn run() -> Result<u8, String> {
                     sym.visibility,
                     sym.kind,
                     sym.signature()
-                );
+                )?;
             }
-            Ok(0)
+            0
         }
         "callers" => {
             let name = args
@@ -179,19 +214,20 @@ fn run() -> Result<u8, String> {
                 .unwrap_or_else(|| PathBuf::from("."));
             let ws = lower_directory(&root, &opts)?;
             let callers = ws.callers(name);
-            println!("Callers of `{name}` ({}):", callers.len());
+            writeln!(out, "Callers of `{name}` ({}):", callers.len())?;
             for (file, call) in callers {
                 let enc = call
                     .enclosing_symbol
                     .and_then(|sid| file.symbol(sid))
                     .map(|s| s.qualified_name.as_str())
                     .unwrap_or("<top-level>");
-                println!(
+                writeln!(
+                    out,
                     "  {}:{}:{}  in {}  -> {}",
                     file.path, call.span.start_line, call.span.start_col, enc, call.callee
-                );
+                )?;
             }
-            Ok(0)
+            0
         }
         "outline" => {
             let file_path = args
@@ -199,7 +235,8 @@ fn run() -> Result<u8, String> {
                 .ok_or_else(|| "outline requires a file path".to_string())?;
             let ws = lower_directory(file_path, &opts)?;
             for file in &ws.files {
-                println!(
+                writeln!(
+                    out,
                     "{} ({}, {} symbols, {} imports, {} calls, {} CFGs):",
                     file.path,
                     file.language,
@@ -207,22 +244,25 @@ fn run() -> Result<u8, String> {
                     file.imports.len(),
                     file.calls.len(),
                     file.cfgs.len()
-                );
+                )?;
                 for sym in &file.symbols {
-                    println!(
+                    writeln!(
+                        out,
                         "  L{:<5} {:<10} {:<8} {}",
                         sym.span.start_line,
                         sym.kind.as_str(),
                         sym.visibility.as_str(),
                         sym.signature()
-                    );
+                    )?;
                 }
             }
-            Ok(0)
+            0
         }
         _ => {
             usage();
-            Err(format!("unknown subcommand `{cmd}`"))
+            return Err(format!("unknown subcommand `{cmd}`").into());
         }
-    }
+    };
+    out.flush()?;
+    Ok(exit_code)
 }

@@ -2,6 +2,7 @@
 //! for the assembly runtime (`FastTablesAbi`), passed via `ResumeControl`.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use ironoak_abi::{ACCEPT, AMBIGUITY_ABI_VERSION, Grammar, NONE, PREFIX_ABI_VERSION};
 
@@ -374,11 +375,12 @@ fn build_comb_tables(owned: &OwnedGrammar) -> Option<CombTables> {
     };
 
     // Build deduplicated action rows.
-    let mut act_unique: HashMap<Vec<(usize, u16)>, u16> = HashMap::new();
-    let mut act_rows: Vec<(u16, Vec<(usize, u16)>)> = Vec::new();
+    let mut act_unique: HashMap<CombRow, u16> = HashMap::new();
+    let mut act_rows: Vec<(u16, CombRow)> = Vec::new();
     let mut state_act_row = vec![EMPTY_CHECK_ID; states];
+    let mut entries: Vec<(usize, u16)> = Vec::new();
     for (s, slot) in state_act_row.iter_mut().enumerate() {
-        let mut entries = Vec::new();
+        entries.clear();
         let row_base = s * terms;
         for t in 0..terms {
             let idx = row_base + t;
@@ -420,15 +422,16 @@ fn build_comb_tables(owned: &OwnedGrammar) -> Option<CombTables> {
         if entries.is_empty() {
             continue;
         }
-        let id = if let Some(&existing) = act_unique.get(&entries) {
+        let id = if let Some(&existing) = act_unique.get(entries.as_slice()) {
             existing
         } else {
             if act_rows.len() >= EMPTY_CHECK_ID as usize {
                 return None;
             }
             let new_id = act_rows.len() as u16;
-            act_unique.insert(entries.clone(), new_id);
-            act_rows.push((new_id, entries));
+            let row: CombRow = Rc::from(entries.as_slice());
+            act_unique.insert(Rc::clone(&row), new_id);
+            act_rows.push((new_id, row));
             new_id
         };
         *slot = id;
@@ -445,11 +448,11 @@ fn build_comb_tables(owned: &OwnedGrammar) -> Option<CombTables> {
     }
 
     // Build deduplicated goto rows.
-    let mut goto_unique: HashMap<Vec<(usize, u16)>, u16> = HashMap::new();
-    let mut goto_rows: Vec<(u16, Vec<(usize, u16)>)> = Vec::new();
+    let mut goto_unique: HashMap<CombRow, u16> = HashMap::new();
+    let mut goto_rows: Vec<(u16, CombRow)> = Vec::new();
     let mut state_goto_row = vec![EMPTY_CHECK_ID; states];
     for (s, slot) in state_goto_row.iter_mut().enumerate() {
-        let mut entries = Vec::new();
+        entries.clear();
         let row_base = s * nonterms;
         for nt in 0..nonterms {
             let target = gotos[row_base + nt];
@@ -463,15 +466,16 @@ fn build_comb_tables(owned: &OwnedGrammar) -> Option<CombTables> {
         if entries.is_empty() {
             continue;
         }
-        let id = if let Some(&existing) = goto_unique.get(&entries) {
+        let id = if let Some(&existing) = goto_unique.get(entries.as_slice()) {
             existing
         } else {
             if goto_rows.len() >= EMPTY_CHECK_ID as usize {
                 return None;
             }
             let new_id = goto_rows.len() as u16;
-            goto_unique.insert(entries.clone(), new_id);
-            goto_rows.push((new_id, entries));
+            let row: CombRow = Rc::from(entries.as_slice());
+            goto_unique.insert(Rc::clone(&row), new_id);
+            goto_rows.push((new_id, row));
             new_id
         };
         *slot = id;
@@ -490,11 +494,10 @@ fn build_comb_tables(owned: &OwnedGrammar) -> Option<CombTables> {
     Some((act_meta, act_comb, goto_meta, goto_comb))
 }
 
+type CombRow = Rc<[(usize, u16)]>;
+
 /// Fast `u64`-bitset greedy comb packer with `trailing_zeros` free-slot skipping.
-fn pack_comb(
-    mut rows: Vec<(u16, Vec<(usize, u16)>)>,
-    col_count: usize,
-) -> Option<(Vec<u32>, Vec<u32>)> {
+fn pack_comb(mut rows: Vec<(u16, CombRow)>, col_count: usize) -> Option<(Vec<u32>, Vec<u32>)> {
     let row_count = rows.len();
     let mut row_bases = vec![0u32; row_count];
     rows.sort_by(|a, b| {
@@ -525,7 +528,7 @@ fn pack_comb(
             let n = span.div_ceil(64);
             rel_masks.clear();
             rel_masks.resize(n, 0);
-            for &(c, _) in entries {
+            for &(c, _) in entries.iter() {
                 let r = c - min_c;
                 rel_masks[r >> 6] |= 1u64 << (r & 63);
             }
@@ -613,7 +616,7 @@ fn pack_comb(
                         }
                     }
                 } else {
-                    for &(c, _) in entries {
+                    for &(c, _) in entries.iter() {
                         let pos = base + c;
                         used[pos >> 6] |= 1u64 << (pos & 63);
                     }
@@ -636,7 +639,7 @@ fn pack_comb(
             comb.resize(end_needed, UNUSED_COMB_CELL);
         }
         let hi = (u32::from(*row_id)) << 16;
-        for &(c, enc) in entries {
+        for &(c, enc) in entries.iter() {
             comb[placed_base + c] = hi | u32::from(enc);
         }
     }

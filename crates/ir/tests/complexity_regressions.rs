@@ -266,6 +266,7 @@ fn cyclic_and_long_chain_cfg_taint_worklist_terminates() {
             id: ironoak_ir::BindingId(0),
             name: "user".into(),
             kind: ironoak_ir::BindingKind::Param,
+            declared_type: None,
             rhs_text: String::new(),
             rhs_identifiers: Vec::new(),
             rhs_literal: None,

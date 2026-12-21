@@ -209,8 +209,8 @@ fn extract_function<'t, 'g>(
 
     ctx.push_symbol_context(sym_id, name);
     ctx.push_scope(ScopeKind::Function, Some(sym_id), ctx.span(node));
-    for (pname, pspan) in param_nodes {
-        ctx.emit_binding(
+    for (pname, pspan, pty) in param_nodes {
+        let bid = ctx.emit_binding(
             pname,
             BindingKind::Param,
             String::new(),
@@ -219,6 +219,7 @@ fn extract_function<'t, 'g>(
             None,
             pspan,
         );
+        ctx.set_binding_type(bid, pty);
     }
     if let Some(body) = find_first(node, |n| n.kind() == "statement_block") {
         walk(ctx, body, false, depth);
@@ -232,15 +233,21 @@ fn collect_ts_params<'t, 'g>(
     ctx: &ExtractCtx<'t, 'g>,
     pnode: NodeRef<'t, 'g>,
     names: &mut Vec<String>,
-    spans: &mut Vec<(String, crate::model::Span)>,
+    spans: &mut Vec<(String, crate::model::Span, Option<String>)>,
 ) {
     let mut stack = vec![pnode];
     while let Some(cur) = stack.pop() {
         if cur.kind() == "parameter" {
             if let Some(id) = find_first(cur, |n| n.kind() == "identifier_token") {
                 let pname = ctx.text(id).trim().to_string();
+                let pty = ctx
+                    .text(cur)
+                    .split('=')
+                    .next()
+                    .and_then(|h| h.split_once(':'))
+                    .and_then(|(_, ty)| super::extract_leaf_type_name(ty));
                 names.push(pname.clone());
-                spans.push((pname, ctx.span(id)));
+                spans.push((pname, ctx.span(id), pty));
             }
             continue;
         }

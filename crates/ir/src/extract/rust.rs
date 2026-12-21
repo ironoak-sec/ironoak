@@ -362,8 +362,8 @@ fn extract_function<'t, 'g>(
     ctx.push_symbol_context(sym_id, name);
     ctx.push_scope(ScopeKind::Function, Some(sym_id), ctx.span(node));
 
-    for (pname, pspan) in param_nodes {
-        ctx.emit_binding(
+    for (pname, pspan, pty) in param_nodes {
+        let bid = ctx.emit_binding(
             pname,
             BindingKind::Param,
             String::new(),
@@ -372,6 +372,7 @@ fn extract_function<'t, 'g>(
             None,
             pspan,
         );
+        ctx.set_binding_type(bid, pty);
     }
 
     if let Some(body) = find_first(node, |n| n.kind() == "block") {
@@ -394,7 +395,7 @@ fn collect_rust_params<'t, 'g>(
     ctx: &ExtractCtx<'t, 'g>,
     params_node: NodeRef<'t, 'g>,
     names: &mut Vec<String>,
-    spans: &mut Vec<(String, crate::model::Span)>,
+    spans: &mut Vec<(String, crate::model::Span, Option<String>)>,
 ) {
     let mut stack = vec![params_node];
     while let Some(cur) = stack.pop() {
@@ -403,18 +404,21 @@ fn collect_rust_params<'t, 'g>(
                 let text = ctx.text(cur).trim();
                 if text.contains("self") && !text.contains(':') {
                     names.push(text.to_string());
-                    spans.push(("self".to_string(), ctx.span(cur)));
+                    spans.push(("self".to_string(), ctx.span(cur), None));
                 } else if let Some(id_node) = find_first(cur, |n| n.kind() == "identifier") {
                     let pname = ctx.text(id_node).trim().to_string();
+                    let pty = text
+                        .split_once(':')
+                        .and_then(|(_, rhs)| super::extract_leaf_type_name(rhs));
                     names.push(pname.clone());
-                    spans.push((pname, ctx.span(id_node)));
+                    spans.push((pname, ctx.span(id_node), pty));
                 }
                 continue;
             }
             "self_parameter" => {
                 let text = ctx.text(cur).trim().to_string();
                 names.push(text);
-                spans.push(("self".to_string(), ctx.span(cur)));
+                spans.push(("self".to_string(), ctx.span(cur), None));
                 continue;
             }
             _ => {}
@@ -611,7 +615,7 @@ fn extract_let<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, dept
     } else {
         (String::new(), Vec::new(), None, None)
     };
-    ctx.emit_binding(
+    let bid = ctx.emit_binding(
         var_name,
         BindingKind::Local,
         rhs_text,
@@ -620,6 +624,20 @@ fn extract_let<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, dept
         rhs_call,
         ctx.span(node),
     );
+    // Explicit syntactic type annotation on `let x: Ty = ...;` takes precedence over RHS inference.
+    let explicit_ty = child_of_kind(node, "type")
+        .or_else(|| child_of_kind(node, "optional_type"))
+        .and_then(|t| super::extract_leaf_type_name(ctx.text(t).trim_start_matches(':')))
+        .or_else(|| {
+            let full = ctx.text(node).trim();
+            let head = full.split('=').next().unwrap_or(full);
+            head.split_once(':')
+                .filter(|(_, ty)| !ty.starts_with(':'))
+                .and_then(|(_, ty)| super::extract_leaf_type_name(ty))
+        });
+    if explicit_ty.is_some() {
+        ctx.set_binding_type(bid, explicit_ty);
+    }
 }
 
 fn extract_assignment<'t, 'g>(

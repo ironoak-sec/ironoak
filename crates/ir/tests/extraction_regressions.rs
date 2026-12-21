@@ -115,3 +115,106 @@ fn rust_large_macro_token_list_extracts_linearly() {
     assert!(ir.calls.iter().any(|c| c.callee == "f0"));
     assert!(ir.calls.iter().any(|c| c.callee == "f499"));
 }
+
+#[test]
+fn dsl_exposes_native_cfg_complexity_and_binding_declared_type() {
+    use ironoak_ir::{WorkspaceIr, eval_dsl};
+
+    let rs = lower_source(
+        FileId(0),
+        "crates/demo/src/lib.rs",
+        "rust",
+        r#"
+pub fn branchy(xs: &[i32], cfg: &MyConfig) -> i32 {
+    let seen = HashSet::new();
+    let mut sum = 0;
+    for x in xs {
+        if *x > 0 {
+            sum += *x;
+        }
+    }
+    sum
+}
+"#,
+    )
+    .unwrap();
+    let ts = lower_source(
+        FileId(1),
+        "web/app.ts",
+        "typescript",
+        r#"
+export function run(svc: MyService) {
+    const cache = new Map();
+    return cache;
+}
+"#,
+    )
+    .unwrap();
+    let py = lower_source(
+        FileId(2),
+        "py/app.py",
+        "python",
+        r#"
+def handle(req: RequestObj):
+    builder = QueryBuilder()
+    return builder
+"#,
+    )
+    .unwrap();
+
+    let ws = WorkspaceIr::new(vec![rs, ts, py]);
+
+    let reports = eval_dsl(
+        &ws,
+        r#"query q: match symbol where name == "branchy" select line_count, cfg_blocks, cfg_edges, cyclomatic, has_loop"#,
+    )
+    .unwrap();
+    assert_eq!(reports[0].matches.len(), 1);
+    let fields: std::collections::HashMap<_, _> = reports[0].matches[0]
+        .fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert!(fields["line_count"].parse::<usize>().unwrap() >= 8);
+    assert!(fields["cfg_blocks"].parse::<usize>().unwrap() >= 4);
+    assert!(fields["cfg_edges"].parse::<usize>().unwrap() >= 4);
+    assert!(fields["cyclomatic"].parse::<usize>().unwrap() >= 2);
+    assert_eq!(fields["has_loop"], "true");
+
+    let binds = eval_dsl(
+        &ws,
+        r#"query b: match binding where declared_type != "" select name, declared_type"#,
+    )
+    .unwrap();
+    let got: Vec<(&str, &str)> = binds[0]
+        .matches
+        .iter()
+        .map(|m| {
+            let n = m
+                .fields
+                .iter()
+                .find(|(k, _)| k == "name")
+                .unwrap()
+                .1
+                .as_str();
+            let t = m
+                .fields
+                .iter()
+                .find(|(k, _)| k == "declared_type")
+                .unwrap()
+                .1
+                .as_str();
+            (n, t)
+        })
+        .collect();
+    for expected in [
+        ("cfg", "MyConfig"),
+        ("seen", "HashSet"),
+        ("svc", "MyService"),
+        ("cache", "Map"),
+        ("req", "RequestObj"),
+        ("builder", "QueryBuilder"),
+    ] {
+        assert!(got.contains(&expected), "missing {expected:?} in {got:?}");
+    }
+}

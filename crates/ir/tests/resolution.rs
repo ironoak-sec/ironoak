@@ -535,3 +535,97 @@ class Beta:
         }
     );
 }
+
+#[test]
+fn rust_crate_scoping_and_local_declared_type_prevent_false_cross_crate_links() {
+    let crate_a = lower_source(
+        FileId(0),
+        "crates/a/src/lib.rs",
+        "rust",
+        r#"
+pub fn use_external(opt: Option<i32>) -> i32 {
+    let s = HashSet::new();
+    s.insert(1);
+    let p = Parser::new();
+    p.parse();
+    let other = get_untyped();
+    other.unwrap();
+    opt.unwrap()
+}
+"#,
+    )
+    .unwrap();
+    let crate_b = lower_source(
+        FileId(1),
+        "crates/b/src/lib.rs",
+        "rust",
+        r#"
+pub struct Ctx;
+impl Ctx {
+    pub fn unwrap(&self) {}
+    pub fn insert(&self, _v: i32) {}
+}
+"#,
+    )
+    .unwrap();
+    let crate_a_parser = lower_source(
+        FileId(2),
+        "crates/a/src/parser.rs",
+        "rust",
+        r#"
+pub struct Parser;
+impl Parser {
+    pub fn new() -> Self { Self }
+    pub fn parse(&self) {}
+}
+"#,
+    )
+    .unwrap();
+    let ws = WorkspaceIr::new(vec![crate_a, crate_b, crate_a_parser]);
+
+    // `opt: Option<i32>` -> `opt.unwrap()` resolves via declared_type to External(module: Some("Option")).
+    let unwrap_call = find_call(&ws, FileId(0), "opt.unwrap");
+    assert_eq!(
+        ws.call_target(FileId(0), unwrap_call),
+        &CallTarget::External {
+            import: None,
+            module: Some("Option".into()),
+        }
+    );
+
+    // Untyped `other.unwrap()` in crate `a` must NOT fall back to `Ctx::unwrap` in crate `b`.
+    let untyped_unwrap = find_call(&ws, FileId(0), "other.unwrap");
+    assert_eq!(
+        ws.call_target(FileId(0), untyped_unwrap),
+        &CallTarget::External {
+            import: None,
+            module: None,
+        }
+    );
+
+    // `let s = HashSet::new(); s.insert(1)` must resolve to External(module: Some("HashSet")),
+    // NOT `Ctx::insert` in crate `b`.
+    let insert_call = find_call(&ws, FileId(0), "s.insert");
+    assert_eq!(
+        ws.call_target(FileId(0), insert_call),
+        &CallTarget::External {
+            import: None,
+            module: Some("HashSet".into()),
+        }
+    );
+
+    // `let p = Parser::new(); p.parse()` must resolve to `Parser::parse` inside crate `a`.
+    let parse_sym = ws
+        .file(FileId(2))
+        .unwrap()
+        .symbols
+        .iter()
+        .find(|s| s.kind == SymbolKind::Method && s.name == "parse")
+        .unwrap()
+        .id;
+    let parse_call = find_call(&ws, FileId(0), "p.parse");
+    assert_eq!(
+        ws.call_target(FileId(0), parse_call),
+        &CallTarget::Internal(FileId(2), parse_sym)
+    );
+}

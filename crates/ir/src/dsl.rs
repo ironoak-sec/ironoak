@@ -5,10 +5,11 @@
 //! - `rule <name>: [severity <lvl>] [message "..."] match <target> [where <expr>]`
 //! - `rule <name>: [severity <lvl>] [message "..."] flow from <src> [through not <san>] to <sink>`
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::cfg::{TaintStep, analyze_intra_taint};
+use crate::cfg::{BlockKind, FunctionCfg, TaintStep, analyze_intra_taint};
 use crate::model::{
     Binding, CallSite, FileIr, Import, Span, StringLiteral, Symbol, SymbolId, WorkspaceIr,
 };
@@ -1068,19 +1069,28 @@ pub fn parse_dsl(src: &str) -> Result<Program, DslError> {
 // ============================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum RuntimeVal {
-    Str(String),
+enum RuntimeVal<'a> {
+    Str(Cow<'a, str>),
     Int(i64),
     Bool(bool),
     Null,
 }
 
-impl RuntimeVal {
-    fn as_str(&self) -> String {
+impl<'a> RuntimeVal<'a> {
+    fn as_cow(&self) -> Cow<'_, str> {
         match self {
-            Self::Str(s) => s.clone(),
+            Self::Str(s) => Cow::Borrowed(s.as_ref()),
+            Self::Int(n) => Cow::Owned(n.to_string()),
+            Self::Bool(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
+            Self::Null => Cow::Borrowed(""),
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Str(s) => s.into_owned(),
             Self::Int(n) => n.to_string(),
-            Self::Bool(b) => b.to_string(),
+            Self::Bool(b) => if b { "true" } else { "false" }.to_string(),
             Self::Null => String::new(),
         }
     }
@@ -1093,6 +1103,12 @@ impl RuntimeVal {
             Self::Null => false,
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct EvalFileCtx<'a> {
+    calls_by_sym: Option<&'a HashMap<SymbolId, Vec<&'a CallSite>>>,
+    cfg_by_sym: Option<&'a HashMap<SymbolId, &'a FunctionCfg>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1186,12 +1202,16 @@ fn default_select(target: Target) -> &'static [&'static str] {
     }
 }
 
-fn expr_uses_sym_calls(expr: Option<&Expr>, select: &[String]) -> bool {
-    if select.iter().any(|s| s == "calls_count") {
-        return true;
-    }
+fn expr_uses_sym_fields(expr: Option<&Expr>, select: &[String]) -> (bool, bool) {
+    let mut need_calls = select.iter().any(|s| s == "calls_count");
+    let mut need_cfg = select.iter().any(|s| {
+        matches!(
+            s.as_str(),
+            "cfg_blocks" | "cfg_edges" | "cyclomatic" | "has_loop"
+        )
+    });
     let Some(root) = expr else {
-        return false;
+        return (need_calls, need_cfg);
     };
     let mut stack = vec![root];
     let mut vstack: Vec<&ValueExpr> = Vec::new();
@@ -1215,17 +1235,29 @@ fn expr_uses_sym_calls(expr: Option<&Expr>, select: &[String]) -> bool {
     }
     while let Some(v) = vstack.pop() {
         match v {
-            ValueExpr::Field(f) if f == "calls_count" => return true,
+            ValueExpr::Field(f) => {
+                if f == "calls_count" {
+                    need_calls = true;
+                } else if matches!(
+                    f.as_str(),
+                    "cfg_blocks" | "cfg_edges" | "cyclomatic" | "has_loop"
+                ) {
+                    need_cfg = true;
+                }
+            }
             ValueExpr::Call { name, args } => {
                 if name == "calls" {
-                    return true;
+                    need_calls = true;
                 }
                 vstack.extend(args.iter());
             }
             _ => {}
         }
+        if need_calls && need_cfg {
+            break;
+        }
     }
-    false
+    (need_calls, need_cfg)
 }
 
 fn collect_target_matches(
@@ -1237,7 +1269,11 @@ fn collect_target_matches(
 ) -> Vec<MatchRow> {
     let mut rows = Vec::new();
     let cap = limit.unwrap_or(MAX_QUERY_MATCHES).min(MAX_QUERY_MATCHES);
-    let need_sym_calls = target == Target::Symbol && expr_uses_sym_calls(filter, select);
+    let (need_sym_calls, need_sym_cfg) = if target == Target::Symbol {
+        expr_uses_sym_fields(filter, select)
+    } else {
+        (false, false)
+    };
 
     for file in &ws.files {
         let calls_by_sym: Option<HashMap<SymbolId, Vec<&CallSite>>> = if need_sym_calls {
@@ -1251,7 +1287,15 @@ fn collect_target_matches(
         } else {
             None
         };
-        let sym_calls_ref = calls_by_sym.as_ref();
+        let cfg_by_sym: Option<HashMap<SymbolId, &FunctionCfg>> = if need_sym_cfg {
+            Some(file.cfgs.iter().map(|c| (c.symbol, c)).collect())
+        } else {
+            None
+        };
+        let fctx = EvalFileCtx {
+            calls_by_sym: calls_by_sym.as_ref(),
+            cfg_by_sym: cfg_by_sym.as_ref(),
+        };
 
         match target {
             Target::Symbol => {
@@ -1260,7 +1304,7 @@ fn collect_target_matches(
                         return rows;
                     }
                     let entity = Entity::Symbol(sym);
-                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, sym_calls_ref, 0)) {
+                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, fctx, 0)) {
                         rows.push(build_row(
                             ws,
                             file,
@@ -1268,7 +1312,7 @@ fn collect_target_matches(
                             sym.span,
                             select,
                             Vec::new(),
-                            sym_calls_ref,
+                            fctx,
                         ));
                     }
                 }
@@ -1279,7 +1323,7 @@ fn collect_target_matches(
                         return rows;
                     }
                     let entity = Entity::Call(call);
-                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, None, 0)) {
+                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, fctx, 0)) {
                         rows.push(build_row(
                             ws,
                             file,
@@ -1287,7 +1331,7 @@ fn collect_target_matches(
                             call.span,
                             select,
                             Vec::new(),
-                            None,
+                            fctx,
                         ));
                     }
                 }
@@ -1298,7 +1342,7 @@ fn collect_target_matches(
                         return rows;
                     }
                     let entity = Entity::Import(imp);
-                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, None, 0)) {
+                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, fctx, 0)) {
                         rows.push(build_row(
                             ws,
                             file,
@@ -1306,7 +1350,7 @@ fn collect_target_matches(
                             imp.span,
                             select,
                             Vec::new(),
-                            None,
+                            fctx,
                         ));
                     }
                 }
@@ -1317,7 +1361,7 @@ fn collect_target_matches(
                         return rows;
                     }
                     let entity = Entity::Binding(b);
-                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, None, 0)) {
+                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, fctx, 0)) {
                         rows.push(build_row(
                             ws,
                             file,
@@ -1325,7 +1369,7 @@ fn collect_target_matches(
                             b.span,
                             select,
                             Vec::new(),
-                            None,
+                            fctx,
                         ));
                     }
                 }
@@ -1336,7 +1380,7 @@ fn collect_target_matches(
                         return rows;
                     }
                     let entity = Entity::StringLit(s);
-                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, None, 0)) {
+                    if filter.is_none_or(|e| eval_expr(ws, file, entity, e, fctx, 0)) {
                         rows.push(build_row(
                             ws,
                             file,
@@ -1344,7 +1388,7 @@ fn collect_target_matches(
                             s.span,
                             select,
                             Vec::new(),
-                            None,
+                            fctx,
                         ));
                     }
                 }
@@ -1363,8 +1407,8 @@ fn collect_target_matches(
                     end_line: 1,
                     end_col: 1,
                 };
-                if filter.is_none_or(|e| eval_expr(ws, file, entity, e, None, 0)) {
-                    rows.push(build_row(ws, file, entity, span, select, Vec::new(), None));
+                if filter.is_none_or(|e| eval_expr(ws, file, entity, e, fctx, 0)) {
+                    rows.push(build_row(ws, file, entity, span, select, Vec::new(), fctx));
                 }
             }
         }
@@ -1382,25 +1426,29 @@ fn eval_flow_rule(
 ) -> Vec<MatchRow> {
     let mut rows = Vec::new();
     let cap = limit.unwrap_or(MAX_QUERY_MATCHES).min(MAX_QUERY_MATCHES);
+    let empty_ctx = EvalFileCtx::default();
 
     for file in &ws.files {
         let flows = analyze_intra_taint(
             file,
             &|binding| {
                 from_target == Target::Binding
-                    && from_filter
-                        .is_none_or(|e| eval_expr(ws, file, Entity::Binding(binding), e, None, 0))
+                    && from_filter.is_none_or(|e| {
+                        eval_expr(ws, file, Entity::Binding(binding), e, empty_ctx, 0)
+                    })
             },
             &|call| {
                 from_target == Target::Call
                     && from_filter
-                        .is_none_or(|e| eval_expr(ws, file, Entity::Call(call), e, None, 0))
+                        .is_none_or(|e| eval_expr(ws, file, Entity::Call(call), e, empty_ctx, 0))
             },
             &|call| {
                 sanitizer_filter
-                    .is_some_and(|e| eval_expr(ws, file, Entity::Call(call), e, None, 0))
+                    .is_some_and(|e| eval_expr(ws, file, Entity::Call(call), e, empty_ctx, 0))
             },
-            &|call| to_filter.is_none_or(|e| eval_expr(ws, file, Entity::Call(call), e, None, 0)),
+            &|call| {
+                to_filter.is_none_or(|e| eval_expr(ws, file, Entity::Call(call), e, empty_ctx, 0))
+            },
         );
 
         for flow in flows {
@@ -1438,12 +1486,12 @@ fn build_row(
     span: Span,
     select: &[String],
     trace: Vec<TaintStep>,
-    calls_by_sym: Option<&HashMap<SymbolId, Vec<&CallSite>>>,
+    fctx: EvalFileCtx<'_>,
 ) -> MatchRow {
     let fields = select
         .iter()
         .map(|f| {
-            let val = eval_field(ws, file, entity, f, calls_by_sym).as_str();
+            let val = eval_field(ws, file, entity, f, fctx).into_string();
             (f.clone(), val)
         })
         .collect();
@@ -1461,7 +1509,7 @@ fn eval_expr(
     file: &FileIr,
     entity: Entity<'_>,
     expr: &Expr,
-    calls_by_sym: Option<&HashMap<SymbolId, Vec<&CallSite>>>,
+    fctx: EvalFileCtx<'_>,
     depth: u32,
 ) -> bool {
     if depth >= MAX_DSL_DEPTH {
@@ -1470,32 +1518,27 @@ fn eval_expr(
     let next = depth + 1;
     match expr {
         Expr::And(a, b) => {
-            eval_expr(ws, file, entity, a, calls_by_sym, next)
-                && eval_expr(ws, file, entity, b, calls_by_sym, next)
+            eval_expr(ws, file, entity, a, fctx, next) && eval_expr(ws, file, entity, b, fctx, next)
         }
         Expr::Or(a, b) => {
-            eval_expr(ws, file, entity, a, calls_by_sym, next)
-                || eval_expr(ws, file, entity, b, calls_by_sym, next)
+            eval_expr(ws, file, entity, a, fctx, next) || eval_expr(ws, file, entity, b, fctx, next)
         }
-        Expr::Not(inner) => !eval_expr(ws, file, entity, inner, calls_by_sym, next),
-        Expr::Predicate(v) => eval_value(ws, file, entity, v, false, calls_by_sym, next).truthy(),
+        Expr::Not(inner) => !eval_expr(ws, file, entity, inner, fctx, next),
+        Expr::Predicate(v) => eval_value(ws, file, entity, v, false, fctx, next).truthy(),
         Expr::InList {
             lhs,
             items,
             negated,
         } => {
-            let lv = eval_value(ws, file, entity, lhs, false, calls_by_sym, next);
-            let found = items.iter().any(|item| {
-                values_eq(
-                    &lv,
-                    &eval_value(ws, file, entity, item, true, calls_by_sym, next),
-                )
-            });
+            let lv = eval_value(ws, file, entity, lhs, false, fctx, next);
+            let found = items
+                .iter()
+                .any(|item| values_eq(&lv, &eval_value(ws, file, entity, item, true, fctx, next)));
             if *negated { !found } else { found }
         }
         Expr::Compare { lhs, op, rhs } => {
-            let lv = eval_value(ws, file, entity, lhs, false, calls_by_sym, next);
-            let rv = eval_value(ws, file, entity, rhs, true, calls_by_sym, next);
+            let lv = eval_value(ws, file, entity, lhs, false, fctx, next);
+            let rv = eval_value(ws, file, entity, rhs, true, fctx, next);
             match op {
                 CmpOp::Eq => values_eq(&lv, &rv),
                 CmpOp::Ne => !values_eq(&lv, &rv),
@@ -1503,96 +1546,100 @@ fn eval_expr(
                 CmpOp::Le => cmp_ints(&lv, &rv).is_some_and(|o| o.is_le()),
                 CmpOp::Gt => cmp_ints(&lv, &rv).is_some_and(|o| o.is_gt()),
                 CmpOp::Ge => cmp_ints(&lv, &rv).is_some_and(|o| o.is_ge()),
-                CmpOp::Contains => lv.as_str().contains(&rv.as_str()),
-                CmpOp::StartsWith => lv.as_str().starts_with(&rv.as_str()),
-                CmpOp::EndsWith => lv.as_str().ends_with(&rv.as_str()),
-                CmpOp::GlobMatch => glob_match_ci(&rv.as_str(), &lv.as_str()),
-                CmpOp::NotGlobMatch => !glob_match_ci(&rv.as_str(), &lv.as_str()),
+                CmpOp::Contains => lv.as_cow().contains(rv.as_cow().as_ref()),
+                CmpOp::StartsWith => lv.as_cow().starts_with(rv.as_cow().as_ref()),
+                CmpOp::EndsWith => lv.as_cow().ends_with(rv.as_cow().as_ref()),
+                CmpOp::GlobMatch => glob_match_ci(rv.as_cow().as_ref(), lv.as_cow().as_ref()),
+                CmpOp::NotGlobMatch => !glob_match_ci(rv.as_cow().as_ref(), lv.as_cow().as_ref()),
             }
         }
     }
 }
 
-fn values_eq(a: &RuntimeVal, b: &RuntimeVal) -> bool {
+fn values_eq(a: &RuntimeVal<'_>, b: &RuntimeVal<'_>) -> bool {
     match (a, b) {
         (RuntimeVal::Int(x), RuntimeVal::Int(y)) => x == y,
         (RuntimeVal::Bool(x), RuntimeVal::Bool(y)) => x == y,
-        _ => a.as_str() == b.as_str(),
+        (RuntimeVal::Str(x), RuntimeVal::Str(y)) => x.as_ref() == y.as_ref(),
+        _ => a.as_cow().as_ref() == b.as_cow().as_ref(),
     }
 }
 
-fn cmp_ints(a: &RuntimeVal, b: &RuntimeVal) -> Option<std::cmp::Ordering> {
+fn cmp_ints(a: &RuntimeVal<'_>, b: &RuntimeVal<'_>) -> Option<std::cmp::Ordering> {
     match (a, b) {
         (RuntimeVal::Int(x), RuntimeVal::Int(y)) => Some(x.cmp(y)),
         _ => None,
     }
 }
 
-fn eval_value(
+fn eval_value<'a>(
     ws: &WorkspaceIr,
-    file: &FileIr,
-    entity: Entity<'_>,
-    expr: &ValueExpr,
+    file: &'a FileIr,
+    entity: Entity<'a>,
+    expr: &'a ValueExpr,
     bare_ident_as_literal: bool,
-    calls_by_sym: Option<&HashMap<SymbolId, Vec<&CallSite>>>,
+    fctx: EvalFileCtx<'_>,
     depth: u32,
-) -> RuntimeVal {
+) -> RuntimeVal<'a> {
     if depth >= MAX_DSL_DEPTH {
         return RuntimeVal::Null;
     }
     match expr {
-        ValueExpr::Str(s) => RuntimeVal::Str(s.clone()),
+        ValueExpr::Str(s) => RuntimeVal::Str(Cow::Borrowed(s.as_str())),
         ValueExpr::Int(n) => RuntimeVal::Int(*n),
         ValueExpr::Bool(b) => RuntimeVal::Bool(*b),
         ValueExpr::Field(name) => {
-            let v = eval_field(ws, file, entity, name, calls_by_sym);
+            let v = eval_field(ws, file, entity, name, fctx);
             if v == RuntimeVal::Null && bare_ident_as_literal {
                 // Allow unquoted enum names on RHS like `kind == function` or `visibility == public`.
-                RuntimeVal::Str(name.clone())
+                RuntimeVal::Str(Cow::Borrowed(name.as_str()))
             } else {
                 v
             }
         }
-        ValueExpr::Call { name, args } => {
-            eval_fn(ws, file, entity, name, args, calls_by_sym, depth + 1)
-        }
+        ValueExpr::Call { name, args } => eval_fn(ws, file, entity, name, args, fctx, depth + 1),
     }
 }
 
-fn eval_field(
+fn eval_field<'a>(
     ws: &WorkspaceIr,
-    file: &FileIr,
-    entity: Entity<'_>,
+    file: &'a FileIr,
+    entity: Entity<'a>,
     field: &str,
-    calls_by_sym: Option<&HashMap<SymbolId, Vec<&CallSite>>>,
-) -> RuntimeVal {
+    fctx: EvalFileCtx<'_>,
+) -> RuntimeVal<'a> {
     // Common file/span fields
     match field {
-        "lang" | "language" => return RuntimeVal::Str(file.language.to_string()),
-        "path" | "file" => return RuntimeVal::Str(file.path.clone()),
+        "lang" | "language" => return RuntimeVal::Str(Cow::Borrowed(file.language)),
+        "path" | "file" => return RuntimeVal::Str(Cow::Borrowed(file.path.as_str())),
         _ => {}
     }
 
     match entity {
         Entity::Symbol(sym) => match field {
-            "name" => RuntimeVal::Str(sym.name.clone()),
-            "qualified_name" => RuntimeVal::Str(sym.qualified_name.clone()),
-            "signature" => RuntimeVal::Str(sym.signature()),
-            "kind" => RuntimeVal::Str(sym.kind.as_str().to_string()),
-            "visibility" => RuntimeVal::Str(sym.visibility.as_str().to_string()),
+            "name" => RuntimeVal::Str(Cow::Borrowed(sym.name.as_str())),
+            "qualified_name" => RuntimeVal::Str(Cow::Borrowed(sym.qualified_name.as_str())),
+            "signature" => RuntimeVal::Str(Cow::Owned(sym.signature())),
+            "kind" => RuntimeVal::Str(Cow::Borrowed(sym.kind.as_str())),
+            "visibility" => RuntimeVal::Str(Cow::Borrowed(sym.visibility.as_str())),
             "line" => RuntimeVal::Int(sym.span.start_line as i64),
             "end_line" => RuntimeVal::Int(sym.span.end_line as i64),
+            "line_count" => {
+                RuntimeVal::Int(sym.span.end_line.saturating_sub(sym.span.start_line) as i64 + 1)
+            }
             "span_bytes" => RuntimeVal::Int(sym.span.byte_len() as i64),
             "param_count" => RuntimeVal::Int(sym.params.len() as i64),
-            "return_type" => RuntimeVal::Str(sym.return_type.clone().unwrap_or_default()),
-            "parent" => RuntimeVal::Str(
+            "return_type" => {
+                RuntimeVal::Str(Cow::Borrowed(sym.return_type.as_deref().unwrap_or("")))
+            }
+            "parent" => RuntimeVal::Str(Cow::Borrowed(
                 sym.parent
                     .and_then(|pid| file.symbol(pid))
-                    .map(|p| p.qualified_name.clone())
-                    .unwrap_or_default(),
-            ),
+                    .map(|p| p.qualified_name.as_str())
+                    .unwrap_or(""),
+            )),
             "calls_count" => {
-                let count = match calls_by_sym {
+                let count = match fctx.calls_by_sym {
                     Some(map) => map.get(&sym.id).map_or(0, Vec::len),
                     None => file
                         .calls
@@ -1603,6 +1650,37 @@ fn eval_field(
                 RuntimeVal::Int(count as i64)
             }
             "caller_count" => RuntimeVal::Int(ws.callers_raw(&sym.name).len() as i64),
+            "cfg_blocks" => {
+                let n = fctx
+                    .cfg_by_sym
+                    .and_then(|m| m.get(&sym.id))
+                    .map_or(0, |c| c.blocks.len() as i64);
+                RuntimeVal::Int(n)
+            }
+            "cfg_edges" => {
+                let e = fctx.cfg_by_sym.and_then(|m| m.get(&sym.id)).map_or(0, |c| {
+                    c.blocks
+                        .iter()
+                        .map(|b| b.successors.len() as i64)
+                        .sum::<i64>()
+                });
+                RuntimeVal::Int(e)
+            }
+            "cyclomatic" => {
+                let cc = fctx.cfg_by_sym.and_then(|m| m.get(&sym.id)).map_or(0, |c| {
+                    let n = c.blocks.len() as i64;
+                    let e: i64 = c.blocks.iter().map(|b| b.successors.len() as i64).sum();
+                    (e - n + 2).max(1)
+                });
+                RuntimeVal::Int(cc)
+            }
+            "has_loop" => {
+                let has = fctx
+                    .cfg_by_sym
+                    .and_then(|m| m.get(&sym.id))
+                    .is_some_and(|c| c.blocks.iter().any(|b| b.kind == BlockKind::LoopHeader));
+                RuntimeVal::Bool(has)
+            }
             "is_unsafe" => RuntimeVal::Bool(sym.modifiers.has_name("unsafe")),
             "is_async" => RuntimeVal::Bool(sym.modifiers.has_name("async")),
             "is_test" => RuntimeVal::Bool(sym.modifiers.has_name("test")),
@@ -1610,82 +1688,85 @@ fn eval_field(
             _ => RuntimeVal::Null,
         },
         Entity::Call(call) => match field {
-            "callee" => RuntimeVal::Str(call.callee.clone()),
-            "callee_name" => RuntimeVal::Str(call.callee_name.clone()),
-            "receiver" => RuntimeVal::Str(call.receiver.clone().unwrap_or_default()),
+            "callee" => RuntimeVal::Str(Cow::Borrowed(call.callee.as_str())),
+            "callee_name" => RuntimeVal::Str(Cow::Borrowed(call.callee_name.as_str())),
+            "receiver" => RuntimeVal::Str(Cow::Borrowed(call.receiver.as_deref().unwrap_or(""))),
             "arg_count" => RuntimeVal::Int(call.args.len() as i64),
-            "args" => RuntimeVal::Str(
+            "args" => RuntimeVal::Str(Cow::Owned(
                 call.args
                     .iter()
                     .map(|a| a.text.as_str())
                     .collect::<Vec<_>>()
                     .join(", "),
-            ),
+            )),
             "in_unsafe" => RuntimeVal::Bool(call.in_unsafe),
             "is_method" => RuntimeVal::Bool(call.is_method),
             "all_args_literal" => {
                 RuntimeVal::Bool(!call.args.is_empty() && call.args.iter().all(|a| a.is_literal))
             }
-            "enclosing" => RuntimeVal::Str(
+            "enclosing" => RuntimeVal::Str(Cow::Borrowed(
                 call.enclosing_symbol
                     .and_then(|sid| file.symbol(sid))
-                    .map(|s| s.qualified_name.clone())
-                    .unwrap_or_default(),
-            ),
-            "enclosing_kind" => RuntimeVal::Str(
+                    .map(|s| s.qualified_name.as_str())
+                    .unwrap_or(""),
+            )),
+            "enclosing_kind" => RuntimeVal::Str(Cow::Borrowed(
                 call.enclosing_symbol
                     .and_then(|sid| file.symbol(sid))
-                    .map(|s| s.kind.as_str().to_string())
-                    .unwrap_or_default(),
-            ),
+                    .map(|s| s.kind.as_str())
+                    .unwrap_or(""),
+            )),
             "line" => RuntimeVal::Int(call.span.start_line as i64),
             "end_line" => RuntimeVal::Int(call.span.end_line as i64),
             "span_bytes" => RuntimeVal::Int(call.span.byte_len() as i64),
             _ => RuntimeVal::Null,
         },
         Entity::Import(imp) => match field {
-            "module" => RuntimeVal::Str(imp.module.clone()),
-            "kind" => RuntimeVal::Str(imp.kind.as_str().to_string()),
+            "module" => RuntimeVal::Str(Cow::Borrowed(imp.module.as_str())),
+            "kind" => RuntimeVal::Str(Cow::Borrowed(imp.kind.as_str())),
             "is_wildcard" => RuntimeVal::Bool(imp.names.iter().any(|n| n.is_wildcard)),
-            "name" => RuntimeVal::Str(
+            "name" => RuntimeVal::Str(Cow::Owned(
                 imp.names
                     .iter()
                     .map(|n| n.name.as_str())
                     .collect::<Vec<_>>()
                     .join(","),
-            ),
+            )),
             "line" => RuntimeVal::Int(imp.span.start_line as i64),
             _ => RuntimeVal::Null,
         },
         Entity::Binding(b) => match field {
-            "name" => RuntimeVal::Str(b.name.clone()),
-            "kind" => RuntimeVal::Str(b.kind.as_str().to_string()),
-            "rhs" => RuntimeVal::Str(b.rhs_text.clone()),
+            "name" => RuntimeVal::Str(Cow::Borrowed(b.name.as_str())),
+            "kind" => RuntimeVal::Str(Cow::Borrowed(b.kind.as_str())),
+            "declared_type" => {
+                RuntimeVal::Str(Cow::Borrowed(b.declared_type.as_deref().unwrap_or("")))
+            }
+            "rhs" => RuntimeVal::Str(Cow::Borrowed(b.rhs_text.as_str())),
             "is_literal" => RuntimeVal::Bool(b.rhs_literal.is_some()),
-            "enclosing" => RuntimeVal::Str(
+            "enclosing" => RuntimeVal::Str(Cow::Borrowed(
                 b.enclosing_symbol
                     .and_then(|sid| file.symbol(sid))
-                    .map(|s| s.qualified_name.clone())
-                    .unwrap_or_default(),
-            ),
+                    .map(|s| s.qualified_name.as_str())
+                    .unwrap_or(""),
+            )),
             "line" => RuntimeVal::Int(b.span.start_line as i64),
             _ => RuntimeVal::Null,
         },
         Entity::StringLit(s) => match field {
-            "value" => RuntimeVal::Str(s.value.clone()),
-            "raw" => RuntimeVal::Str(s.raw.clone()),
-            "enclosing" => RuntimeVal::Str(
+            "value" => RuntimeVal::Str(Cow::Borrowed(s.value.as_str())),
+            "raw" => RuntimeVal::Str(Cow::Borrowed(s.raw.as_str())),
+            "enclosing" => RuntimeVal::Str(Cow::Borrowed(
                 s.enclosing_symbol
                     .and_then(|sid| file.symbol(sid))
-                    .map(|sym| sym.qualified_name.clone())
-                    .unwrap_or_default(),
-            ),
-            "enclosing_call" => RuntimeVal::Str(
+                    .map(|sym| sym.qualified_name.as_str())
+                    .unwrap_or(""),
+            )),
+            "enclosing_call" => RuntimeVal::Str(Cow::Borrowed(
                 s.enclosing_call
                     .and_then(|cid| file.call(cid))
-                    .map(|c| c.callee.clone())
-                    .unwrap_or_default(),
-            ),
+                    .map(|c| c.callee.as_str())
+                    .unwrap_or(""),
+            )),
             "line" => RuntimeVal::Int(s.span.start_line as i64),
             _ => RuntimeVal::Null,
         },
@@ -1702,33 +1783,34 @@ fn eval_field(
     }
 }
 
-fn eval_fn(
+fn eval_fn<'a>(
     ws: &WorkspaceIr,
-    file: &FileIr,
-    entity: Entity<'_>,
+    file: &'a FileIr,
+    entity: Entity<'a>,
     name: &str,
-    args: &[ValueExpr],
-    calls_by_sym: Option<&HashMap<SymbolId, Vec<&CallSite>>>,
+    args: &'a [ValueExpr],
+    fctx: EvalFileCtx<'_>,
     depth: u32,
-) -> RuntimeVal {
+) -> RuntimeVal<'a> {
     if depth >= MAX_DSL_DEPTH {
         return RuntimeVal::Bool(false);
     }
     let arg0 = args
         .first()
-        .map(|a| eval_value(ws, file, entity, a, true, calls_by_sym, depth + 1))
+        .map(|a| eval_value(ws, file, entity, a, true, fctx, depth + 1))
         .unwrap_or(RuntimeVal::Null);
     match (name, entity) {
         ("has_modifier", Entity::Symbol(sym)) => {
-            RuntimeVal::Bool(sym.modifiers.has_name(&arg0.as_str()))
+            RuntimeVal::Bool(sym.modifiers.has_name(arg0.as_cow().as_ref()))
         }
         ("has_attr", Entity::Symbol(sym)) => {
-            let needle = arg0.as_str();
-            RuntimeVal::Bool(sym.attributes.iter().any(|a| a.contains(&needle)))
+            let needle = arg0.as_cow();
+            RuntimeVal::Bool(sym.attributes.iter().any(|a| a.contains(needle.as_ref())))
         }
         ("calls", Entity::Symbol(sym)) => {
-            let needle = arg0.as_str();
-            let found = match calls_by_sym {
+            let needle = arg0.as_cow();
+            let needle = needle.as_ref();
+            let found = match fctx.calls_by_sym {
                 Some(map) => map
                     .get(&sym.id)
                     .is_some_and(|list| list.iter().any(|c| c.callee_name == needle)),
@@ -1740,7 +1822,8 @@ fn eval_fn(
             RuntimeVal::Bool(found)
         }
         ("called_by", Entity::Symbol(sym)) => {
-            let needle = arg0.as_str();
+            let needle = arg0.as_cow();
+            let needle = needle.as_ref();
             RuntimeVal::Bool(ws.callers_raw(&sym.name).iter().any(|&(fid, cid)| {
                 ws.file(fid).is_some_and(|cf| {
                     cf.call(cid)
@@ -1751,15 +1834,15 @@ fn eval_fn(
             }))
         }
         ("enclosing_has_attr", Entity::Call(call)) => {
-            let needle = arg0.as_str();
+            let needle = arg0.as_cow();
             RuntimeVal::Bool(
                 call.enclosing_symbol
                     .and_then(|sid| file.symbol(sid))
-                    .is_some_and(|s| s.attributes.iter().any(|a| a.contains(&needle))),
+                    .is_some_and(|s| s.attributes.iter().any(|a| a.contains(needle.as_ref()))),
             )
         }
         ("any_arg_contains", Entity::Call(call)) => {
-            let needle = arg0.as_str().to_ascii_lowercase();
+            let needle = arg0.as_cow().to_ascii_lowercase();
             RuntimeVal::Bool(
                 call.args
                     .iter()
@@ -1767,8 +1850,12 @@ fn eval_fn(
             )
         }
         ("any_arg_matches", Entity::Call(call)) => {
-            let pat = arg0.as_str();
-            RuntimeVal::Bool(call.args.iter().any(|a| glob_match_ci(&pat, &a.text)))
+            let pat = arg0.as_cow();
+            RuntimeVal::Bool(
+                call.args
+                    .iter()
+                    .any(|a| glob_match_ci(pat.as_ref(), &a.text)),
+            )
         }
         ("arg", Entity::Call(call)) => {
             if let RuntimeVal::Int(idx) = arg0
@@ -1776,7 +1863,7 @@ fn eval_fn(
             {
                 call.args
                     .get(idx as usize)
-                    .map(|a| RuntimeVal::Str(a.text.clone()))
+                    .map(|a| RuntimeVal::Str(Cow::Borrowed(a.text.as_str())))
                     .unwrap_or(RuntimeVal::Null)
             } else {
                 RuntimeVal::Null

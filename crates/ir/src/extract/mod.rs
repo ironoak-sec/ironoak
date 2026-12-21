@@ -405,10 +405,12 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
                 id,
             ));
         }
+        let declared_type = infer_syntactic_type_from_rhs(self.ir.language, &rhs_text);
         self.ir.bindings.push(Binding {
             id,
             name,
             kind,
+            declared_type,
             rhs_text,
             rhs_identifiers,
             rhs_literal,
@@ -418,6 +420,14 @@ impl<'t, 'g> ExtractCtx<'t, 'g> {
             span,
         });
         id
+    }
+
+    pub(crate) fn set_binding_type(&mut self, id: BindingId, ty: Option<String>) {
+        if let Some(ty) = ty
+            && let Some(b) = self.ir.bindings.get_mut(id.0 as usize)
+        {
+            b.declared_type = Some(ty);
+        }
     }
 
     pub(crate) fn emit_string(&mut self, node: NodeRef<'t, 'g>) {
@@ -1105,4 +1115,224 @@ pub(crate) fn collect_args_from_list<'t, 'g>(
         stack.extend(kids);
     }
     args
+}
+
+/// Extracts the bare leaf type identifier from a syntactic type annotation string
+/// (e.g. `"&'a mut std::collections::HashMap<K, V>"` -> `"HashMap"`, `"const Foo *"` -> `"Foo"`).
+/// Purely syntactic — zero hardcoded stdlib or framework names.
+pub(crate) fn extract_leaf_type_name(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Strip leading reference/pointer/qualifier prefixes iteratively.
+    loop {
+        let prev = s;
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            // Strip optional Rust lifetime `'a `.
+            if s.starts_with('\'') {
+                let ws = s.find(|c: char| c.is_whitespace())?;
+                s = s[ws..].trim_start();
+            }
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('*') {
+            s = rest.trim_start();
+            continue;
+        }
+        for kw in [
+            "mut ",
+            "ref ",
+            "const ",
+            "volatile ",
+            "struct ",
+            "class ",
+            "enum ",
+            "union ",
+            "dyn ",
+            "impl ",
+            "box ",
+        ] {
+            if let Some(rest) = s.strip_prefix(kw) {
+                s = rest;
+                break;
+            }
+        }
+        if s == prev {
+            break;
+        }
+    }
+    // Strip generic arguments `<...>` / `[...]`, trailing array/pointer/nullability/default.
+    let cut = s
+        .find(['<', '[', '(', '=', ',', ';', '{', '}'])
+        .unwrap_or(s.len());
+    s = s[..cut]
+        .trim()
+        .trim_end_matches(['?', '*', '&', '!', ' '])
+        .trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Take final path segment across `::`, `.`, or `\`.
+    let seg = s
+        .rsplit([':', '.', '\\'])
+        .find(|p| !p.is_empty())
+        .unwrap_or(s)
+        .trim();
+    if seg.is_empty() || seg.len() > 128 {
+        return None;
+    }
+    if !is_valid_type_ident(seg) {
+        return None;
+    }
+    Some(seg.to_string())
+}
+
+fn is_valid_type_ident(seg: &str) -> bool {
+    let mut chars = seg.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !matches!(
+        seg,
+        "mut"
+            | "ref"
+            | "const"
+            | "static"
+            | "fn"
+            | "self"
+            | "Self"
+            | "super"
+            | "crate"
+            | "void"
+            | "bool"
+            | "char"
+            | "str"
+            | "int"
+            | "float"
+            | "double"
+            | "long"
+            | "short"
+            | "byte"
+            | "signed"
+            | "unsigned"
+            | "auto"
+            | "var"
+            | "let"
+            | "any"
+            | "unknown"
+            | "never"
+            | "null"
+            | "nil"
+            | "None"
+            | "true"
+            | "false"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "string"
+            | "number"
+            | "boolean"
+            | "object"
+            | "Some"
+            | "Ok"
+            | "Err"
+    )
+}
+
+fn is_title_case_type(seg: &str) -> bool {
+    let mut chars = seg.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    // Exclude ALL_CAPS constants like `MAX_SIZE`.
+    let has_lower = seg.chars().any(|c| c.is_ascii_lowercase());
+    has_lower && is_valid_type_ident(seg)
+}
+
+/// Purely syntactic inference of a binding's receiver type name from its RHS expression text.
+/// Never matches or hardcodes any stdlib/framework names.
+pub(crate) fn infer_syntactic_type_from_rhs(language: &str, rhs_text: &str) -> Option<String> {
+    let s = rhs_text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // `new TypePath<...>(...)` across JS/TS/Java/C#/PHP/C++.
+    if let Some(after_new) = s.strip_prefix("new ") {
+        return extract_leaf_type_name(after_new);
+    }
+    match language {
+        "rust" => {
+            // `Path::Type::assoc_fn(...)` or `Path::Type { ... }`
+            let head = s.trim_start_matches('&').trim_start();
+            let head = head.strip_prefix("mut ").unwrap_or(head).trim_start();
+            if let Some(brace) = head.find('{') {
+                let prefix = head[..brace].trim();
+                if !prefix.is_empty()
+                    && !prefix
+                        .contains(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ';')
+                    && let Some(leaf) = extract_leaf_type_name(prefix)
+                    && is_title_case_type(&leaf)
+                {
+                    return Some(leaf);
+                }
+            }
+            if let Some(paren) = head.find('(') {
+                let callee = head[..paren].trim();
+                if let Some((type_part, _fn_part)) = callee.rsplit_once("::") {
+                    let type_clean = type_part.trim_end_matches("::").trim();
+                    if let Some(leaf) = extract_leaf_type_name(type_clean)
+                        && is_title_case_type(&leaf)
+                    {
+                        return Some(leaf);
+                    }
+                }
+            }
+            None
+        }
+        "go" => {
+            // `&pkg.Type{...}` or `Type{...}`
+            let head = s.trim_start_matches('&').trim_start();
+            let brace = head.find('{')?;
+            let prefix = head[..brace].trim();
+            if prefix.contains(|c: char| c.is_whitespace() || c == '(' || c == ')') {
+                return None;
+            }
+            let leaf = extract_leaf_type_name(prefix)?;
+            is_title_case_type(&leaf).then_some(leaf)
+        }
+        "python" | "kotlin" | "swift" => {
+            // `pkg.TypeName(...)` or `TypeName(...)`
+            let paren = s.find('(')?;
+            let prefix = s[..paren].trim();
+            if prefix.contains(|c: char| c.is_whitespace()) {
+                return None;
+            }
+            let leaf = extract_leaf_type_name(prefix)?;
+            is_title_case_type(&leaf).then_some(leaf)
+        }
+        _ => None,
+    }
 }
