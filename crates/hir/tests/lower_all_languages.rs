@@ -3,9 +3,9 @@
 
 use ironoak_hir::unescape::{is_valid_string_literal, parse_regex_literal, unescape_string};
 use ironoak_hir::{
-    BinOp, HirExpr, HirFile, HirLiteral, HirParamMode, HirStmt, HirTarget, HirTemplatePart,
-    HirTypeKind, HirVisibility, IntOverflowBehavior, ResourceScopeKind, SizeOfOperand,
-    lower_to_hir, parse_type,
+    AssignOp, BinOp, HirExpr, HirFile, HirLiteral, HirParamMode, HirStmt, HirTarget,
+    HirTemplatePart, HirTypeKind, HirVisibility, IntOverflowBehavior, ResourceScopeKind,
+    SizeOfOperand, lower_to_hir, parse_type,
 };
 
 fn parse_and_lower(lang: &'static str, source: &str) -> HirFile {
@@ -3482,4 +3482,781 @@ void refs() {
 
     let rr = find_ty("rref").expect("rref ty");
     assert!(rr.is_reference, "expected rref to be reference: {rr:?}");
+}
+
+#[test]
+fn c99_for_loops_lower_init_cond_and_update_cleanly() {
+    let src = r#"
+void loops(size_t n, int *p) {
+    for (int i = 0; i <= 5; i++) { a(i); }
+    for (int i = 0, j = 10; i < j; i++, j--) { a(i); }
+    for (size_t i = 0; i < n; i++) { a(i); }
+    for (int *q = p, *r = p; q != r; q++) { a(q); }
+    int k;
+    for (k = 0; k < 5; k++) { a(k); }
+    for (; k < 5; k++) { a(k); }
+    for (;;) {}
+}
+"#;
+    let hir = parse_and_lower("c", src);
+    assert!(
+        collect_raw_leaks_in_file(&hir).is_empty(),
+        "C for-loop raw leaks: {:?}",
+        collect_raw_leaks_in_file(&hir)
+    );
+    let f = hir.functions.iter().find(|f| f.name == "loops").unwrap();
+    let loops: Vec<&HirStmt> = f
+        .body
+        .iter()
+        .filter(|s| matches!(s, HirStmt::Loop { .. }))
+        .collect();
+    assert_eq!(loops.len(), 7, "expected 7 loops, got {loops:?}");
+
+    // 1. for (int i = 0; i <= 5; i++)
+    match loops[0] {
+        HirStmt::Loop {
+            init: Some(init),
+            cond:
+                Some(HirExpr::Binary {
+                    op: BinOp::Le,
+                    left,
+                    right,
+                    ..
+                }),
+            update: Some(upd),
+            iter_var: None,
+            iter_expr: None,
+            ..
+        } => {
+            assert!(
+                matches!(
+                    init.as_ref(),
+                    HirStmt::VarDecl {
+                        target: HirTarget::Ident(nm),
+                        ty: Some(ty),
+                        init: Some(HirExpr::Lit { value: HirLiteral::Int(0), .. }),
+                        is_const: false,
+                        ..
+                    } if nm == "i" && ty == "int"
+                ),
+                "unexpected C basic init: {init:?}"
+            );
+            assert!(matches!(left.as_ref(), HirExpr::Ident { name, .. } if name == "i"));
+            assert!(matches!(
+                right.as_ref(),
+                HirExpr::Lit {
+                    value: HirLiteral::Int(5),
+                    ..
+                }
+            ));
+            assert!(
+                matches!(
+                    upd.as_ref(),
+                    HirStmt::Assign {
+                        target: HirTarget::Ident(nm),
+                        op: AssignOp::AddAssign,
+                        value: HirExpr::Lit { value: HirLiteral::Int(1), .. },
+                        ..
+                    } if nm == "i"
+                ),
+                "unexpected C basic update: {upd:?}"
+            );
+        }
+        other => panic!("unexpected C basic loop: {other:?}"),
+    }
+
+    // 2. for (int i = 0, j = 10; i < j; i++, j--)
+    match loops[1] {
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(upd),
+            ..
+        } => {
+            match init.as_ref() {
+                HirStmt::Block { stmts, .. } => {
+                    assert_eq!(stmts.len(), 2, "expected 2 var decls: {stmts:?}");
+                    assert!(matches!(
+                        &stmts[0],
+                        HirStmt::VarDecl {
+                            target: HirTarget::Ident(nm),
+                            ty: Some(ty),
+                            init: Some(HirExpr::Lit { value: HirLiteral::Int(0), .. }),
+                            ..
+                        } if nm == "i" && ty == "int"
+                    ));
+                    assert!(matches!(
+                        &stmts[1],
+                        HirStmt::VarDecl {
+                            target: HirTarget::Ident(nm),
+                            ty: Some(ty),
+                            init: Some(HirExpr::Lit { value: HirLiteral::Int(10), .. }),
+                            ..
+                        } if nm == "j" && ty == "int"
+                    ));
+                }
+                other => panic!("expected Block init for C multi-var for-loop: {other:?}"),
+            }
+            assert!(
+                matches!(
+                    upd.as_ref(),
+                    HirStmt::Expr {
+                        expr: HirExpr::Comma { exprs, .. },
+                        ..
+                    } if exprs.len() == 2
+                        && matches!(
+                            &exprs[0],
+                            HirExpr::AssignExpr {
+                                target: HirTarget::Ident(a),
+                                op: AssignOp::AddAssign,
+                                value,
+                                ..
+                            } if a == "i" && matches!(value.as_ref(), HirExpr::Lit { value: HirLiteral::Int(1), .. })
+                        )
+                        && matches!(
+                            &exprs[1],
+                            HirExpr::AssignExpr {
+                                target: HirTarget::Ident(b),
+                                op: AssignOp::SubAssign,
+                                value,
+                                ..
+                            } if b == "j" && matches!(value.as_ref(), HirExpr::Lit { value: HirLiteral::Int(1), .. })
+                        )
+                ),
+                "unexpected C multi-var update: {upd:?}"
+            );
+        }
+        other => panic!("unexpected C multi-var loop: {other:?}"),
+    }
+
+    // 3. for (size_t i = 0; i < n; i++)
+    match loops[2] {
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(upd),
+            ..
+        } => {
+            assert!(
+                matches!(
+                    init.as_ref(),
+                    HirStmt::VarDecl {
+                        target: HirTarget::Ident(nm),
+                        ty: Some(ty),
+                        init: Some(HirExpr::Lit { value: HirLiteral::Int(0), .. }),
+                        ..
+                    } if nm == "i" && ty == "size_t"
+                ),
+                "unexpected C size_t init: {init:?}"
+            );
+            assert!(matches!(
+                upd.as_ref(),
+                HirStmt::Assign {
+                    target: HirTarget::Ident(nm),
+                    op: AssignOp::AddAssign,
+                    ..
+                } if nm == "i"
+            ));
+        }
+        other => panic!("unexpected C size_t loop: {other:?}"),
+    }
+
+    // 4. for (int *q = p, *r = p; q != r; q++)
+    match loops[3] {
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Ne, .. }),
+            ..
+        } => match init.as_ref() {
+            HirStmt::Block { stmts, .. } => {
+                assert_eq!(stmts.len(), 2);
+                assert!(matches!(
+                    &stmts[0],
+                    HirStmt::VarDecl {
+                        target: HirTarget::Ident(nm),
+                        ty: Some(ty),
+                        init: Some(HirExpr::Ident { name, .. }),
+                        ..
+                    } if nm == "q" && ty == "int*" && name == "p"
+                ));
+                assert!(matches!(
+                    &stmts[1],
+                    HirStmt::VarDecl {
+                        target: HirTarget::Ident(nm),
+                        ty: Some(ty),
+                        init: Some(HirExpr::Ident { name, .. }),
+                        ..
+                    } if nm == "r" && ty == "int*" && name == "p"
+                ));
+            }
+            other => panic!("expected Block for pointer for-decl: {other:?}"),
+        },
+        other => panic!("unexpected C pointer loop: {other:?}"),
+    }
+
+    // 5. for (k = 0; k < 5; k++)
+    match loops[4] {
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(upd),
+            ..
+        } => {
+            assert!(matches!(
+                init.as_ref(),
+                HirStmt::Assign {
+                    target: HirTarget::Ident(nm),
+                    op: AssignOp::Assign,
+                    value: HirExpr::Lit { value: HirLiteral::Int(0), .. },
+                    ..
+                } if nm == "k"
+            ));
+            assert!(matches!(
+                upd.as_ref(),
+                HirStmt::Assign {
+                    target: HirTarget::Ident(nm),
+                    op: AssignOp::AddAssign,
+                    ..
+                } if nm == "k"
+            ));
+        }
+        other => panic!("unexpected C expr-init loop: {other:?}"),
+    }
+
+    // 6. for (; k < 5; k++)
+    assert!(matches!(
+        loops[5],
+        HirStmt::Loop {
+            init: None,
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(_),
+            ..
+        }
+    ));
+
+    // 7. for (;;) {}
+    assert!(matches!(
+        loops[6],
+        HirStmt::Loop {
+            init: None,
+            cond: None,
+            update: None,
+            iter_var: None,
+            iter_expr: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn cpp_for_loops_and_range_for_lower_cleanly() {
+    let src = r#"
+void loops() {
+    for (int i = 0; i < 5; ++i) { a(i); }
+    for (int i = 0, j = 10; i < j; ++i, --j) { a(i); }
+    int k;
+    for (k = 0; k < 5; ++k) { a(k); }
+    for (; k < 5; ++k) { a(k); }
+    for (;;) {}
+    for (auto &x : vec) { a(x); }
+    for (auto &[key, val] : map) { a(key); }
+}
+"#;
+    let hir = parse_and_lower("cpp", src);
+    assert!(
+        collect_raw_leaks_in_file(&hir).is_empty(),
+        "C++ for-loop raw leaks: {:?}",
+        collect_raw_leaks_in_file(&hir)
+    );
+    let f = hir.functions.iter().find(|f| f.name == "loops").unwrap();
+    let loops: Vec<&HirStmt> = f
+        .body
+        .iter()
+        .filter(|s| matches!(s, HirStmt::Loop { .. }))
+        .collect();
+    assert_eq!(loops.len(), 7, "expected 7 C++ loops, got {loops:?}");
+
+    // 1. for (int i = 0; i < 5; ++i)
+    match loops[0] {
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(upd),
+            ..
+        } => {
+            assert!(matches!(
+                init.as_ref(),
+                HirStmt::VarDecl {
+                    target: HirTarget::Ident(nm),
+                    ty: Some(ty),
+                    init: Some(HirExpr::Lit { value: HirLiteral::Int(0), .. }),
+                    ..
+                } if nm == "i" && ty == "int"
+            ));
+            assert!(matches!(
+                upd.as_ref(),
+                HirStmt::Assign {
+                    target: HirTarget::Ident(nm),
+                    op: AssignOp::AddAssign,
+                    value: HirExpr::Lit { value: HirLiteral::Int(1), .. },
+                    ..
+                } if nm == "i"
+            ));
+        }
+        other => panic!("unexpected C++ basic loop: {other:?}"),
+    }
+
+    // 2. for (int i = 0, j = 10; i < j; ++i, --j)
+    match loops[1] {
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(upd),
+            ..
+        } => {
+            assert!(matches!(init.as_ref(), HirStmt::Block { stmts, .. } if stmts.len() == 2));
+            assert!(matches!(
+                upd.as_ref(),
+                HirStmt::Expr {
+                    expr: HirExpr::Comma { exprs, .. },
+                    ..
+                } if exprs.len() == 2
+            ));
+        }
+        other => panic!("unexpected C++ multi-var loop: {other:?}"),
+    }
+
+    // 3. for (k = 0; k < 5; ++k)
+    assert!(matches!(
+        loops[2],
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(_),
+            ..
+        } if matches!(
+            init.as_ref(),
+            HirStmt::Assign {
+                target: HirTarget::Ident(nm),
+                op: AssignOp::Assign,
+                ..
+            } if nm == "k"
+        )
+    ));
+
+    // 4. for (; k < 5; ++k)
+    assert!(matches!(
+        loops[3],
+        HirStmt::Loop {
+            init: None,
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(_),
+            ..
+        }
+    ));
+
+    // 5. for (;;) {}
+    assert!(matches!(
+        loops[4],
+        HirStmt::Loop {
+            init: None,
+            cond: None,
+            update: None,
+            iter_var: None,
+            iter_expr: None,
+            ..
+        }
+    ));
+
+    // 6. for (auto &x : vec)
+    assert!(
+        matches!(
+            loops[5],
+            HirStmt::Loop {
+                init: None,
+                cond: None,
+                update: None,
+                iter_var: Some(HirTarget::Ident(nm)),
+                iter_expr: Some(HirExpr::Ident { name: ie, .. }),
+                ..
+            } if nm == "x" && ie == "vec"
+        ),
+        "unexpected C++ range-for: {:?}",
+        loops[5]
+    );
+
+    // 7. for (auto &[key, val] : map)
+    assert!(
+        matches!(
+            loops[6],
+            HirStmt::Loop {
+                iter_var: Some(HirTarget::Destructure(items)),
+                iter_expr: Some(HirExpr::Ident { name: ie, .. }),
+                ..
+            } if ie == "map"
+                && items.len() == 2
+                && matches!(&items[0], HirTarget::Ident(k) if k == "key")
+                && matches!(&items[1], HirTarget::Ident(v) if v == "val")
+        ),
+        "unexpected C++ structured-binding range-for: {:?}",
+        loops[6]
+    );
+}
+
+#[test]
+fn c_and_cpp_fixed_size_array_initializers_preserve_type_and_elements() {
+    let src = r#"
+void arrs() {
+    int array[5] = {1, 2, 3, 4, 5};
+    int matrix[2][3] = {{1, 2, 3}, {4, 5, 6}};
+}
+"#;
+    for lang in ["c", "cpp"] {
+        let hir = parse_and_lower(lang, src);
+        assert!(
+            collect_raw_leaks_in_file(&hir).is_empty(),
+            "{lang} array init raw leaks: {:?}",
+            collect_raw_leaks_in_file(&hir)
+        );
+        let f = hir.functions.iter().find(|f| f.name == "arrs").unwrap();
+        assert_eq!(f.body.len(), 2, "{lang}: expected 2 decls: {:?}", f.body);
+        match &f.body[0] {
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(nm),
+                ty: Some(ty),
+                init: Some(HirExpr::List { elements, .. }),
+                ..
+            } => {
+                assert_eq!(nm, "array");
+                assert_eq!(ty, "int[5]", "{lang} array ty");
+                let parsed = parse_type(lang, ty);
+                assert_eq!(parsed.array_dims, vec![Some(5)]);
+                assert_eq!(elements.len(), 5);
+                for (idx, el) in elements.iter().enumerate() {
+                    assert!(matches!(
+                        el,
+                        HirExpr::Lit { value: HirLiteral::Int(v), .. } if *v == (idx as i64 + 1)
+                    ));
+                }
+            }
+            other => panic!("{lang}: unexpected array decl: {other:?}"),
+        }
+        match &f.body[1] {
+            HirStmt::VarDecl {
+                target: HirTarget::Ident(nm),
+                ty: Some(ty),
+                init: Some(HirExpr::List { elements, .. }),
+                ..
+            } => {
+                assert_eq!(nm, "matrix");
+                assert_eq!(ty, "int[2][3]", "{lang} matrix ty");
+                let parsed = parse_type(lang, ty);
+                assert_eq!(parsed.array_dims, vec![Some(2), Some(3)]);
+                assert_eq!(elements.len(), 2);
+                assert!(matches!(
+                    &elements[0],
+                    HirExpr::List { elements: row, .. } if row.len() == 3
+                ));
+                assert!(matches!(
+                    &elements[1],
+                    HirExpr::List { elements: row, .. } if row.len() == 3
+                ));
+            }
+            other => panic!("{lang}: unexpected matrix decl: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn polyglot_for_loops_init_cond_update_non_regression() {
+    // Java
+    let java_hir = parse_and_lower(
+        "java",
+        r#"
+class A {
+    void f() {
+        for (int i = 0; i < 5; i++) { a(); }
+        for (int i = 0, j = 10; i < j; i++, j--) { a(); }
+        int k;
+        for (k = 0; k < 5; k++) { a(); }
+    }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&java_hir).is_empty());
+    let jf = &java_hir.classes[0].methods[0];
+    let jloops: Vec<&HirStmt> = jf
+        .body
+        .iter()
+        .filter(|s| matches!(s, HirStmt::Loop { .. }))
+        .collect();
+    assert_eq!(jloops.len(), 3);
+    assert!(matches!(
+        jloops[0],
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(upd),
+            ..
+        } if matches!(
+            init.as_ref(),
+            HirStmt::VarDecl { target: HirTarget::Ident(n), ty: Some(t), init: Some(HirExpr::Lit { value: HirLiteral::Int(0), .. }), .. }
+                if n == "i" && t == "int"
+        ) && matches!(
+            upd.as_ref(),
+            HirStmt::Assign { target: HirTarget::Ident(n), op: AssignOp::AddAssign, .. } if n == "i"
+        )
+    ));
+    assert!(matches!(
+        jloops[1],
+        HirStmt::Loop {
+            init: Some(init),
+            update: Some(upd),
+            ..
+        } if matches!(init.as_ref(), HirStmt::Block { stmts, .. } if stmts.len() == 2)
+            && matches!(upd.as_ref(), HirStmt::Expr { expr: HirExpr::Comma { exprs, .. }, .. } if exprs.len() == 2)
+    ));
+    assert!(matches!(
+        jloops[2],
+        HirStmt::Loop {
+            init: Some(init),
+            ..
+        } if matches!(init.as_ref(), HirStmt::Assign { target: HirTarget::Ident(n), op: AssignOp::Assign, .. } if n == "k")
+    ));
+
+    // C#
+    let cs_hir = parse_and_lower(
+        "csharp",
+        r#"
+class A {
+    void f() {
+        for (int i = 0; i < 5; i++) { a(); }
+        for (int i = 0, j = 10; i < j; i++, j--) { a(); }
+        int k;
+        for (k = 0; k < 5; k++) { a(); }
+    }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&cs_hir).is_empty());
+    let csf = &cs_hir.classes[0].methods[0];
+    let csloops: Vec<&HirStmt> = csf
+        .body
+        .iter()
+        .filter(|s| matches!(s, HirStmt::Loop { .. }))
+        .collect();
+    assert_eq!(csloops.len(), 3);
+    assert!(matches!(
+        csloops[0],
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(upd),
+            ..
+        } if matches!(
+            init.as_ref(),
+            HirStmt::VarDecl { target: HirTarget::Ident(n), ty: Some(t), init: Some(HirExpr::Lit { value: HirLiteral::Int(0), .. }), .. }
+                if n == "i" && t == "int"
+        ) && matches!(
+            upd.as_ref(),
+            HirStmt::Assign { target: HirTarget::Ident(n), op: AssignOp::AddAssign, .. } if n == "i"
+        )
+    ));
+    assert!(matches!(
+        csloops[1],
+        HirStmt::Loop {
+            init: Some(init),
+            update: Some(upd),
+            ..
+        } if matches!(init.as_ref(), HirStmt::Block { stmts, .. } if stmts.len() == 2)
+            && matches!(upd.as_ref(), HirStmt::Expr { expr: HirExpr::Comma { exprs, .. }, .. } if exprs.len() == 2)
+    ));
+    assert!(matches!(
+        csloops[2],
+        HirStmt::Loop {
+            init: Some(init),
+            ..
+        } if matches!(init.as_ref(), HirStmt::Assign { target: HirTarget::Ident(n), op: AssignOp::Assign, .. } if n == "k")
+    ));
+
+    // JavaScript
+    let js_hir = parse_and_lower(
+        "javascript",
+        r#"
+function f() {
+    for (let i = 0; i < 5; i++) { a(); }
+    for (let i = 0, j = 10; i < j; i++, j--) { a(); }
+    let k;
+    for (k = 0; k < 5; k++) { a(); }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&js_hir).is_empty());
+    let jsloops: Vec<&HirStmt> = js_hir.functions[0]
+        .body
+        .iter()
+        .filter(|s| matches!(s, HirStmt::Loop { .. }))
+        .collect();
+    assert_eq!(jsloops.len(), 3);
+    assert!(matches!(
+        jsloops[0],
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(upd),
+            ..
+        } if matches!(
+            init.as_ref(),
+            HirStmt::VarDecl { target: HirTarget::Ident(n), init: Some(HirExpr::Lit { value: HirLiteral::Int(0), .. }), .. }
+                if n == "i"
+        ) && matches!(
+            upd.as_ref(),
+            HirStmt::Assign { target: HirTarget::Ident(n), op: AssignOp::AddAssign, .. } if n == "i"
+        )
+    ));
+    assert!(matches!(
+        jsloops[1],
+        HirStmt::Loop {
+            init: Some(init),
+            update: Some(upd),
+            ..
+        } if matches!(init.as_ref(), HirStmt::Block { stmts, .. } if stmts.len() == 2)
+            && matches!(upd.as_ref(), HirStmt::Expr { expr: HirExpr::Comma { exprs, .. }, .. } if exprs.len() == 2)
+    ));
+    assert!(matches!(
+        jsloops[2],
+        HirStmt::Loop {
+            init: Some(init),
+            ..
+        } if matches!(init.as_ref(), HirStmt::Assign { target: HirTarget::Ident(n), op: AssignOp::Assign, .. } if n == "k")
+    ));
+
+    // TypeScript
+    let ts_hir = parse_and_lower(
+        "typescript",
+        r#"
+function f() {
+    for (let i: number = 0; i < 5; i++) { a(); }
+    let k = 0;
+    for (k = 0; k < 5; k++) { a(); }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&ts_hir).is_empty());
+    let tsloops: Vec<&HirStmt> = ts_hir.functions[0]
+        .body
+        .iter()
+        .filter(|s| matches!(s, HirStmt::Loop { .. }))
+        .collect();
+    assert_eq!(tsloops.len(), 2);
+    assert!(matches!(
+        tsloops[0],
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(upd),
+            ..
+        } if matches!(
+            init.as_ref(),
+            HirStmt::VarDecl { target: HirTarget::Ident(n), ty: Some(t), init: Some(HirExpr::Lit { value: HirLiteral::Int(0), .. }), .. }
+                if n == "i" && t == "number"
+        ) && matches!(
+            upd.as_ref(),
+            HirStmt::Assign { target: HirTarget::Ident(n), op: AssignOp::AddAssign, .. } if n == "i"
+        )
+    ));
+    assert!(matches!(
+        tsloops[1],
+        HirStmt::Loop {
+            init: Some(init),
+            ..
+        } if matches!(init.as_ref(), HirStmt::Assign { target: HirTarget::Ident(n), op: AssignOp::Assign, .. } if n == "k")
+    ));
+
+    // Go
+    let go_hir = parse_and_lower(
+        "go",
+        r#"
+package p
+func f() {
+    for i := 0; i < 5; i++ { a() }
+    var k int
+    for k = 0; k < 5; k++ { a() }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&go_hir).is_empty());
+    let goloops: Vec<&HirStmt> = go_hir.functions[0]
+        .body
+        .iter()
+        .filter(|s| matches!(s, HirStmt::Loop { .. }))
+        .collect();
+    assert_eq!(goloops.len(), 2);
+    assert!(matches!(
+        goloops[0],
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(upd),
+            ..
+        } if matches!(
+            init.as_ref(),
+            HirStmt::VarDecl { target: HirTarget::Ident(n), init: Some(HirExpr::Lit { value: HirLiteral::Int(0), .. }), .. }
+                if n == "i"
+        ) && matches!(
+            upd.as_ref(),
+            HirStmt::Assign { target: HirTarget::Ident(n), op: AssignOp::AddAssign, .. } if n == "i"
+        )
+    ));
+    assert!(matches!(
+        goloops[1],
+        HirStmt::Loop {
+            init: Some(init),
+            ..
+        } if matches!(init.as_ref(), HirStmt::Assign { target: HirTarget::Ident(n), op: AssignOp::Assign, .. } if n == "k")
+    ));
+
+    // PHP
+    let php_hir = parse_and_lower(
+        "php",
+        r#"<?php
+function f() {
+    for ($i = 0; $i < 5; $i++) { a(); }
+    for ($i = 0, $j = 10; $i < $j; $i++, $j--) { a(); }
+}
+"#,
+    );
+    assert!(collect_raw_leaks_in_file(&php_hir).is_empty());
+    let phploops: Vec<&HirStmt> = php_hir.functions[0]
+        .body
+        .iter()
+        .filter(|s| matches!(s, HirStmt::Loop { .. }))
+        .collect();
+    assert_eq!(phploops.len(), 2);
+    assert!(matches!(
+        phploops[0],
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(upd),
+            ..
+        } if matches!(
+            init.as_ref(),
+            HirStmt::Assign { target: HirTarget::Ident(n), op: AssignOp::Assign, value: HirExpr::Lit { value: HirLiteral::Int(0), .. }, .. }
+                if n == "i"
+        ) && matches!(
+            upd.as_ref(),
+            HirStmt::Assign { target: HirTarget::Ident(n), op: AssignOp::AddAssign, .. } if n == "i"
+        )
+    ));
+    assert!(matches!(
+        phploops[1],
+        HirStmt::Loop {
+            init: Some(init),
+            cond: Some(HirExpr::Binary { op: BinOp::Lt, .. }),
+            update: Some(upd),
+            ..
+        } if matches!(init.as_ref(), HirStmt::Block { stmts, .. } if stmts.len() == 2)
+            && matches!(upd.as_ref(), HirStmt::Expr { expr: HirExpr::Comma { exprs, .. }, .. } if exprs.len() == 2)
+    ));
 }

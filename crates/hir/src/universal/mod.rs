@@ -51,7 +51,7 @@ pub(super) const DECL_FLAT: &str =
 pub(super) const BIND_K: &str =
     "binding_pattern object_binding_pattern array_binding_pattern let_pattern pattern";
 pub(super) const DESTR_K: &str = "object_binding_pattern array_binding_pattern tuple_pattern noncandidate_object_binding_pattern noncandidate_array_binding_pattern";
-pub(super) const FOR_FLAT: &str = "for_header for_intro for_after_space for_initializer opt_for_init opt_for_update for_update foreach_head for_expression_list condition_top";
+pub(super) const FOR_FLAT: &str = "for_header for_intro for_after_space opt_for_init opt_for_update for_update foreach_head for_expression_list condition_top";
 pub(super) const TRY_FLAT: &str = "catches catch_clauses except_clauses catch_handler_list with_items paren_with_items try_resources resources";
 pub(super) const ARG_FLAT: &str = "arguments argument_list argument_items arguments_inner trailing_argument_list new_args new_arg_items macro_argument_list";
 pub(super) const LIST_FLAT: &str = "array_elements array_element_tail array_entries array_entry array_init_vals coll_items coll_item tuple_expression_elements tuple_expression_tail tuple_element tuple_items tuple_suffix items list_item set_items initializer_items initializer_item initializer_value_list literal_elements literal_element candidate_array_elements candidate_array_tail noncandidate_array_elements";

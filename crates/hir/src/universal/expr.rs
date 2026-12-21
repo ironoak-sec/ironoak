@@ -188,9 +188,15 @@ pub(super) fn compound_expr(cx: Ctx<'_>, n: N<'_, '_>) -> HirExpr {
     if ks.len() == 2 && k0 == "$" {
         return id_e(norm_id(cx.lang, &format!("${}", cx.trim(ks[1]))), sp);
     }
-    if n.kind() == "comma_expression" {
+    if matches!(
+        n.kind(),
+        "comma_expression" | "expression_sequence" | "statement_expression_sequence"
+    ) {
         let exprs: Vec<HirExpr> = cx
-            .flat(ks, "comma_expression")
+            .flat(
+                ks,
+                "comma_expression expression_sequence statement_expression_sequence",
+            )
             .into_iter()
             .filter(|x| cx.trim(*x) != ",")
             .map(|x| expr(c, x))

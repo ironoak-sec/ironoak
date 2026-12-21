@@ -940,16 +940,27 @@ pub(super) fn decl_item(
                 _,
                 _,
             ) => {
+                enum Work<'t, 'g> {
+                    Node(N<'t, 'g>),
+                    Arr(String),
+                }
                 let (mut nm, mut ptrs, mut refs, mut arr, mut st) = (
                     String::new(),
                     outer_ptrs,
                     outer_refs,
                     String::new(),
-                    vec![x],
+                    vec![Work::Node(x)],
                 );
                 outer_ptrs = 0;
                 outer_refs = 0;
-                while let Some(y) = st.pop() {
+                while let Some(item) = st.pop() {
+                    let y = match item {
+                        Work::Arr(s) => {
+                            arr.push_str(&s);
+                            continue;
+                        }
+                        Work::Node(y) => y,
+                    };
                     let (xk, xt) = (y.kind(), cx.trim(y));
                     if matches!(xk, "prototype_parameters" | "parameter_list") {
                         continue;
@@ -968,7 +979,24 @@ pub(super) fn decl_item(
                     } else if nm.is_empty() && in_words(ID_K, xk) {
                         nm = xt.into();
                     } else {
-                        st.extend(rev(cx.ne(y)));
+                        let yk = cx.ne(y);
+                        if xk == "declarator"
+                            && let Some(lb) = yk.iter().position(|z| cx.trim(*z) == "[")
+                            && let Some(rb) = yk.iter().rposition(|z| cx.trim(*z) == "]")
+                            && rb > lb
+                        {
+                            let mut seg = String::from("[");
+                            for z in &yk[lb + 1..rb] {
+                                seg.push_str(&cx.trim(*z).replace(' ', ""));
+                            }
+                            seg.push(']');
+                            st.push(Work::Arr(seg));
+                            for z in yk[..lb].iter().rev() {
+                                st.push(Work::Node(*z));
+                            }
+                        } else {
+                            st.extend(rev(yk).into_iter().map(Work::Node));
+                        }
                     }
                 }
                 if !nm.is_empty() {
@@ -1007,6 +1035,37 @@ pub(super) fn decl_item(
 
 pub(super) fn binding_target(cx: Ctx<'_>, n: N<'_, '_>) -> HirTarget {
     let u = cx.unwrap(n);
+    if u.kind() == "range_declaration" {
+        if let Some(sb) = cx.child(u, "structured_binding_declarator") {
+            let items = collect_matching(sb, |x| {
+                matches!(x.kind(), "identifier" | "identifier_token")
+            });
+            if !items.is_empty() {
+                return HirTarget::Destructure(
+                    items
+                        .into_iter()
+                        .map(|x| id_or_wild(norm_id(cx.lang, cx.trim(x))))
+                        .collect(),
+                );
+            }
+        }
+        if let Some(decl) = cx.child(u, "declarator")
+            && let Some(id) = collect_matching(decl, |x| {
+                matches!(x.kind(), "identifier" | "identifier_token")
+            })
+            .into_iter()
+            .next()
+        {
+            return id_or_wild(norm_id(cx.lang, cx.trim(id)));
+        }
+        if let Some(last_id) =
+            collect_matching(u, |x| matches!(x.kind(), "identifier" | "identifier_token"))
+                .into_iter()
+                .last()
+        {
+            return id_or_wild(norm_id(cx.lang, cx.trim(last_id)));
+        }
+    }
     if in_words(DESTR_K, u.kind()) {
         let items = collect_matching(u, |x| matches!(x.kind(), "identifier" | "identifier_token"));
         return HirTarget::Destructure(
@@ -1499,6 +1558,130 @@ pub(super) fn switch_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
     }
 }
 
+const FOR_EXPR_LIST_FLAT: &str =
+    "expression_list argument_list arguments argument optional_for_expression expression_sequence";
+
+fn lower_c_for_init(cx: Ctx<'_>, c: Ctx<'_>, n: N<'_, '_>) -> Vec<HirStmt> {
+    let kids = cx.ne(n);
+    let base_ty = kids
+        .iter()
+        .find(|x| cx.role(**x) == SyntaxRole::TypeNode)
+        .map(|x| cx.trim(*x));
+    let Some(&list) = kids.iter().find(|x| x.kind() == "for_declarator_list") else {
+        return Vec::new();
+    };
+    let items = cx.flat(vec![list], "for_declarator_list");
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let x = items[i];
+        if cx.trim(x) == "," {
+            i += 1;
+            continue;
+        }
+        if x.kind() == "for_declarator" {
+            let mut sp = cx.span(x);
+            let (mut nm, mut ptrs, mut arr) = (String::new(), 0usize, String::new());
+            for dk in cx.ne(x) {
+                let (dkk, dkt) = (dk.kind(), cx.trim(dk));
+                if matches!(
+                    dkk,
+                    "declaration_pointer_indirection"
+                        | "pointer_indirection"
+                        | "pointer_qualifier_list"
+                ) || dkt == "*"
+                {
+                    ptrs += dkt.bytes().filter(|&b| b == b'*').count();
+                } else if matches!(
+                    dkk,
+                    "optional_array_declarator" | "unresolved_array_declarator"
+                ) && dkt.starts_with('[')
+                {
+                    arr.push_str(&dkt.replace(' ', ""));
+                } else if nm.is_empty() && in_words(ID_K, dkk) {
+                    nm = dkt.into();
+                }
+            }
+            let mut init = None;
+            if let Some(&next) = items.get(i + 1)
+                && next.kind() == "optional_initializer"
+            {
+                sp = sp.merge(cx.span(next));
+                for ik in cx.flat(vec![next], DECL_FLAT) {
+                    if cx.trim(ik) != "=" {
+                        init = Some(expr(c, ik));
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            if !nm.is_empty() {
+                let ty = base_ty.map(|bt| format!("{bt}{}{arr}", "*".repeat(ptrs)));
+                let is_c = ptrs == 0
+                    && base_ty.is_some_and(|bt| bt.split_ascii_whitespace().any(|w| w == "const"));
+                out.push(var_stmt(HirTarget::Ident(nm), ty, init, is_c, sp));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn lower_for_init(cx: Ctx<'_>, c: Ctx<'_>, nodes: &[N<'_, '_>]) -> Vec<HirStmt> {
+    if nodes
+        .iter()
+        .any(|x| cx.role(*x) == SyntaxRole::VarDeclarator || in_words(VAR_FLAT, x.kind()))
+    {
+        let is_c = nodes.iter().any(|x| cx.trim(*x) == "const");
+        let decls: Vec<_> = cx
+            .flat(nodes.to_vec(), VAR_FLAT)
+            .into_iter()
+            .filter(|x| cx.role(*x) == SyntaxRole::VarDeclarator)
+            .collect();
+        if !decls.is_empty() {
+            return decls
+                .into_iter()
+                .flat_map(|dn| decl_item(c, dn, None, is_c))
+                .collect();
+        }
+    }
+    let mut out = Vec::new();
+    for &p in nodes {
+        if in_words(", const let var", cx.trim(p)) {
+            continue;
+        }
+        match p.kind() {
+            "for_initializer" | "for_init" => {
+                let pk = cx.ne(p);
+                if pk.iter().any(|x| x.kind() == "for_declarator_list") {
+                    out.extend(lower_c_for_init(cx, c, p));
+                } else if pk.iter().any(|x| {
+                    cx.role(*x) == SyntaxRole::VarDeclarator || in_words(VAR_FLAT, x.kind())
+                }) {
+                    out.extend(var_decl(c, p, &[], None));
+                } else if pk.len() == 1 && matches!(pk[0].kind(), "argument_list" | "arguments") {
+                    for item in cx.flat(vec![pk[0]], FOR_EXPR_LIST_FLAT) {
+                        if cx.trim(item) != "," {
+                            out.extend(stmt(c, item));
+                        }
+                    }
+                } else {
+                    out.extend(stmt(c, p));
+                }
+            }
+            "expression_list" | "argument_list" | "arguments" => {
+                for item in cx.flat(vec![p], FOR_EXPR_LIST_FLAT) {
+                    if cx.trim(item) != "," {
+                        out.extend(stmt(c, item));
+                    }
+                }
+            }
+            _ => out.extend(stmt(c, p)),
+        }
+    }
+    out
+}
+
 pub(super) fn loop_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
     let (sp, kids, c) = (cx.span(n), cx.ne(n), cx.dn());
     let first = kids.first().map(|x| cx.trim(*x)).unwrap_or("");
@@ -1516,14 +1699,13 @@ pub(super) fn loop_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
     let body = bi.map(|i| stmt(c, kids[i])).unwrap_or_default();
     let mut hdr = Vec::new();
     for (i, &x) in kids.iter().enumerate() {
-        if Some(i) != bi
-            && !in_words(
-                "for foreach while do loop until async ( ) : done",
-                cx.trim(x),
-            )
+        if Some(i) != bi && !in_words("for foreach while do loop until async ( ) done", cx.trim(x))
         {
             hdr.push(x);
         }
+    }
+    while hdr.last().is_some_and(|x| cx.trim(*x) == ":") {
+        hdr.pop();
     }
     let (mut init, mut cond, mut upd, mut iv, mut ie) = (None, None, None, None, None);
     if matches!(first, "while" | "until") || is_do {
@@ -1535,7 +1717,7 @@ pub(super) fn loop_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
         let flat: Vec<_> = cx
             .flat(hdr, FOR_FLAT)
             .into_iter()
-            .filter(|x| !in_words("for foreach ( ) const let var", cx.trim(*x)))
+            .filter(|x| !in_words("for foreach ( )", cx.trim(*x)))
             .collect();
         if let Some(s) = cx.pos_w(&flat, "in of as :") {
             if s > 0 {
@@ -1558,11 +1740,7 @@ pub(super) fn loop_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
                 }
             }
             init = ps.first().and_then(|v| {
-                let mut ss: Vec<HirStmt> = v
-                    .iter()
-                    .filter(|x| cx.trim(**x) != ",")
-                    .flat_map(|&p| stmt(c, p))
-                    .collect();
+                let mut ss = lower_for_init(cx, c, v);
                 match ss.len() {
                     0 => None,
                     1 => Some(Box::new(ss.remove(0))),
@@ -1577,10 +1755,11 @@ pub(super) fn loop_stmt(cx: Ctx<'_>, n: N<'_, '_>) -> HirStmt {
             });
             cond = ps.get(1).and_then(|v| v.first()).map(|&p| expr(c, p));
             upd = ps.get(2).and_then(|v| {
-                let mut exs: Vec<HirExpr> = v
-                    .iter()
-                    .filter(|x| cx.trim(**x) != ",")
-                    .map(|&p| expr(c, p))
+                let mut exs: Vec<HirExpr> = cx
+                    .flat(v.clone(), FOR_EXPR_LIST_FLAT)
+                    .into_iter()
+                    .filter(|x| cx.trim(*x) != ",")
+                    .map(|p| expr(c, p))
                     .collect();
                 match exs.len() {
                     0 => None,
