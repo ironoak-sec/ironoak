@@ -629,3 +629,128 @@ impl Parser {
         &CallTarget::Internal(FileId(2), parse_sym)
     );
 }
+
+#[test]
+fn static_external_types_field_delegation_and_cross_file_private_methods() {
+    let f_main = lower_source(
+        FileId(0),
+        "crates/demo/src/a.rs",
+        "rust",
+        r#"
+pub struct Builder;
+impl Builder {
+    pub fn new() -> Self {
+        let _ = Vec::new();
+        let _ = HashMap::new();
+        Self
+    }
+}
+
+pub struct Wrapper {
+    inner: usize,
+}
+impl Wrapper {
+    pub fn shrink(&mut self) {
+        self.inner.shrink();
+    }
+}
+
+pub struct Inner;
+impl Inner {
+    pub fn width(&self) -> usize { 4 }
+}
+
+pub struct Outer {
+    kind: Inner,
+}
+impl Outer {
+    pub fn width(&self) -> usize {
+        self.kind.width()
+    }
+}
+
+pub fn use_iter(chars: &mut std::str::Chars<'_>) {
+    let _ = chars.next().unwrap();
+    let _ = make_iter().unwrap();
+}
+"#,
+    )
+    .unwrap();
+    let f_other = lower_source(
+        FileId(1),
+        "crates/demo/src/b.rs",
+        "rust",
+        r#"
+pub struct Ctx;
+impl Ctx {
+    pub(super) fn unwrap(&self) {}
+    fn priv_helper(&self) {}
+}
+"#,
+    )
+    .unwrap();
+    let ws = WorkspaceIr::new(vec![f_main, f_other]);
+
+    // 1. External PascalCase static path calls must NOT resolve to `Builder::new`.
+    let vec_new = find_call(&ws, FileId(0), "Vec::new");
+    assert_eq!(
+        ws.call_target(FileId(0), vec_new),
+        &CallTarget::External {
+            import: None,
+            module: Some("Vec".into()),
+        }
+    );
+    let map_new = find_call(&ws, FileId(0), "HashMap::new");
+    assert_eq!(
+        ws.call_target(FileId(0), map_new),
+        &CallTarget::External {
+            import: None,
+            module: Some("HashMap".into()),
+        }
+    );
+
+    // 2. Delegated field call `self.inner.shrink()` must NOT self-link to `Wrapper::shrink`.
+    let shrink_call = find_call(&ws, FileId(0), "self.inner.shrink");
+    assert_eq!(
+        ws.call_target(FileId(0), shrink_call),
+        &CallTarget::External {
+            import: None,
+            module: None,
+        }
+    );
+
+    // 3. Delegated `self.kind.width()` resolves to `Inner::width`, NOT `Outer::width`.
+    let inner_width = ws
+        .file(FileId(0))
+        .unwrap()
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "Inner::width")
+        .unwrap()
+        .id;
+    let width_call = find_call(&ws, FileId(0), "self.kind.width");
+    assert_eq!(
+        ws.call_target(FileId(0), width_call),
+        &CallTarget::Internal(FileId(0), inner_width)
+    );
+
+    // 4a. `chars.next().unwrap()` resolves via declared_type to External(module: Some("Chars")).
+    let unwrap_call = find_call(&ws, FileId(0), "chars.next().unwrap");
+    assert_eq!(
+        ws.call_target(FileId(0), unwrap_call),
+        &CallTarget::External {
+            import: None,
+            module: Some("Chars".into()),
+        }
+    );
+
+    // 4b. Untyped `make_iter().unwrap()` must NOT resolve to `pub(super) fn unwrap` in `b.rs`.
+    let untyped_unwrap = find_call(&ws, FileId(0), "make_iter().unwrap");
+    assert_eq!(
+        ws.call_target(FileId(0), untyped_unwrap),
+        &CallTarget::External {
+            import: None,
+            module: None,
+        }
+    );
+}

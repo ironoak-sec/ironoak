@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::model::{
     CallId, CallSite, CallTarget, FileId, FileIr, Import, ImportId, ImportKind, ImportTarget,
-    ImportedName, Symbol, SymbolId, SymbolKind,
+    ImportedName, Symbol, SymbolId, SymbolKind, Visibility,
 };
 
 pub(crate) const MAX_AMBIGUOUS_CANDIDATES: usize = 32;
@@ -1281,10 +1281,86 @@ impl<'a> Resolver<'a> {
         if let Some(target) = self.resolve_local_receiver_type(file, meta, file_idx, call) {
             return target;
         }
+        if let Some(target) = self.resolve_static_type_receiver(file, meta, call) {
+            return target;
+        }
         if let Some(target) = self.resolve_tier3a_scope_files(file_idx, call) {
             return target;
         }
         self.resolve_tier3b_workspace(file, meta, call)
+    }
+
+    /// Resolve static path calls (`Vec::new()`, `HashMap::new()`, `Type::make()`) whose
+    /// receiver leaf segment is a PascalCase type identifier.
+    fn resolve_static_type_receiver(
+        &self,
+        file: &FileIr,
+        meta: &FileMeta,
+        call: &CallSite,
+    ) -> Option<CallTarget> {
+        if call.is_method {
+            return None;
+        }
+        let recv = call.receiver.as_deref()?;
+        let leaf = recv
+            .rsplit([':', '.', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or(recv);
+        if !is_title_case_ident(leaf) {
+            return None;
+        }
+        let caller_crate = (file.language == "rust")
+            .then_some(meta.rust_crate_root.as_deref())
+            .flatten();
+        if let Some(parent_locs) = self
+            .symbols_by_parent
+            .get(&(leaf, call.callee_name.as_str()))
+            && !parent_locs.is_empty()
+        {
+            let mut same_crate = Vec::new();
+            let mut same_lang = Vec::new();
+            let mut any = Vec::new();
+            for &(fid, sid) in parent_locs {
+                let Some(&pos) = self.file_pos_by_id.get(&fid) else {
+                    continue;
+                };
+                let f = &self.files[pos];
+                if fid != file.file
+                    && let Some(sym) = f.symbol(sid)
+                    && sym.visibility == Visibility::Private
+                {
+                    continue;
+                }
+                if languages_compatible(file.language, f.language) {
+                    if let Some(cc) = caller_crate
+                        && self.path_index.meta_for(fid).rust_crate_root.as_deref() == Some(cc)
+                    {
+                        same_crate.push((fid, sid));
+                    }
+                    same_lang.push((fid, sid));
+                }
+                any.push((fid, sid));
+            }
+            let cands = if !same_crate.is_empty() {
+                same_crate
+            } else if caller_crate.is_some() {
+                Vec::new()
+            } else if !same_lang.is_empty() {
+                same_lang
+            } else {
+                any
+            };
+            if !cands.is_empty() {
+                return Some(finalize_candidates(cands));
+            }
+        }
+        if !self.workspace_types.contains(leaf) {
+            return Some(CallTarget::External {
+                import: None,
+                module: Some(leaf.to_string()),
+            });
+        }
+        None
     }
 
     /// Resolve `recv.method(...)` using the receiver binding's syntactic `declared_type`.
@@ -1587,6 +1663,14 @@ impl<'a> Resolver<'a> {
         let caller_rust_crate = (file.language == "rust")
             .then_some(meta.rust_crate_root.as_deref())
             .flatten();
+        let is_delegated_recv = call.receiver.as_deref().is_some_and(|r| {
+            r.starts_with("self.")
+                || r.starts_with("this.")
+                || r.starts_with("$this.")
+                || r.contains('(')
+        });
+        let recv_has_call = call.receiver.as_deref().is_some_and(|r| r.contains('('));
+        let enclosing_type = enclosing_type_name(file, call.enclosing_symbol);
 
         // Fast O(1) receiver-parent lookup when a receiver is present.
         if let Some(ref recv) = call.receiver {
@@ -1604,6 +1688,16 @@ impl<'a> Resolver<'a> {
                         continue;
                     };
                     let f = &self.files[pos];
+                    if fid != file.file
+                        && let Some(sym) = f.symbol(sid)
+                        && (sym.visibility == Visibility::Private
+                            || (caller_rust_crate.is_some()
+                                && sym.kind == SymbolKind::Method
+                                && recv_has_call
+                                && sym.visibility != Visibility::Public))
+                    {
+                        continue;
+                    }
                     if languages_compatible(file.language, f.language) {
                         if let Some(cc) = caller_rust_crate
                             && self.path_index.meta_for(fid).rust_crate_root.as_deref() == Some(cc)
@@ -1645,6 +1739,26 @@ impl<'a> Resolver<'a> {
             let Some(sym) = f.symbol(sid) else {
                 continue;
             };
+            // Skip private symbols in other files and non-public inherent methods on
+            // unimported call-expression receivers (e.g. `chars.next().unwrap()` -> `Ctx::unwrap`).
+            if fid != file.file
+                && (sym.visibility == Visibility::Private
+                    || (caller_rust_crate.is_some()
+                        && sym.kind == SymbolKind::Method
+                        && recv_has_call
+                        && sym.visibility != Visibility::Public))
+            {
+                continue;
+            }
+            // Do not link delegated field/call receivers (`self.field.foo()`, `foo().bar()`)
+            // back to the enclosing symbol or enclosing type's own method of the same name.
+            if is_delegated_recv
+                && fid == file.file
+                && (Some(sid) == call.enclosing_symbol
+                    || enclosing_type.is_some_and(|et| symbol_matches_parent_name(f, sym, et)))
+            {
+                continue;
+            }
             let same_lang = languages_compatible(file.language, f.language);
             let same_crate = same_lang
                 && caller_rust_crate.is_some_and(|cc| {
@@ -1697,4 +1811,17 @@ impl<'a> Resolver<'a> {
 
         finalize_candidates(cands)
     }
+}
+
+fn is_title_case_ident(s: &str) -> bool {
+    if s == "Self" {
+        return false;
+    }
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_uppercase()
+        && s.chars().any(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }

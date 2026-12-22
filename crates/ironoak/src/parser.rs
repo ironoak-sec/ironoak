@@ -470,7 +470,7 @@ impl<'g> Parser<'g> {
                 last_error_byte: abi::NONE,
             };
             if let Some(active_edit) = edit.filter(|_| !has_ambiguity && !self.has_layout) {
-                context.source_len = self.previous_source.as_ref().unwrap().len() as u64;
+                context.source_len = self.previous_source.as_deref().map_or(0, String::len) as u64;
                 // Source bytes are not read during cache invalidation.
                 let status = unsafe { abi::ironoak_invalidate(&mut context, &active_edit) };
                 if status != abi::OK {
@@ -536,7 +536,7 @@ impl<'g> Parser<'g> {
                     saved_valid_tokens
                 } else {
                     let mut probe = abi::Context {
-                        source_len: self.previous_source.as_ref().unwrap().len() as u64,
+                        source_len: self.previous_source.as_deref().map_or(0, String::len) as u64,
                         token_count: self.token_count,
                         ..context
                     };
