@@ -218,3 +218,140 @@ def handle(req: RequestObj):
         assert!(got.contains(&expected), "missing {expected:?} in {got:?}");
     }
 }
+
+#[test]
+fn split_callee_uses_rightmost_top_level_separator() {
+    let src = r#"
+fn load(bytes: &[u8]) -> Result<(), ()> {
+    let _ = ironoak_grammar::OwnedGrammar::from_bytes(bytes).map_err(|_| ());
+    let _ = foo::bar::<Vec<u8>>::baz(1);
+    let _ = a.b(c::d).e();
+    Ok(())
+}
+"#;
+    let ir = lower_source(FileId(0), "src/lib.rs", "rust", src).unwrap();
+    assert_eq!(ir.parse_errors, 0, "fixture should parse cleanly");
+
+    let map_err = ir
+        .calls
+        .iter()
+        .find(|c| c.callee.contains("from_bytes(bytes).map_err"))
+        .expect("chained map_err call");
+    assert_eq!(map_err.callee_name, "map_err");
+    assert_eq!(
+        map_err.receiver.as_deref(),
+        Some("ironoak_grammar::OwnedGrammar::from_bytes(bytes)")
+    );
+
+    let baz = ir
+        .calls
+        .iter()
+        .find(|c| c.callee_name == "baz")
+        .expect("mid-path turbofish baz call");
+    assert_eq!(baz.receiver.as_deref(), Some("foo::bar"));
+
+    let e_call = ir
+        .calls
+        .iter()
+        .find(|c| c.callee.contains("a.b(c::d).e"))
+        .expect("chained e call");
+    assert_eq!(e_call.callee_name, "e");
+    assert_eq!(e_call.receiver.as_deref(), Some("a.b(c::d)"));
+}
+
+#[test]
+fn cfg_lowers_tail_match_and_branches_inside_loops() {
+    use ironoak_ir::{BlockKind, WorkspaceIr, eval_dsl};
+
+    let src = r#"
+fn tail_match(x: i32) -> i32 {
+    match x {
+        -1 => return -1,
+        _ => {}
+    }
+
+    match x {
+        0 => 1,
+        1 => {
+            if x > 0 { 2 } else { 3 }
+        }
+        2 => 4,
+        _ => 5,
+    }
+}
+
+fn loop_with_return(items: &[i32]) -> i32 {
+    for &item in items {
+        if item > 10 {
+            return item;
+        }
+    }
+    0
+}
+"#;
+    let ir = lower_source(FileId(0), "src/cfg_test.rs", "rust", src).unwrap();
+    assert_eq!(ir.parse_errors, 0, "fixture should parse cleanly");
+
+    let tail_sym = ir
+        .symbols
+        .iter()
+        .find(|s| s.name == "tail_match")
+        .expect("tail_match symbol");
+    let tail_cfg = ir
+        .cfgs
+        .iter()
+        .find(|c| c.symbol == tail_sym.id)
+        .expect("tail_match cfg");
+    assert!(
+        tail_cfg.blocks.len() >= 5,
+        "expected tail match to lower into >=5 blocks, got {}",
+        tail_cfg.blocks.len()
+    );
+
+    let loop_sym = ir
+        .symbols
+        .iter()
+        .find(|s| s.name == "loop_with_return")
+        .expect("loop_with_return symbol");
+    let loop_cfg = ir
+        .cfgs
+        .iter()
+        .find(|c| c.symbol == loop_sym.id)
+        .expect("loop_with_return cfg");
+    assert!(
+        loop_cfg
+            .blocks
+            .iter()
+            .any(|b| b.kind == BlockKind::LoopHeader),
+        "expected LoopHeader block"
+    );
+    assert!(
+        loop_cfg.blocks.iter().any(|b| b.kind == BlockKind::Branch),
+        "expected Branch block inside loop body"
+    );
+    assert!(
+        loop_cfg.blocks.iter().any(|b| b.kind == BlockKind::Return),
+        "expected Return block inside loop body"
+    );
+
+    let ws = WorkspaceIr::new(vec![ir]);
+    let res = eval_dsl(
+        &ws,
+        r#"query q: match symbol where name == "tail_match" select cfg_blocks, cyclomatic"#,
+    )
+    .unwrap();
+    assert_eq!(res[0].matches.len(), 1);
+    let fields: std::collections::HashMap<&str, &str> = res[0].matches[0]
+        .fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert!(
+        fields["cfg_blocks"].parse::<usize>().unwrap() >= 5,
+        "unexpected cfg_blocks: {fields:?}"
+    );
+    assert!(
+        fields["cyclomatic"].parse::<usize>().unwrap() >= 3,
+        "unexpected cyclomatic: {fields:?}"
+    );
+}

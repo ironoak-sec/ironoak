@@ -754,3 +754,183 @@ impl Ctx {
         }
     );
 }
+
+#[test]
+fn rust_free_call_inside_impl_does_not_shadow_with_method() {
+    let src = r#"
+fn lit_or_id(x: i32) -> i32 {
+    x + 1
+}
+
+struct Ctx;
+
+impl Ctx {
+    fn lit_or_id(&self, x: i32) -> i32 {
+        lit_or_id(x)
+    }
+}
+"#;
+    let file = lower_source(FileId(0), "src/lib.rs", "rust", src).unwrap();
+    assert_eq!(file.parse_errors, 0);
+    let ws = WorkspaceIr::new(vec![file]);
+
+    let free_fn = ws
+        .file(FileId(0))
+        .unwrap()
+        .symbols
+        .iter()
+        .find(|s| s.name == "lit_or_id" && s.parent.is_none())
+        .expect("free lit_or_id")
+        .id;
+    let call = find_call(&ws, FileId(0), "lit_or_id");
+    assert_eq!(
+        ws.call_target(FileId(0), call),
+        &CallTarget::Internal(FileId(0), free_fn),
+        "unqualified `lit_or_id(x)` inside `impl Ctx` must resolve to free fn, not `Ctx::lit_or_id`"
+    );
+}
+
+#[test]
+fn use_super_star_does_not_cause_self_link_on_delegated_field_call() {
+    let src = r#"
+struct Error(Inner);
+struct Inner;
+
+impl Error {
+    fn fmt(&self, out: &mut String) {
+        self.0.fmt(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+}
+"#;
+    let file = lower_source(FileId(0), "crates/core/src/lib.rs", "rust", src).unwrap();
+    assert_eq!(file.parse_errors, 0);
+    let ws = WorkspaceIr::new(vec![file]);
+
+    let call = find_call(&ws, FileId(0), "self.0.fmt");
+    assert_eq!(
+        ws.call_target(FileId(0), call),
+        &CallTarget::External {
+            import: None,
+            module: None,
+        },
+        "`self.0.fmt` must not self-link to `Error::fmt` even with `use super::*;`"
+    );
+}
+
+#[test]
+fn cross_crate_qualified_static_call_resolves_to_named_type() {
+    let grammar = lower_source(
+        FileId(0),
+        "crates/grammar/src/codec.rs",
+        "rust",
+        r#"
+pub struct OwnedGrammar;
+
+impl OwnedGrammar {
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let _ = bytes;
+        Some(Self)
+    }
+}
+"#,
+    )
+    .unwrap();
+    let host = lower_source(
+        FileId(1),
+        "crates/host/src/lib.rs",
+        "rust",
+        r#"
+pub struct PrecompiledGrammar;
+
+impl PrecompiledGrammar {
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let _ = bytes;
+        Some(Self)
+    }
+}
+
+pub fn load(bytes: &[u8]) {
+    let _ = ironoak_grammar::OwnedGrammar::from_bytes(bytes);
+    let _ = PrecompiledGrammar::from_bytes(bytes);
+}
+"#,
+    )
+    .unwrap();
+    let ws = WorkspaceIr::new(vec![grammar, host]);
+
+    let owned_from_bytes = ws
+        .file(FileId(0))
+        .unwrap()
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "OwnedGrammar::from_bytes")
+        .expect("OwnedGrammar::from_bytes")
+        .id;
+    let precompiled_from_bytes = ws
+        .file(FileId(1))
+        .unwrap()
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "PrecompiledGrammar::from_bytes")
+        .expect("PrecompiledGrammar::from_bytes")
+        .id;
+
+    let cross_call = find_call(&ws, FileId(1), "ironoak_grammar::OwnedGrammar::from_bytes");
+    assert_eq!(
+        ws.call_target(FileId(1), cross_call),
+        &CallTarget::Internal(FileId(0), owned_from_bytes),
+        "cross-crate qualified static call must resolve to OwnedGrammar::from_bytes"
+    );
+
+    let local_call = find_call(&ws, FileId(1), "PrecompiledGrammar::from_bytes");
+    assert_eq!(
+        ws.call_target(FileId(1), local_call),
+        &CallTarget::Internal(FileId(1), precompiled_from_bytes)
+    );
+}
+
+#[test]
+fn rust_cross_file_free_call_inside_method_skips_same_name_methods() {
+    let helpers = lower_source(
+        FileId(0),
+        "crates/hir/src/universal/helpers.rs",
+        "rust",
+        r#"
+pub(super) fn lit_or_id(x: i32) -> i32 {
+    x + 1
+}
+"#,
+    )
+    .unwrap();
+    let mod_rs = lower_source(
+        FileId(1),
+        "crates/hir/src/universal/mod.rs",
+        "rust",
+        r#"
+struct Ctx;
+
+impl Ctx {
+    pub fn lit_or_id(self, x: i32) -> i32 {
+        lit_or_id(x)
+    }
+}
+"#,
+    )
+    .unwrap();
+    assert_eq!(helpers.parse_errors, 0);
+    assert_eq!(mod_rs.parse_errors, 0);
+    let ws = WorkspaceIr::new(vec![helpers, mod_rs]);
+
+    let free_fn = find_sym(&ws, FileId(0), "lit_or_id");
+    let call = find_call(&ws, FileId(1), "lit_or_id");
+    assert_eq!(
+        ws.call_target(FileId(1), call),
+        &CallTarget::Internal(FileId(0), free_fn),
+        "unqualified `lit_or_id(x)` in mod.rs must resolve to helpers.rs free fn, not Ambiguous with Ctx::lit_or_id"
+    );
+}

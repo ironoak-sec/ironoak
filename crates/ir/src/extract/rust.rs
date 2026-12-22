@@ -1045,11 +1045,36 @@ fn scan_macro_group<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, group: NodeRef<'t, 'g>
 }
 
 fn strip_turbofish(s: &str) -> String {
-    if let Some(pos) = s.find("::<") {
-        s[..pos].trim().to_string()
-    } else {
-        s.to_string()
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"::<") {
+            let mut depth = 1usize;
+            i += 3;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i..].starts_with(b"->") {
+                    i += 2;
+                    continue;
+                }
+                match bytes[i] {
+                    b'<' => depth += 1,
+                    b'>' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if depth > 0 {
+                break;
+            }
+        } else if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
     }
+    out.trim().to_string()
 }
 
 fn find_ident_child<'t, 'g>(node: NodeRef<'t, 'g>) -> Option<NodeRef<'t, 'g>> {

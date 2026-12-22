@@ -17,6 +17,13 @@ pub(crate) struct ResolvedIndices {
     pub(crate) resolved_callers_by_sym: HashMap<(FileId, SymbolId), Vec<(FileId, CallId)>>,
 }
 
+fn has_implicit_this(lang: &str) -> bool {
+    matches!(
+        lang,
+        "java" | "csharp" | "cpp" | "kotlin" | "swift" | "ruby"
+    )
+}
+
 pub(crate) fn build_workspace_indices(files: &[FileIr]) -> ResolvedIndices {
     let mut symbols_by_name: HashMap<String, Vec<(FileId, SymbolId)>> = HashMap::new();
     let mut calls_by_callee: HashMap<String, Vec<(FileId, CallId)>> = HashMap::new();
@@ -122,7 +129,7 @@ pub(crate) fn build_workspace_indices(files: &[FileIr]) -> ResolvedIndices {
                     import_targets.get(&(file.file, imp.id))
             {
                 for &fid in targets {
-                    if scope_file_set.insert(fid) {
+                    if fid != file.file && scope_file_set.insert(fid) {
                         scope_files.push(fid);
                     }
                 }
@@ -1343,7 +1350,7 @@ impl<'a> Resolver<'a> {
             }
             let cands = if !same_crate.is_empty() {
                 same_crate
-            } else if caller_crate.is_some() {
+            } else if caller_crate.is_some() && !recv.contains("::") {
                 Vec::new()
             } else if !same_lang.is_empty() {
                 same_lang
@@ -1354,7 +1361,9 @@ impl<'a> Resolver<'a> {
                 return Some(finalize_candidates(cands));
             }
         }
-        if !self.workspace_types.contains(leaf) {
+        if !self.workspace_types.contains(leaf)
+            || enclosing_type_name(file, call.enclosing_symbol) != Some(leaf)
+        {
             return Some(CallTarget::External {
                 import: None,
                 module: Some(leaf.to_string()),
@@ -1464,12 +1473,14 @@ impl<'a> Resolver<'a> {
         }
 
         let enclosing_type = enclosing_type_name(file, call.enclosing_symbol);
+        let implicit_this = has_implicit_this(file.language);
         let mut primary = Vec::new();
         let mut secondary = Vec::new();
         for &sym in same_name_syms {
             let same_lexical = sym.parent.is_none()
                 || sym.parent == call.enclosing_symbol
-                || (enclosing_type.is_some()
+                || (implicit_this
+                    && enclosing_type.is_some()
                     && sym
                         .parent
                         .and_then(|pid| file.symbol(pid))
@@ -1739,6 +1750,14 @@ impl<'a> Resolver<'a> {
             let Some(sym) = f.symbol(sid) else {
                 continue;
             };
+            // In languages without implicit `this`, an unqualified free call `foo()` cannot
+            // target a method `Type::foo` in another file.
+            if call.receiver.is_none()
+                && !has_implicit_this(file.language)
+                && sym.kind == SymbolKind::Method
+            {
+                continue;
+            }
             // Skip private symbols in other files and non-public inherent methods on
             // unimported call-expression receivers (e.g. `chars.next().unwrap()` -> `Ctx::unwrap`).
             if fid != file.file

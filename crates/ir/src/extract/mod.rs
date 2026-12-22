@@ -566,21 +566,7 @@ impl<'t, 'g> CfgLowerer<'_, 't, 'g> {
             self.cfg.connect(cur, cond_blk, EdgeKind::Fallthrough);
             let merge_blk = self.cfg.add_block(BlockKind::Basic, span);
 
-            let mut branch_bodies = Vec::new();
-            let mut has_else = false;
-            for child in node.children() {
-                let ck = child.kind();
-                if ck.contains("else") {
-                    has_else = true;
-                }
-                if is_block_container(ck)
-                    || ck.contains("else")
-                    || ck.contains("arm")
-                    || ck.contains("case")
-                {
-                    branch_bodies.push(child);
-                }
-            }
+            let (branch_bodies, has_else) = collect_branch_bodies(node);
             if branch_bodies.is_empty() {
                 self.attach(cond_blk, span);
                 self.cfg.connect(cond_blk, merge_blk, EdgeKind::TrueBranch);
@@ -617,12 +603,40 @@ impl<'t, 'g> CfgLowerer<'_, 't, 'g> {
         if is_loop_kind(kind) {
             let hdr = self.cfg.add_block(BlockKind::LoopHeader, span);
             self.cfg.connect(cur, hdr, EdgeKind::Fallthrough);
-            let body_blk = self.cfg.add_block(BlockKind::Basic, span);
             let exit_blk = self.cfg.add_block(BlockKind::Basic, span);
-            self.cfg.connect(hdr, body_blk, EdgeKind::TrueBranch);
-            self.cfg.connect(hdr, exit_blk, EdgeKind::FalseBranch);
-            self.attach(body_blk, span);
-            self.cfg.connect(body_blk, hdr, EdgeKind::LoopBack);
+            if let Some(body) = find_loop_body(node) {
+                let body_span = self.ctx.span(body);
+                if body_span.start_byte > span.start_byte {
+                    self.attach(
+                        hdr,
+                        Span {
+                            end_byte: body_span.start_byte,
+                            ..span
+                        },
+                    );
+                }
+                if body_span.end_byte < span.end_byte {
+                    self.attach(
+                        hdr,
+                        Span {
+                            start_byte: body_span.end_byte,
+                            ..span
+                        },
+                    );
+                }
+                let body_blk = self.cfg.add_block(BlockKind::Basic, body_span);
+                self.cfg.connect(hdr, body_blk, EdgeKind::TrueBranch);
+                self.cfg.connect(hdr, exit_blk, EdgeKind::FalseBranch);
+                if let Some(end_blk) = self.lower(body_blk, body, depth + 1) {
+                    self.cfg.connect(end_blk, hdr, EdgeKind::LoopBack);
+                }
+            } else {
+                let body_blk = self.cfg.add_block(BlockKind::Basic, span);
+                self.cfg.connect(hdr, body_blk, EdgeKind::TrueBranch);
+                self.cfg.connect(hdr, exit_blk, EdgeKind::FalseBranch);
+                self.attach(body_blk, span);
+                self.cfg.connect(body_blk, hdr, EdgeKind::LoopBack);
+            }
             return Some(exit_blk);
         }
 
@@ -642,6 +656,12 @@ impl<'t, 'g> CfgLowerer<'_, 't, 'g> {
                 active = self.lower(active, child, depth + 1)?;
             }
             return Some(active);
+        }
+
+        // Peel single-child expression/precedence wrappers (e.g. Rust `bare_match_*` or
+        // `expression` chains) when they wrap a control-flow node directly.
+        if let Some(inner) = peel_single_child_to_cfg(node) {
+            return self.lower(cur, inner, depth + 1);
         }
 
         // Leaf statement/expression: attach any bindings and calls contained in this node.
@@ -677,6 +697,157 @@ fn attach_events_in_span(
     }
 }
 
+const MAX_CFG_BRANCH_ARMS: usize = 256;
+
+fn is_switch_or_match_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "match_expression" | "match_statement" | "switch_statement" | "switch_expression"
+    )
+}
+
+fn is_branch_arm_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "match_arm"
+            | "block_match_arm"
+            | "case_clause"
+            | "case_statement"
+            | "switch_clause"
+            | "switch_group"
+            | "default_clause"
+            | "switch_section"
+    )
+}
+
+fn is_branch_container_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "match_arms"
+            | "match_arm_list"
+            | "match_cases"
+            | "switch_body"
+            | "switch_block"
+            | "switch_groups"
+            | "switch_clauses"
+            | "switch_cases"
+            | "case_clauses"
+            | "compound_statement"
+            | "block_items"
+            | "non_if_statement"
+            | "statement"
+            | "matched_statement"
+            | "unconditional_matched_statement"
+    )
+}
+
+fn arm_is_default_or_else(node: NodeRef<'_, '_>) -> bool {
+    let kind = node.kind();
+    if kind.contains("else") || kind.contains("default") {
+        return true;
+    }
+    for child in node.children() {
+        let ck = child.kind();
+        if ck.contains("default") || ck == "else" {
+            return true;
+        }
+        if ck == "switch_label" && child.children().any(|gc| gc.kind().contains("default")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_branch_bodies<'t, 'g>(node: NodeRef<'t, 'g>) -> (Vec<NodeRef<'t, 'g>>, bool) {
+    let kind = node.kind();
+    let mut branch_bodies = Vec::new();
+    let mut has_else = kind == "match_expression";
+
+    if is_switch_or_match_kind(kind) {
+        let mut stack: Vec<_> = node.children().collect();
+        stack.reverse();
+        while let Some(cur) = stack.pop() {
+            if branch_bodies.len() >= MAX_CFG_BRANCH_ARMS {
+                break;
+            }
+            let ck = cur.kind();
+            if is_branch_arm_kind(ck) {
+                if arm_is_default_or_else(cur) {
+                    has_else = true;
+                }
+                branch_bodies.push(cur);
+            } else if is_branch_container_kind(ck) {
+                let mut kids: Vec<_> = cur.children().collect();
+                kids.reverse();
+                stack.extend(kids);
+            }
+        }
+        return (branch_bodies, has_else);
+    }
+
+    for child in node.children() {
+        if branch_bodies.len() >= MAX_CFG_BRANCH_ARMS {
+            break;
+        }
+        let ck = child.kind();
+        if ck.contains("else") {
+            has_else = true;
+        }
+        if is_block_container(ck)
+            || ck.contains("else")
+            || ck.contains("arm")
+            || ck.contains("case")
+        {
+            branch_bodies.push(child);
+        }
+    }
+    (branch_bodies, has_else)
+}
+
+fn find_loop_body<'t, 'g>(node: NodeRef<'t, 'g>) -> Option<NodeRef<'t, 'g>> {
+    let children: Vec<_> = node.children().collect();
+    if let Some(&b) = children.iter().rev().find(|c| is_block_container(c.kind())) {
+        return Some(b);
+    }
+    children.into_iter().rev().find(|c| {
+        matches!(
+            c.kind(),
+            "statements"
+                | "statement_list"
+                | "statement"
+                | "matched_statement"
+                | "unmatched_statement"
+                | "nonempty_statement"
+                | "simple_statement"
+        )
+    })
+}
+
+fn peel_single_child_to_cfg<'t, 'g>(node: NodeRef<'t, 'g>) -> Option<NodeRef<'t, 'g>> {
+    let mut cur = node;
+    for _ in 0..64 {
+        let mut meaningful = None;
+        let mut count = 0usize;
+        for child in cur.children() {
+            if matches!(child.kind(), ";" | ",") {
+                continue;
+            }
+            meaningful = Some(child);
+            count += 1;
+            if count > 1 {
+                return None;
+            }
+        }
+        let next = meaningful?;
+        let nk = next.kind();
+        if is_branch_kind(nk) || is_loop_kind(nk) || is_return_node(next) {
+            return Some(next);
+        }
+        cur = next;
+    }
+    None
+}
+
 fn is_branch_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -685,7 +856,9 @@ fn is_branch_kind(kind: &str) -> bool {
             | "unmatched_if_statement"
             | "matched_if_statement"
             | "match_expression"
+            | "match_statement"
             | "switch_statement"
+            | "switch_expression"
             | "selection_statement"
             | "try_statement"
     )
@@ -714,12 +887,13 @@ fn is_return_node(node: NodeRef<'_, '_>) -> bool {
     ) {
         return true;
     }
-    // Python wraps `return` / `raise` inside `(simple_statement (return) ...)`
-    if kind == "simple_statement" {
+    // Python/Java wrap `return` / `raise` inside `(simple_statement (return) ...)`,
+    // and Rust wraps `return` inside `(statement (keyword_return) ...)`.
+    if matches!(kind, "simple_statement" | "statement") {
         return node
             .children()
             .next()
-            .is_some_and(|c| matches!(c.kind(), "return" | "raise" | "throw"));
+            .is_some_and(|c| matches!(c.kind(), "return" | "keyword_return" | "raise" | "throw"));
     }
     false
 }
@@ -738,6 +912,7 @@ fn is_block_container(kind: &str) -> bool {
 
 fn is_stmt_wrapper_kind(kind: &str) -> bool {
     is_block_container(kind)
+        || is_branch_arm_kind(kind)
         || matches!(
             kind,
             "statements"
@@ -762,9 +937,12 @@ fn is_stmt_wrapper_kind(kind: &str) -> bool {
                 | "statement_node"
                 | "block_tail"
                 | "block_continuation"
+                | "bare_match_continuation"
                 | "else_clause"
                 | "elif_clauses"
                 | "elif_clause"
+                | "match_arm_value"
+                | "expression_statement"
         )
 }
 
@@ -878,16 +1056,75 @@ pub(crate) fn span_of(file: FileId, tree: &Tree<'_>, node: NodeRef<'_, '_>) -> S
 
 pub(crate) fn split_callee(callee: &str) -> (Option<String>, String) {
     let trimmed = callee.trim();
-    for sep in ["::", "->", "?.", "."] {
-        if let Some(pos) = trimmed.rfind(sep) {
-            let recv = trimmed[..pos].trim();
-            let leaf = trimmed[pos + sep.len()..].trim();
-            if !leaf.is_empty() {
-                return (
-                    (!recv.is_empty()).then(|| recv.to_string()),
-                    leaf.to_string(),
-                );
+    let bytes = trimmed.as_bytes();
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut last_sep: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
             }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
+            _ if paren_depth == 0 && bracket_depth == 0 => {
+                if bytes[i..].starts_with(b"::<") {
+                    angle_depth += 1;
+                    i += 3;
+                } else if bytes[i..].starts_with(b"->") {
+                    if angle_depth == 0 {
+                        last_sep = Some((i, 2));
+                    }
+                    i += 2;
+                } else if b == b'<'
+                    && (angle_depth > 0
+                        || (i > 0
+                            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')))
+                {
+                    angle_depth += 1;
+                    i += 1;
+                } else if b == b'>' && angle_depth > 0 {
+                    angle_depth -= 1;
+                    i += 1;
+                } else if angle_depth == 0
+                    && (bytes[i..].starts_with(b"::") || bytes[i..].starts_with(b"?."))
+                {
+                    last_sep = Some((i, 2));
+                    i += 2;
+                } else if angle_depth == 0 && b == b'.' {
+                    last_sep = Some((i, 1));
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if let Some((pos, len)) = last_sep {
+        let recv = trimmed[..pos].trim();
+        let leaf = trimmed[pos + len..].trim();
+        if !leaf.is_empty() {
+            return (
+                (!recv.is_empty()).then(|| recv.to_string()),
+                leaf.to_string(),
+            );
         }
     }
     (None, trimmed.to_string())
@@ -1334,5 +1571,38 @@ pub(crate) fn infer_syntactic_type_from_rhs(language: &str, rhs_text: &str) -> O
             is_title_case_type(&leaf).then_some(leaf)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_callee;
+
+    #[test]
+    fn split_callee_handles_chained_calls_and_generics() {
+        assert_eq!(
+            split_callee("ironoak_grammar::OwnedGrammar::from_bytes(bytes).map_err"),
+            (
+                Some("ironoak_grammar::OwnedGrammar::from_bytes(bytes)".into()),
+                "map_err".into()
+            )
+        );
+        assert_eq!(
+            split_callee("foo::bar::<Vec<u8>>::baz"),
+            (Some("foo::bar::<Vec<u8>>".into()), "baz".into())
+        );
+        assert_eq!(
+            split_callee("std::vector<int>::push_back"),
+            (Some("std::vector<int>".into()), "push_back".into())
+        );
+        assert_eq!(
+            split_callee("Foo<Fn(A) -> B>::bar"),
+            (Some("Foo<Fn(A) -> B>".into()), "bar".into())
+        );
+        assert_eq!(
+            split_callee("a?.b[c::d].e"),
+            (Some("a?.b[c::d]".into()), "e".into())
+        );
+        assert_eq!(split_callee("plain_call"), (None, "plain_call".into()));
     }
 }
