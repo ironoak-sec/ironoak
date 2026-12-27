@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use ironoak_ir::{WalkOptions, eval_dsl, lower_directory};
+use ironoak_ir::{CallTarget, WalkOptions, eval_dsl, lower_directory};
 
 fn main() -> ExitCode {
     match run() {
@@ -221,10 +221,33 @@ fn run() -> Result<u8, CliError> {
                     .and_then(|sid| file.symbol(sid))
                     .map(|s| s.qualified_name.as_str())
                     .unwrap_or("<top-level>");
+                let target_note = match ws.call_target(file.file, call.id) {
+                    CallTarget::Internal(tf, ts) => {
+                        if let Some(tf_ir) = ws.file(*tf)
+                            && let Some(ts_sym) = tf_ir.symbol(*ts)
+                        {
+                            format!("[internal -> {}::{}]", tf_ir.path, ts_sym.qualified_name)
+                        } else {
+                            "[internal]".to_string()
+                        }
+                    }
+                    CallTarget::Ambiguous(cands) => {
+                        format!("[ambiguous -> {} targets]", cands.len())
+                    }
+                    CallTarget::External {
+                        module: Some(m), ..
+                    } => format!("[external -> {m}]"),
+                    CallTarget::External { module: None, .. } => "[external]".to_string(),
+                };
                 writeln!(
                     out,
-                    "  {}:{}:{}  in {}  -> {}",
-                    file.path, call.span.start_line, call.span.start_col, enc, call.callee
+                    "  {}:{}:{}  in {}  -> {}  {}",
+                    file.path,
+                    call.span.start_line,
+                    call.span.start_col,
+                    enc,
+                    call.callee,
+                    target_note
                 )?;
             }
             0

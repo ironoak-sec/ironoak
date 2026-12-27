@@ -406,7 +406,8 @@ fn extract_call_if_present<'t, 'g>(
     {
         (kids.len() - 1, last.byte_range().start)
     } else if kids.len() >= 3
-        && ctx.text(*kids.last().unwrap()).trim() == ")"
+        && let Some(&last) = kids.last()
+        && ctx.text(last).trim() == ")"
         && let Some(pos) = kids.iter().rposition(|k| ctx.text(*k).trim() == "(")
         && pos > 0
     {

@@ -355,3 +355,150 @@ fn loop_with_return(items: &[i32]) -> i32 {
         "unexpected cyclomatic: {fields:?}"
     );
 }
+
+#[test]
+fn split_callee_handles_quoted_delimiters_and_parenthesized_field_calls() {
+    let src = r#"
+struct Holder {
+    cb: fn(usize) -> usize,
+}
+
+impl Holder {
+    fn run(&self, s: &str, xs: &[char]) {
+        let _ = "(".repeat(3);
+        let _ = s.find(['<', '[', '(']).unwrap_or(0);
+        let _ = xs.iter().position(|&c| c == '(').and_then(|i| Some(i));
+        let _ = (self.cb)(1);
+    }
+}
+"#;
+    let ir = lower_source(FileId(0), "src/quotes.rs", "rust", src).unwrap();
+    assert_eq!(ir.parse_errors, 0, "fixture should parse cleanly");
+
+    for (needle, expected_name, expected_recv) in [
+        ("repeat", "repeat", Some("\"(\"")),
+        ("unwrap_or", "unwrap_or", Some("s.find(['<', '[', '('])")),
+        (
+            "and_then",
+            "and_then",
+            Some("xs.iter().position(|&c| c == '(')"),
+        ),
+        ("(self.cb)", "cb", Some("self")),
+    ] {
+        let call = ir
+            .calls
+            .iter()
+            .find(|c| c.callee.contains(needle))
+            .unwrap_or_else(|| panic!("missing call containing `{needle}` in {:?}", ir.calls));
+        assert_eq!(
+            call.callee_name, expected_name,
+            "bad callee_name for `{}`",
+            call.callee
+        );
+        assert_eq!(
+            call.receiver.as_deref(),
+            expected_recv,
+            "bad receiver for `{}`",
+            call.callee
+        );
+    }
+}
+
+#[test]
+fn dsl_exposes_resolved_call_and_import_targets_and_caller_counts() {
+    use ironoak_ir::{WorkspaceIr, eval_dsl};
+
+    let helper = lower_source(
+        FileId(0),
+        "src/helper.rs",
+        "rust",
+        r#"
+pub fn compute(x: i32) -> i32 {
+    x * 2
+}
+"#,
+    )
+    .unwrap();
+    let main = lower_source(
+        FileId(1),
+        "src/main.rs",
+        "rust",
+        r#"
+use crate::helper::compute;
+use std::collections::HashMap;
+
+fn entry(n: i32) -> i32 {
+    let _m = HashMap::new();
+    compute(n)
+}
+"#,
+    )
+    .unwrap();
+    let ws = WorkspaceIr::new(vec![helper, main]);
+
+    let calls = eval_dsl(
+        &ws,
+        r#"query c: match call select callee_name, target_kind, target_symbol, target_file, target_module, target_count"#,
+    )
+    .unwrap();
+    let call_map: std::collections::HashMap<&str, std::collections::HashMap<&str, &str>> = calls[0]
+        .matches
+        .iter()
+        .map(|m| {
+            let fm: std::collections::HashMap<&str, &str> = m
+                .fields
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            (fm["callee_name"], fm)
+        })
+        .collect();
+    let comp = &call_map["compute"];
+    assert_eq!(comp["target_kind"], "internal");
+    assert_eq!(comp["target_symbol"], "compute");
+    assert_eq!(comp["target_file"], "src/helper.rs");
+    assert_eq!(comp["target_count"], "1");
+    let hm_new = &call_map["new"];
+    assert_eq!(hm_new["target_kind"], "external");
+    assert_eq!(hm_new["target_module"], "std::collections::HashMap");
+    assert_eq!(hm_new["target_count"], "0");
+
+    let imports = eval_dsl(
+        &ws,
+        r#"query i: match import select module, target_kind, target_count"#,
+    )
+    .unwrap();
+    let imp_map: std::collections::HashMap<&str, std::collections::HashMap<&str, &str>> = imports
+        [0]
+    .matches
+    .iter()
+    .map(|m| {
+        let fm: std::collections::HashMap<&str, &str> = m
+            .fields
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        (fm["module"], fm)
+    })
+    .collect();
+    assert_eq!(imp_map["crate::helper::compute"]["target_kind"], "internal");
+    assert_eq!(imp_map["crate::helper::compute"]["target_count"], "1");
+    assert_eq!(
+        imp_map["std::collections::HashMap"]["target_kind"],
+        "external"
+    );
+    assert_eq!(imp_map["std::collections::HashMap"]["target_count"], "0");
+
+    let syms = eval_dsl(
+        &ws,
+        r#"query s: match symbol where name == "compute" select name, resolved_callers"#,
+    )
+    .unwrap();
+    assert_eq!(syms[0].matches.len(), 1);
+    let callers_field = syms[0].matches[0]
+        .fields
+        .iter()
+        .find(|(k, _)| k == "resolved_callers")
+        .unwrap();
+    assert_eq!(callers_field.1, "1");
+}

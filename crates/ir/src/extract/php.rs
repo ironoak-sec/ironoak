@@ -242,8 +242,10 @@ fn extract_call_if_present<'t, 'g>(
     depth: u32,
 ) -> bool {
     let kids: Vec<_> = node.children().collect();
-    if kids.len() >= 2 && kids.last().is_some_and(|k| k.kind() == "arguments") {
-        let args_node = *kids.last().unwrap();
+    if kids.len() >= 2
+        && let Some(&args_node) = kids.last()
+        && args_node.kind() == "arguments"
+    {
         let callee_end = args_node.byte_range().start;
         let callee_start = node.byte_range().start;
         for &k in &kids[..kids.len() - 1] {

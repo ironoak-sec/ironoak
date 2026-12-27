@@ -430,6 +430,8 @@ static DEFAULT_EXTERNAL_CALL: CallTarget = CallTarget::External {
     module: None,
 };
 
+static DEFAULT_EXTERNAL_IMPORT: ImportTarget = ImportTarget::External;
+
 /// Multi-file semantic index over a workspace or repository.
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceIr {
@@ -479,6 +481,13 @@ impl WorkspaceIr {
             .unwrap_or(ImportTarget::External)
     }
 
+    /// Borrowed resolved target of an import directive (zero-allocation).
+    pub fn import_target_ref(&self, file_id: FileId, import_id: ImportId) -> &ImportTarget {
+        self.import_targets
+            .get(&(file_id, import_id))
+            .unwrap_or(&DEFAULT_EXTERNAL_IMPORT)
+    }
+
     /// All imports in `file_id` that resolved to one or more workspace files.
     pub fn internal_imports(&self, file_id: FileId) -> Vec<(ImportId, Vec<FileId>)> {
         let Some(file) = self.file(file_id) else {
@@ -520,6 +529,14 @@ impl WorkspaceIr {
             .get(&(file_id, sym_id))
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Borrowed slice of call sites that resolved to `(file_id, sym_id)` (zero-allocation).
+    pub fn resolved_callers_slice(&self, file_id: FileId, sym_id: SymbolId) -> &[(FileId, CallId)] {
+        self.resolved_callers_by_sym
+            .get(&(file_id, sym_id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// All call sites in `file_id` that resolved as external.

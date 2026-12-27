@@ -1054,16 +1054,126 @@ pub(crate) fn span_of(file: FileId, tree: &Tree<'_>, node: NodeRef<'_, '_>) -> S
     }
 }
 
+fn skip_quoted_literal(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+    let mut j = start + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == quote {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn skip_raw_rust_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes[start] != b'r' {
+        return None;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let valid_prefix = start == 0
+        || !is_ident(bytes[start - 1])
+        || (bytes[start - 1] == b'b' && (start == 1 || !is_ident(bytes[start - 2])));
+    if !valid_prefix {
+        return None;
+    }
+    let mut hashes = 0usize;
+    while bytes.get(start + 1 + hashes) == Some(&b'#') {
+        hashes += 1;
+    }
+    if bytes.get(start + 1 + hashes) != Some(&b'"') {
+        return None;
+    }
+    let mut j = start + 2 + hashes;
+    while j < bytes.len() {
+        if bytes[j] == b'"'
+            && j + 1 + hashes <= bytes.len()
+            && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#')
+        {
+            return Some(j + 1 + hashes);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    for _ in 0..16 {
+        let t = s.trim();
+        let bytes = t.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+            return t;
+        }
+        let mut depth = 0usize;
+        let mut i = 0usize;
+        let mut wraps_all = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'r'
+                && let Some(end) = skip_raw_rust_string(bytes, i)
+            {
+                i = end;
+                continue;
+            }
+            if matches!(b, b'"' | b'\'' | b'`')
+                && let Some(end) = skip_quoted_literal(bytes, i, b)
+            {
+                i = end;
+                continue;
+            }
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    wraps_all = i == bytes.len() - 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if wraps_all {
+            s = &t[1..bytes.len() - 1];
+        } else {
+            return t;
+        }
+    }
+    s.trim()
+}
+
 pub(crate) fn split_callee(callee: &str) -> (Option<String>, String) {
-    let trimmed = callee.trim();
+    let trimmed = strip_outer_parens(callee.trim()).trim();
     let bytes = trimmed.as_bytes();
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
     let mut angle_depth = 0usize;
     let mut last_sep: Option<(usize, usize)> = None;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'r'
+            && let Some(end) = skip_raw_rust_string(bytes, i)
+        {
+            i = end;
+            continue;
+        }
+        if matches!(b, b'"' | b'`')
+            && let Some(end) = skip_quoted_literal(bytes, i, b)
+        {
+            i = end;
+            continue;
+        }
+        if b == b'\''
+            && angle_depth == 0
+            && let Some(end) = skip_quoted_literal(bytes, i, b)
+        {
+            i = end;
+            continue;
+        }
         match b {
             b'(' => {
                 paren_depth += 1;
@@ -1081,7 +1191,15 @@ pub(crate) fn split_callee(callee: &str) -> (Option<String>, String) {
                 bracket_depth = bracket_depth.saturating_sub(1);
                 i += 1;
             }
-            _ if paren_depth == 0 && bracket_depth == 0 => {
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            _ if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
                 if bytes[i..].starts_with(b"::<") {
                     angle_depth += 1;
                     i += 3;
@@ -1604,5 +1722,40 @@ mod tests {
             (Some("a?.b[c::d]".into()), "e".into())
         );
         assert_eq!(split_callee("plain_call"), (None, "plain_call".into()));
+        assert_eq!(
+            split_callee(r#"ks.iter().rposition(|x| cx.trim(*x) == "(").and_then"#),
+            (
+                Some(r#"ks.iter().rposition(|x| cx.trim(*x) == "(")"#.into()),
+                "and_then".into()
+            )
+        );
+        assert_eq!(
+            split_callee(r#""(".repeat"#),
+            (Some(r#""(""#.into()), "repeat".into())
+        );
+        assert_eq!(
+            split_callee("s.find(['<', '[', '(']).unwrap_or"),
+            (Some("s.find(['<', '[', '('])".into()), "unwrap_or".into())
+        );
+        assert_eq!(
+            split_callee("(self.is_sanitizer_call)"),
+            (Some("self".into()), "is_sanitizer_call".into())
+        );
+        assert_eq!(
+            split_callee("Foo::<'a, 'b>::bar"),
+            (Some("Foo::<'a, 'b>".into()), "bar".into())
+        );
+        assert_eq!(
+            split_callee(r##"r#"a(b["#.trim"##),
+            (Some(r##"r#"a(b["#"##.into()), "trim".into())
+        );
+        assert_eq!(
+            split_callee("match v { _ => R { f: v } }.method"),
+            (Some("match v { _ => R { f: v } }".into()), "method".into())
+        );
+        assert_eq!(
+            split_callee(r#"(")").foo"#),
+            (Some(r#"(")")"#.into()), "foo".into())
+        );
     }
 }

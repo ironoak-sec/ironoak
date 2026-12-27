@@ -1573,7 +1573,7 @@ fn cmp_ints(a: &RuntimeVal<'_>, b: &RuntimeVal<'_>) -> Option<std::cmp::Ordering
 }
 
 fn eval_value<'a>(
-    ws: &WorkspaceIr,
+    ws: &'a WorkspaceIr,
     file: &'a FileIr,
     entity: Entity<'a>,
     expr: &'a ValueExpr,
@@ -1602,7 +1602,7 @@ fn eval_value<'a>(
 }
 
 fn eval_field<'a>(
-    ws: &WorkspaceIr,
+    ws: &'a WorkspaceIr,
     file: &'a FileIr,
     entity: Entity<'a>,
     field: &str,
@@ -1685,12 +1685,60 @@ fn eval_field<'a>(
             "is_async" => RuntimeVal::Bool(sym.modifiers.has_name("async")),
             "is_test" => RuntimeVal::Bool(sym.modifiers.has_name("test")),
             "is_exported" => RuntimeVal::Bool(sym.modifiers.has_name("exported")),
+            "resolved_callers" => {
+                RuntimeVal::Int(ws.resolved_callers_slice(file.file, sym.id).len() as i64)
+            }
             _ => RuntimeVal::Null,
         },
         Entity::Call(call) => match field {
             "callee" => RuntimeVal::Str(Cow::Borrowed(call.callee.as_str())),
             "callee_name" => RuntimeVal::Str(Cow::Borrowed(call.callee_name.as_str())),
             "receiver" => RuntimeVal::Str(Cow::Borrowed(call.receiver.as_deref().unwrap_or(""))),
+            "target_kind" => {
+                let kind = match ws.call_target(file.file, call.id) {
+                    crate::model::CallTarget::Internal(_, _) => "internal",
+                    crate::model::CallTarget::Ambiguous(_) => "ambiguous",
+                    crate::model::CallTarget::External { .. } => "external",
+                };
+                RuntimeVal::Str(Cow::Borrowed(kind))
+            }
+            "target_symbol" => {
+                let name = match ws.call_target(file.file, call.id) {
+                    crate::model::CallTarget::Internal(tf, ts) => ws
+                        .file(*tf)
+                        .and_then(|f| f.symbol(*ts))
+                        .map(|s| s.qualified_name.as_str())
+                        .unwrap_or(""),
+                    _ => "",
+                };
+                RuntimeVal::Str(Cow::Borrowed(name))
+            }
+            "target_file" => {
+                let path = match ws.call_target(file.file, call.id) {
+                    crate::model::CallTarget::Internal(tf, _) => {
+                        ws.file(*tf).map(|f| f.path.as_str()).unwrap_or("")
+                    }
+                    _ => "",
+                };
+                RuntimeVal::Str(Cow::Borrowed(path))
+            }
+            "target_module" => {
+                let module = match ws.call_target(file.file, call.id) {
+                    crate::model::CallTarget::External { module, .. } => {
+                        module.as_deref().unwrap_or("")
+                    }
+                    _ => "",
+                };
+                RuntimeVal::Str(Cow::Borrowed(module))
+            }
+            "target_count" => {
+                let count = match ws.call_target(file.file, call.id) {
+                    crate::model::CallTarget::Internal(_, _) => 1,
+                    crate::model::CallTarget::Ambiguous(cands) => cands.len() as i64,
+                    crate::model::CallTarget::External { .. } => 0,
+                };
+                RuntimeVal::Int(count)
+            }
             "arg_count" => RuntimeVal::Int(call.args.len() as i64),
             "args" => RuntimeVal::Str(Cow::Owned(
                 call.args
@@ -1733,6 +1781,20 @@ fn eval_field<'a>(
                     .join(","),
             )),
             "line" => RuntimeVal::Int(imp.span.start_line as i64),
+            "target_kind" => {
+                let kind = match ws.import_target_ref(file.file, imp.id) {
+                    crate::model::ImportTarget::Internal(_) => "internal",
+                    crate::model::ImportTarget::External => "external",
+                };
+                RuntimeVal::Str(Cow::Borrowed(kind))
+            }
+            "target_count" => {
+                let count = match ws.import_target_ref(file.file, imp.id) {
+                    crate::model::ImportTarget::Internal(files) => files.len() as i64,
+                    crate::model::ImportTarget::External => 0,
+                };
+                RuntimeVal::Int(count)
+            }
             _ => RuntimeVal::Null,
         },
         Entity::Binding(b) => match field {

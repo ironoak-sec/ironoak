@@ -669,7 +669,11 @@ fn extract_call_if_present<'t, 'g>(
     depth: u32,
 ) -> bool {
     let kids: Vec<_> = node.children().collect();
-    if kids.len() >= 3 && ctx.text(kids[1]) == "(" && ctx.text(*kids.last().unwrap()) == ")" {
+    if kids.len() >= 3
+        && let Some(&last) = kids.last()
+        && ctx.text(kids[1]) == "("
+        && ctx.text(last) == ")"
+    {
         let callee_node = kids[0];
         walk(ctx, callee_node, depth);
         let mut args = Vec::new();

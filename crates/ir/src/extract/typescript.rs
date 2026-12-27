@@ -525,11 +525,13 @@ fn extract_assignment<'t, 'g>(
 
 fn extract_call<'t, 'g>(ctx: &mut ExtractCtx<'t, 'g>, node: NodeRef<'t, 'g>, depth: u32) {
     let kids: Vec<_> = node.children().collect();
+    let Some(&args_node) = kids.last() else {
+        return;
+    };
     if kids.len() < 2 {
         return;
     }
     let callee_node = kids[0];
-    let args_node = *kids.last().unwrap();
     walk(ctx, callee_node, false, depth);
     walk(ctx, args_node, false, depth);
     let callee = ctx.text(callee_node).trim().to_string();

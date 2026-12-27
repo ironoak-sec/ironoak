@@ -703,12 +703,12 @@ fn extract_call_if_present<'t, 'g>(
     }
     // Pattern 2: `recv.method(args)` or `recv.method::<T>(args)` -> [recv, ".", method, (turbofish)?, arguments]
     if kids.len() >= 4
-        && kids.last().is_some_and(|k| k.kind() == "arguments")
+        && let Some(&args_node) = kids.last()
+        && args_node.kind() == "arguments"
         && ctx.text(kids[1]) == "."
     {
         let recv = kids[0];
         let method = kids[2];
-        let args_node = *kids.last().unwrap();
         walk(ctx, recv, &[], depth);
         walk(ctx, args_node, &[], depth);
         let callee = format!("{}.{}", ctx.text(recv).trim(), ctx.text(method).trim());

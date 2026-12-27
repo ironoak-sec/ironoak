@@ -312,11 +312,13 @@ fn extract_assignment<'t, 'g>(
     depth: u32,
 ) -> bool {
     let kids: Vec<_> = node.children().collect();
+    let Some(&rhs) = kids.last() else {
+        return false;
+    };
     if kids.len() < 2 {
         return false;
     }
     let lhs = kids[0];
-    let rhs = *kids.last().unwrap();
     walk(ctx, lhs, &[], depth);
     let call_mark = ctx.call_mark();
     walk(ctx, rhs, &[], depth);
@@ -354,7 +356,11 @@ fn extract_call_if_present<'t, 'g>(
 ) -> bool {
     let kids: Vec<_> = node.children().collect();
     // Python call: `[callee, "(", arguments?, ")"]` or `[callee, "(", ")"]`
-    if kids.len() >= 3 && ctx.text(kids[1]) == "(" && ctx.text(*kids.last().unwrap()) == ")" {
+    if kids.len() >= 3
+        && let Some(&last) = kids.last()
+        && ctx.text(kids[1]) == "("
+        && ctx.text(last) == ")"
+    {
         let callee_node = kids[0];
         walk(ctx, callee_node, &[], depth);
         let mut args = Vec::new();

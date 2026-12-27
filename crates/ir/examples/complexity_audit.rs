@@ -184,14 +184,72 @@ fn enclosing_at_byte(file: &FileIr, byte: u32) -> String {
         .unwrap_or_else(|| "<top>".to_string())
 }
 
-fn has_depth_param(file: &FileIr, sym_id: SymbolId) -> bool {
-    file.symbol(sym_id).is_some_and(|s| {
+fn has_depth_guard(
+    file: &FileIr,
+    sym_id: SymbolId,
+    calls_in_sym: &[&ironoak_ir::CallSite],
+) -> bool {
+    let param_guard = file.symbol(sym_id).is_some_and(|s| {
         s.params.iter().any(|p| {
             let clean = p.trim();
             matches!(clean, "depth" | "d" | "max_depth" | "limit" | "fuel")
                 || clean.contains("depth")
         })
+    });
+    if param_guard {
+        return true;
+    }
+    if calls_in_sym
+        .iter()
+        .any(|c| matches!(c.callee_name.as_str(), "enter_depth" | "dn"))
+    {
+        return true;
+    }
+    file.bindings.iter().any(|b| {
+        b.enclosing_symbol == Some(sym_id)
+            && b.name == "cx"
+            && b.declared_type.as_deref() == Some("Ctx")
     })
+}
+
+fn receiver_root(recv: &str) -> &str {
+    recv.split(['.', ':', '?', '-'])
+        .next()
+        .unwrap_or(recv)
+        .trim_start_matches(['&', '*'])
+        .trim()
+}
+
+fn is_benign_container_op(
+    call: &ironoak_ir::CallSite,
+    binding_types: &HashMap<(Option<SymbolId>, &str), &str>,
+) -> bool {
+    let op = call.callee_name.as_str();
+    if matches!(op, "starts_with" | "ends_with") && call.args.len() == 1 && call.args[0].is_literal
+    {
+        return true;
+    }
+    let Some(recv) = call.receiver.as_deref() else {
+        return false;
+    };
+    let recv_trim = recv.trim();
+    if matches!(op, "contains" | "insert" | "remove") {
+        if op == "contains"
+            && (recv_trim.starts_with('[')
+                || (recv_trim.ends_with(')') && recv_trim.contains("..")))
+        {
+            return true;
+        }
+        let root = receiver_root(recv_trim);
+        if let Some(&ty) = binding_types
+            .get(&(call.enclosing_symbol, root))
+            .or_else(|| binding_types.get(&(None, root)))
+            && matches!(ty, "HashSet" | "HashMap" | "BTreeSet" | "BTreeMap")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn main() {
@@ -262,6 +320,15 @@ fn main() {
             }
         }
 
+        let mut binding_types: HashMap<(Option<SymbolId>, &str), &str> = HashMap::new();
+        for b in &file.bindings {
+            if let Some(ref ty) = b.declared_type {
+                binding_types
+                    .entry((b.enclosing_symbol, b.name.as_str()))
+                    .or_insert(ty.as_str());
+            }
+        }
+
         // 2 & 3. LINEAR_OP_IN_LOOP & INTERPROC_LOOP_IN_LOOP.
         for call in &file.calls {
             if in_ranges(call.span.start_byte, test_ranges) {
@@ -299,7 +366,9 @@ fn main() {
                 continue;
             }
 
-            if LINEAR_OPS.contains(&call.callee_name.as_str()) {
+            if LINEAR_OPS.contains(&call.callee_name.as_str())
+                && !is_benign_container_op(call, &binding_types)
+            {
                 findings.push(Finding {
                     crate_name: crate_name.clone(),
                     kind: "LINEAR_OP_IN_LOOP",
@@ -369,7 +438,12 @@ fn main() {
         let Some(sym) = file.symbol(sid) else {
             continue;
         };
-        if has_depth_param(file, sid) {
+        let calls_in_sym: Vec<_> = file
+            .calls
+            .iter()
+            .filter(|c| c.enclosing_symbol == Some(sid))
+            .collect();
+        if has_depth_guard(file, sid, &calls_in_sym) {
             continue;
         }
         let is_direct = targets.contains(&(fid, sid));
