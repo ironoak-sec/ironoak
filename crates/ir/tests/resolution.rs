@@ -934,3 +934,211 @@ impl Ctx {
         "unqualified `lit_or_id(x)` in mod.rs must resolve to helpers.rs free fn, not Ambiguous with Ctx::lit_or_id"
     );
 }
+
+#[test]
+fn cargo_toml_resolves_renamed_workspace_crate_imports() {
+    let abi_toml = lower_source(
+        FileId(0),
+        "crates/abi/Cargo.toml",
+        "toml",
+        r#"
+[package]
+name = "ironoak-abi"
+version = "0.1.0"
+"#,
+    )
+    .unwrap();
+    let abi_lib = lower_source(
+        FileId(1),
+        "crates/abi/src/lib.rs",
+        "rust",
+        "pub struct Node;\n",
+    )
+    .unwrap();
+    let core_lib = lower_source(
+        FileId(2),
+        "crates/core/src/lib.rs",
+        "rust",
+        "use ironoak_abi::Node;\npub fn id(n: Node) -> Node { n }\n",
+    )
+    .unwrap();
+    let ws = WorkspaceIr::new(vec![abi_toml, abi_lib, core_lib]);
+    let imp = find_import(&ws, FileId(2), "ironoak_abi::Node");
+    assert_eq!(
+        ws.import_target(FileId(2), imp),
+        ImportTarget::Internal(vec![FileId(1)])
+    );
+}
+
+#[test]
+fn rust_sibling_and_child_module_path_calls_resolve_unambiguously() {
+    let lib = lower_source(
+        FileId(0),
+        "crates/hir/src/lib.rs",
+        "rust",
+        r#"
+mod universal;
+mod flat;
+
+pub fn dispatch(flag: bool) {
+    if flag {
+        universal::lower();
+    } else {
+        flat::lower();
+    }
+}
+"#,
+    )
+    .unwrap();
+    let universal = lower_source(
+        FileId(1),
+        "crates/hir/src/universal/mod.rs",
+        "rust",
+        "pub fn lower() {}\n",
+    )
+    .unwrap();
+    let flat = lower_source(
+        FileId(2),
+        "crates/hir/src/flat.rs",
+        "rust",
+        "pub fn lower() {}\n",
+    )
+    .unwrap();
+    let ws = WorkspaceIr::new(vec![lib, universal, flat]);
+
+    let univ_fn = find_sym(&ws, FileId(1), "lower");
+    let flat_fn = find_sym(&ws, FileId(2), "lower");
+    let univ_call = find_call(&ws, FileId(0), "universal::lower");
+    let flat_call = find_call(&ws, FileId(0), "flat::lower");
+    assert_eq!(
+        ws.call_target(FileId(0), univ_call),
+        &CallTarget::Internal(FileId(1), univ_fn)
+    );
+    assert_eq!(
+        ws.call_target(FileId(0), flat_call),
+        &CallTarget::Internal(FileId(2), flat_fn)
+    );
+}
+
+#[test]
+fn rust_wildcard_scope_files_skip_methods_on_free_calls() {
+    let helpers = lower_source(
+        FileId(0),
+        "crates/hir/src/universal/helpers.rs",
+        "rust",
+        "pub(super) fn lit_or_id(x: i32) -> i32 { x + 1 }\n",
+    )
+    .unwrap();
+    let mod_rs = lower_source(
+        FileId(1),
+        "crates/hir/src/universal/mod.rs",
+        "rust",
+        r#"
+pub struct Ctx;
+impl Ctx {
+    pub fn lit_or_id(self, x: i32) -> i32 { x }
+}
+"#,
+    )
+    .unwrap();
+    let expr_rs = lower_source(
+        FileId(2),
+        "crates/hir/src/universal/expr.rs",
+        "rust",
+        r#"
+use super::*;
+use super::helpers::*;
+
+pub fn run(x: i32) -> i32 {
+    lit_or_id(x)
+}
+"#,
+    )
+    .unwrap();
+    let ws = WorkspaceIr::new(vec![helpers, mod_rs, expr_rs]);
+    let free_fn = find_sym(&ws, FileId(0), "lit_or_id");
+    let call = find_call(&ws, FileId(2), "lit_or_id");
+    assert_eq!(
+        ws.call_target(FileId(2), call),
+        &CallTarget::Internal(FileId(0), free_fn)
+    );
+}
+
+#[test]
+fn rust_struct_field_types_resolve_chained_method_calls_and_external_fields() {
+    let src = r#"
+pub enum SymbolKind {
+    Function,
+}
+impl SymbolKind {
+    pub fn as_str(self) -> &'static str { "fn" }
+}
+
+pub enum Visibility {
+    Public,
+}
+impl Visibility {
+    pub fn as_str(self) -> &'static str { "pub" }
+}
+
+pub struct Symbol {
+    pub name: String,
+    pub kind: SymbolKind,
+}
+
+pub struct Inner;
+pub struct Wrapper {
+    inner: Inner,
+}
+impl Wrapper {
+    pub fn shrink(&mut self) {
+        self.inner.shrink();
+    }
+}
+
+pub fn inspect(sym: &Symbol, w: &mut Wrapper) {
+    let _a = sym.kind.as_str();
+    let _b = sym.name.as_str();
+    w.inner.shrink();
+}
+"#;
+    let file = lower_source(FileId(0), "crates/ir/src/model.rs", "rust", src).unwrap();
+    assert_eq!(file.parse_errors, 0);
+    let ws = WorkspaceIr::new(vec![file]);
+
+    let sk_as_str = ws
+        .file(FileId(0))
+        .unwrap()
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "SymbolKind::as_str")
+        .expect("SymbolKind::as_str")
+        .id;
+
+    let kind_call = find_call(&ws, FileId(0), "sym.kind.as_str");
+    assert_eq!(
+        ws.call_target(FileId(0), kind_call),
+        &CallTarget::Internal(FileId(0), sk_as_str),
+        "sym.kind.as_str() must resolve unambiguously via Symbol.kind: SymbolKind"
+    );
+
+    let name_call = find_call(&ws, FileId(0), "sym.name.as_str");
+    assert_eq!(
+        ws.call_target(FileId(0), name_call),
+        &CallTarget::External {
+            import: None,
+            module: Some("String".into()),
+        },
+        "sym.name.as_str() must resolve as External(String) via Symbol.name: String"
+    );
+
+    let w_shrink = find_call(&ws, FileId(0), "w.inner.shrink");
+    assert_eq!(
+        ws.call_target(FileId(0), w_shrink),
+        &CallTarget::External {
+            import: None,
+            module: None,
+        },
+        "w.inner.shrink() must NOT link to Wrapper::shrink"
+    );
+}

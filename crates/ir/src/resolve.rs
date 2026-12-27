@@ -17,6 +17,37 @@ pub(crate) struct ResolvedIndices {
     pub(crate) resolved_callers_by_sym: HashMap<(FileId, SymbolId), Vec<(FileId, CallId)>>,
 }
 
+fn split_field_chain(recv: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = recv.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"->") || bytes[i..].starts_with(b"?.") {
+            let seg = recv[start..i].trim();
+            if !seg.is_empty() {
+                parts.push(seg);
+            }
+            i += 2;
+            start = i;
+        } else if bytes[i] == b'.' {
+            let seg = recv[start..i].trim();
+            if !seg.is_empty() {
+                parts.push(seg);
+            }
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    let tail = recv[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
 fn has_implicit_this(lang: &str) -> bool {
     matches!(
         lang,
@@ -97,10 +128,27 @@ pub(crate) fn build_workspace_indices(files: &[FileIr]) -> ResolvedIndices {
     }
 
     let mut workspace_types: HashSet<&str> = HashSet::new();
+    let mut field_types: HashMap<(&str, &str), Option<String>> = HashMap::new();
     for file in files {
         for sym in &file.symbols {
             if is_type_kind(sym.kind) {
                 workspace_types.insert(sym.name.as_str());
+            } else if sym.kind == SymbolKind::Field
+                && let Some(pid) = sym.parent
+                && let Some(parent) = file.symbol(pid)
+                && let Some(ref raw_ty) = sym.return_type
+                && let Some(ty) = crate::extract::extract_leaf_type_name(raw_ty)
+            {
+                match field_types.entry((parent.name.as_str(), sym.name.as_str())) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(Some(ty));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        if o.get().as_deref() != Some(ty.as_str()) {
+                            o.insert(None);
+                        }
+                    }
+                }
             }
         }
     }
@@ -111,6 +159,7 @@ pub(crate) fn build_workspace_indices(files: &[FileIr]) -> ResolvedIndices {
         symbols_by_name: &symbols_by_name,
         symbols_by_parent: &symbols_by_parent,
         workspace_types: &workspace_types,
+        field_types: &field_types,
         import_targets: &import_targets,
         path_index: &path_index,
     };
@@ -252,6 +301,59 @@ impl PathIndex {
             rust_crates: HashMap::new(),
         };
 
+        // First pass: collect Rust crate names declared in Cargo.toml (`[package]` / `[lib]`).
+        let mut cargo_crate_names: HashMap<String, Vec<String>> = HashMap::new();
+        for file in files {
+            if file.language != "toml" {
+                continue;
+            }
+            let norm = normalize_rel_path(&file.path);
+            if norm != "Cargo.toml" && !norm.ends_with("/Cargo.toml") {
+                continue;
+            }
+            let dir = parent_dir(&norm);
+            let crate_dir = if dir.is_empty() {
+                "src".to_string()
+            } else {
+                format!("{dir}/src")
+            };
+            let mut blocks: Vec<&Symbol> = file
+                .symbols
+                .iter()
+                .filter(|s| s.kind == SymbolKind::Block)
+                .collect();
+            blocks.sort_by_key(|s| s.span.start_byte);
+            for section in ["package", "lib"] {
+                let Some(pos) = blocks.iter().position(|b| b.name == section) else {
+                    continue;
+                };
+                let start = blocks[pos].span.start_byte;
+                let end = blocks
+                    .iter()
+                    .skip(pos + 1)
+                    .find(|b| b.span.start_byte > start)
+                    .map_or(u32::MAX, |b| b.span.start_byte);
+                if let Some(binding) = file.bindings.iter().find(|b| {
+                    b.name == "name" && b.span.start_byte >= start && b.span.start_byte < end
+                }) {
+                    let raw = binding
+                        .rhs_literal
+                        .as_deref()
+                        .unwrap_or(binding.rhs_text.as_str())
+                        .trim()
+                        .trim_matches('"')
+                        .trim_matches('\'');
+                    if !raw.is_empty() {
+                        let norm_name = raw.replace('-', "_");
+                        let list = cargo_crate_names.entry(crate_dir.clone()).or_default();
+                        if !list.contains(&norm_name) {
+                            list.push(norm_name);
+                        }
+                    }
+                }
+            }
+        }
+
         for file in files {
             let norm = normalize_rel_path(&file.path);
             let dir = parent_dir(&norm);
@@ -262,11 +364,24 @@ impl PathIndex {
                 let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
                 if let Some(src_pos) = segs.iter().rposition(|&s| s == "src") {
                     let crate_dir = segs[..=src_pos].join("/");
+                    let is_lib_rs = segs.ends_with(&["src", "lib.rs"]);
+                    let mut crate_names: Vec<String> = Vec::new();
                     if src_pos > 0 {
-                        let crate_name = segs[src_pos - 1].replace('-', "_");
+                        crate_names.push(segs[src_pos - 1].replace('-', "_"));
+                    }
+                    if let Some(declared) = cargo_crate_names.get(&crate_dir) {
+                        for name in declared {
+                            if !crate_names.contains(name) {
+                                crate_names.push(name.clone());
+                            }
+                        }
+                    }
+                    for crate_name in crate_names {
                         let entry = idx.rust_crates.entry(crate_name).or_default();
-                        entry.crate_dirs.push(crate_dir.clone());
-                        if segs.ends_with(&["src", "lib.rs"]) {
+                        if !entry.crate_dirs.contains(&crate_dir) {
+                            entry.crate_dirs.push(crate_dir.clone());
+                        }
+                        if is_lib_rs {
                             match entry.lib_rs {
                                 Some(existing) if existing <= file.file => {}
                                 _ => entry.lib_rs = Some(file.file),
@@ -836,6 +951,63 @@ fn resolve_rust_import(idx: &PathIndex, meta: &FileMeta, module: &str) -> Vec<Fi
     Vec::new()
 }
 
+fn resolve_rust_relative_or_crate_module(
+    idx: &PathIndex,
+    meta: &FileMeta,
+    path: &str,
+) -> Vec<FileId> {
+    let segs: Vec<&str> = path.split("::").filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let (crate_root, cur_mod) = rust_crate_context(&meta.norm_path);
+
+    // 1. Child module under current module (`universal::lower` from `src/lib.rs`).
+    for len in (1..=segs.len()).rev() {
+        let mut rel_parts: Vec<&str> = cur_mod.iter().map(String::as_str).collect();
+        rel_parts.extend(segs[..len].iter().copied());
+        let full = join_and_normalize(&crate_root, &rel_parts.join("/"));
+        let m = idx.stem_compat(&full, "rust");
+        if !m.is_empty() {
+            return m;
+        }
+    }
+
+    // 2. Sibling module under parent module (`python::extract` from `src/extract/mod.rs`).
+    if !cur_mod.is_empty() {
+        let parent_mod = &cur_mod[..cur_mod.len() - 1];
+        for len in (1..=segs.len()).rev() {
+            let mut rel_parts: Vec<&str> = parent_mod.iter().map(String::as_str).collect();
+            rel_parts.extend(segs[..len].iter().copied());
+            let full = join_and_normalize(&crate_root, &rel_parts.join("/"));
+            let m = idx.stem_compat(&full, "rust");
+            if !m.is_empty() {
+                return m;
+            }
+        }
+    }
+
+    // 3. Workspace crate lookup (`ironoak_abi::...`, `ironoak::...`).
+    let first_norm = segs[0].replace('-', "_");
+    if let Some(entry) = idx.rust_crates.get(&first_norm) {
+        if segs.len() >= 2 {
+            for crate_dir in &entry.crate_dirs {
+                for len in (2..=segs.len()).rev() {
+                    let candidate = format!("{}/{}", crate_dir, segs[1..len].join("/"));
+                    let m = idx.stem_compat(&candidate, "rust");
+                    if !m.is_empty() {
+                        return m;
+                    }
+                }
+            }
+        }
+        if let Some(lib_fid) = entry.lib_rs {
+            return vec![lib_fid];
+        }
+    }
+    Vec::new()
+}
+
 fn resolve_go_import(
     idx: &PathIndex,
     self_id: FileId,
@@ -1185,6 +1357,7 @@ fn collect_in_files(
     target_files: &[FileId],
     sym_name: &str,
     parent_filter: Option<&str>,
+    skip_methods: bool,
 ) -> Vec<(FileId, SymbolId)> {
     let mut primary = Vec::new();
     let mut secondary = Vec::new();
@@ -1195,6 +1368,9 @@ fn collect_in_files(
         let f = &files[pos];
         for sym in &f.symbols {
             if sym.name != sym_name {
+                continue;
+            }
+            if skip_methods && sym.kind == SymbolKind::Method {
                 continue;
             }
             if let Some(pf) = parent_filter
@@ -1261,6 +1437,7 @@ struct Resolver<'a> {
     symbols_by_name: &'a HashMap<String, Vec<(FileId, SymbolId)>>,
     symbols_by_parent: &'a HashMap<(&'a str, &'a str), Vec<(FileId, SymbolId)>>,
     workspace_types: &'a HashSet<&'a str>,
+    field_types: &'a HashMap<(&'a str, &'a str), Option<String>>,
     import_targets: &'a HashMap<(FileId, ImportId), ImportTarget>,
     path_index: &'a PathIndex,
 }
@@ -1291,7 +1468,7 @@ impl<'a> Resolver<'a> {
         if let Some(target) = self.resolve_static_type_receiver(file, meta, call) {
             return target;
         }
-        if let Some(target) = self.resolve_tier3a_scope_files(file_idx, call) {
+        if let Some(target) = self.resolve_tier3a_scope_files(file, file_idx, call) {
             return target;
         }
         self.resolve_tier3b_workspace(file, meta, call)
@@ -1372,7 +1549,54 @@ impl<'a> Resolver<'a> {
         None
     }
 
-    /// Resolve `recv.method(...)` using the receiver binding's syntactic `declared_type`.
+    fn lookup_parent_candidates(
+        &self,
+        file: &FileIr,
+        meta: &FileMeta,
+        type_leaf: &str,
+        callee_name: &str,
+    ) -> Option<CallTarget> {
+        let parent_locs = self.symbols_by_parent.get(&(type_leaf, callee_name))?;
+        if parent_locs.is_empty() {
+            return None;
+        }
+        let caller_crate = meta.rust_crate_root.as_deref();
+        let mut same_crate = Vec::new();
+        let mut same_lang = Vec::new();
+        let mut any = Vec::new();
+        for &(fid, sid) in parent_locs {
+            let Some(&pos) = self.file_pos_by_id.get(&fid) else {
+                continue;
+            };
+            let f = &self.files[pos];
+            if fid != file.file
+                && let Some(sym) = f.symbol(sid)
+                && sym.visibility == Visibility::Private
+            {
+                continue;
+            }
+            if languages_compatible(file.language, f.language) {
+                if let Some(cc) = caller_crate
+                    && self.path_index.meta_for(fid).rust_crate_root.as_deref() == Some(cc)
+                {
+                    same_crate.push((fid, sid));
+                }
+                same_lang.push((fid, sid));
+            }
+            any.push((fid, sid));
+        }
+        let cands = if !same_crate.is_empty() {
+            same_crate
+        } else if !same_lang.is_empty() {
+            same_lang
+        } else {
+            any
+        };
+        (!cands.is_empty()).then(|| finalize_candidates(cands))
+    }
+
+    /// Resolve `recv.method(...)` using the receiver binding's syntactic `declared_type`
+    /// and (for pure field chains like `self.kind.as_str()` or `sym.name.as_str()`) struct field types.
     fn resolve_local_receiver_type(
         &self,
         file: &FileIr,
@@ -1384,56 +1608,87 @@ impl<'a> Resolver<'a> {
         if matches!(recv, "self" | "this" | "$this" | "Self" | "cls") {
             return None;
         }
+        let is_call_chain = recv.contains('(');
+        let is_chained =
+            is_call_chain || recv.contains('.') || recv.contains("->") || recv.contains("?.");
         let root = receiver_root(recv);
-        let type_leaf = file_idx
-            .local_binding_types
-            .get(&(call.enclosing_symbol, root))
-            .or_else(|| file_idx.local_binding_types.get(&(None, root)))
-            .copied()?;
+        let root_ty = if matches!(root, "self" | "this" | "$this") {
+            enclosing_type_name(file, call.enclosing_symbol)?
+        } else {
+            file_idx
+                .local_binding_types
+                .get(&(call.enclosing_symbol, root))
+                .or_else(|| file_idx.local_binding_types.get(&(None, root)))
+                .copied()?
+        };
 
-        if let Some(parent_locs) = self
-            .symbols_by_parent
-            .get(&(type_leaf, call.callee_name.as_str()))
-            && !parent_locs.is_empty()
-        {
-            let caller_crate = meta.rust_crate_root.as_deref();
-            let mut same_crate = Vec::new();
-            let mut same_lang = Vec::new();
-            let mut any = Vec::new();
-            for &(fid, sid) in parent_locs {
-                let Some(&pos) = self.file_pos_by_id.get(&fid) else {
-                    continue;
-                };
-                let f = &self.files[pos];
-                if languages_compatible(file.language, f.language) {
-                    if let Some(cc) = caller_crate
-                        && self.path_index.meta_for(fid).rust_crate_root.as_deref() == Some(cc)
-                    {
-                        same_crate.push((fid, sid));
-                    }
-                    same_lang.push((fid, sid));
-                }
-                any.push((fid, sid));
+        if !is_chained {
+            if let Some(target) =
+                self.lookup_parent_candidates(file, meta, root_ty, &call.callee_name)
+            {
+                return Some(target);
             }
-            let cands = if !same_crate.is_empty() {
-                same_crate
-            } else if !same_lang.is_empty() {
-                same_lang
-            } else {
-                any
-            };
-            if !cands.is_empty() {
-                return Some(finalize_candidates(cands));
+            // Receiver has a known syntactic type that is not defined anywhere in the workspace
+            // (e.g. `let s = HashSet::new(); s.insert(x)`): classify as External instead of linking
+            // to an unrelated workspace method sharing the same leaf name.
+            if !self.workspace_types.contains(root_ty) {
+                return Some(CallTarget::External {
+                    import: None,
+                    module: Some(root_ty.to_string()),
+                });
             }
+            return None;
         }
 
-        // Receiver has a known syntactic type that is not defined anywhere in the workspace
-        // (e.g. `let s = HashSet::new(); s.insert(x)`): classify as External instead of linking
-        // to an unrelated workspace method sharing the same leaf name.
-        if !self.workspace_types.contains(type_leaf) {
+        if !is_call_chain {
+            let chain = split_field_chain(recv);
+            if chain.len() >= 2 && chain.len() <= 9 {
+                let mut cur_ty: &str = root_ty;
+                let mut resolved_all = true;
+                for &field in &chain[1..] {
+                    let clean_field = field.trim().trim_start_matches(['&', '*']).trim();
+                    if clean_field.is_empty() {
+                        resolved_all = false;
+                        break;
+                    }
+                    match self.field_types.get(&(cur_ty, clean_field)) {
+                        Some(Some(next_ty)) => cur_ty = next_ty.as_str(),
+                        _ => {
+                            resolved_all = false;
+                            break;
+                        }
+                    }
+                }
+                if resolved_all {
+                    if let Some(target) =
+                        self.lookup_parent_candidates(file, meta, cur_ty, &call.callee_name)
+                    {
+                        return Some(target);
+                    }
+                    if !self.workspace_types.contains(cur_ty) {
+                        return Some(CallTarget::External {
+                            import: None,
+                            module: Some(cur_ty.to_string()),
+                        });
+                    }
+                    // Known workspace type with no matching inherent/trait method in the
+                    // workspace (e.g. `w.inner.shrink()` where `Inner` has no `shrink`):
+                    // do not fall through to Tier 3b and falsely link to an unrelated type.
+                    return Some(CallTarget::External {
+                        import: None,
+                        module: None,
+                    });
+                }
+            }
+            return None;
+        }
+
+        // Call chain (e.g. `chars.next().unwrap()`): never look up `(root_ty, callee_name)`,
+        // only classify as External when `root_ty` is outside the workspace.
+        if !self.workspace_types.contains(root_ty) {
             return Some(CallTarget::External {
                 import: None,
-                module: Some(type_leaf.to_string()),
+                module: Some(root_ty.to_string()),
             });
         }
         None
@@ -1525,6 +1780,7 @@ impl<'a> Resolver<'a> {
                                     target_files,
                                     &call.callee_name,
                                     Some(pf),
+                                    false,
                                 )
                             })
                             .unwrap_or_default();
@@ -1535,6 +1791,7 @@ impl<'a> Resolver<'a> {
                                 target_files,
                                 &call.callee_name,
                                 None,
+                                false,
                             );
                         }
                         if cands.is_empty() {
@@ -1567,6 +1824,7 @@ impl<'a> Resolver<'a> {
                         &target_files,
                         &call.callee_name,
                         None,
+                        false,
                     );
                     if !cands.is_empty() {
                         return Some(finalize_candidates(cands));
@@ -1576,6 +1834,32 @@ impl<'a> Resolver<'a> {
                     import: None,
                     module: Some(recv.clone()),
                 });
+            }
+            // Relative/child/sibling module or workspace-crate path calls
+            // (e.g. `universal::lower(...)`, `python::extract(...)`, `ironoak::Error(...)`).
+            if file.language == "rust"
+                && !call.is_method
+                && !recv.contains('.')
+                && !recv.contains('(')
+            {
+                let leaf = recv.rsplit("::").next().unwrap_or(recv);
+                if !is_title_case_ident(leaf) {
+                    let target_files =
+                        resolve_rust_relative_or_crate_module(self.path_index, meta, recv);
+                    if !target_files.is_empty() {
+                        let cands = collect_in_files(
+                            self.files,
+                            self.file_pos_by_id,
+                            &target_files,
+                            &call.callee_name,
+                            None,
+                            false,
+                        );
+                        if !cands.is_empty() {
+                            return Some(finalize_candidates(cands));
+                        }
+                    }
+                }
             }
             return None;
         }
@@ -1588,8 +1872,14 @@ impl<'a> Resolver<'a> {
                 } else {
                     n.name.as_str()
                 };
-                let cands =
-                    collect_in_files(self.files, self.file_pos_by_id, target_files, lookup, None);
+                let cands = collect_in_files(
+                    self.files,
+                    self.file_pos_by_id,
+                    target_files,
+                    lookup,
+                    None,
+                    false,
+                );
                 if cands.is_empty() {
                     CallTarget::External {
                         import: Some(imp.id),
@@ -1609,12 +1899,14 @@ impl<'a> Resolver<'a> {
     /// Tier 3a: Internal wildcard imports, C# namespace imports, and C `#include`d local headers.
     fn resolve_tier3a_scope_files(
         &self,
+        file: &FileIr,
         file_idx: &FileCallIndex<'_>,
         call: &CallSite,
     ) -> Option<CallTarget> {
         if file_idx.scope_files.is_empty() {
             return None;
         }
+        let skip_methods = call.receiver.is_none() && !has_implicit_this(file.language);
         let locs = self.symbols_by_name.get(&call.callee_name)?;
         if locs.len() > file_idx.scope_files.len() * 4 {
             let cands = collect_in_files(
@@ -1623,6 +1915,7 @@ impl<'a> Resolver<'a> {
                 file_idx.scope_files,
                 &call.callee_name,
                 None,
+                skip_methods,
             );
             return (!cands.is_empty()).then(|| finalize_candidates(cands));
         }
@@ -1639,6 +1932,9 @@ impl<'a> Resolver<'a> {
             let Some(sym) = f.symbol(sid) else {
                 continue;
             };
+            if skip_methods && sym.kind == SymbolKind::Method {
+                continue;
+            }
             if is_primary_callable(sym.kind) {
                 primary.push((fid, sid));
                 if primary.len() > MAX_AMBIGUOUS_CANDIDATES {

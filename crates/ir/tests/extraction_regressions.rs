@@ -502,3 +502,36 @@ fn entry(n: i32) -> i32 {
         .unwrap();
     assert_eq!(callers_field.1, "1");
 }
+
+#[test]
+fn rust_struct_fields_extract_parent_and_return_type() {
+    let src = r#"
+pub struct Symbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub declared_type: Option<String>,
+}
+"#;
+    let ir = lower_source(FileId(0), "src/model.rs", "rust", src).unwrap();
+    assert_eq!(ir.parse_errors, 0);
+
+    let parent = ir
+        .symbols
+        .iter()
+        .find(|s| s.kind == SymbolKind::Struct && s.name == "Symbol")
+        .expect("Symbol struct");
+    let fields: Vec<(&str, &str)> = ir
+        .symbols
+        .iter()
+        .filter(|s| s.kind == SymbolKind::Field && s.parent == Some(parent.id))
+        .map(|s| (s.name.as_str(), s.return_type.as_deref().unwrap_or("")))
+        .collect();
+    assert_eq!(
+        fields,
+        vec![
+            ("name", "String"),
+            ("kind", "SymbolKind"),
+            ("declared_type", "Option<String>"),
+        ]
+    );
+}

@@ -456,20 +456,30 @@ fn extract_type_decl<'t, 'g>(
     ctx.push_symbol_context(sym_id, name);
     ctx.push_scope(ScopeKind::Type, Some(sym_id), ctx.span(node));
     for child in node.children() {
-        if child.kind() == "field"
-            && let Some(fid) = find_ident_child(child)
-        {
-            ctx.emit_symbol(
-                SymbolKind::Field,
-                ctx.text(fid).trim().to_string(),
-                rust_visibility(ctx, child),
-                SymbolModifiers::NONE,
-                ctx.span(child),
-                ctx.span(fid),
-                Vec::new(),
-                None,
-                Vec::new(),
-            );
+        if matches!(child.kind(), "fields" | "field") {
+            let fields = if child.kind() == "fields" {
+                flatten_spine(child)
+            } else {
+                vec![child]
+            };
+            for f in fields {
+                if f.kind() == "field"
+                    && let Some(fid) = find_ident_child(f)
+                {
+                    let field_ty = child_of_kind(f, "type").map(|t| ctx.text(t).trim().to_string());
+                    ctx.emit_symbol(
+                        SymbolKind::Field,
+                        ctx.text(fid).trim().to_string(),
+                        rust_visibility(ctx, f),
+                        SymbolModifiers::NONE,
+                        ctx.span(f),
+                        ctx.span(fid),
+                        Vec::new(),
+                        field_ty,
+                        Vec::new(),
+                    );
+                }
+            }
         } else {
             walk(ctx, child, &[], depth);
         }
