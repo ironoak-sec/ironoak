@@ -86,7 +86,7 @@ const ROLE_TABLES: &[(SyntaxRole, &str)] = &[
     ),
     (
         ParamList,
-        "parameters parameter_list definition_parameters prototype_parameters runtime_parameters lambda_parameters closure_parameters opt_params opt_primary_params optional_lambda_parameter_list typed_arrow_parameters receiver",
+        "parameters parameter_list definition_parameters prototype_parameters runtime_parameters setter_parameter lambda_parameters closure_parameters opt_params opt_primary_params optional_lambda_parameter_list typed_arrow_parameters receiver",
     ),
     (
         Param,

@@ -4260,3 +4260,41 @@ function f() {
             && matches!(upd.as_ref(), HirStmt::Expr { expr: HirExpr::Comma { exprs, .. }, .. } if exprs.len() == 2)
     ));
 }
+
+#[test]
+fn functions_and_methods_named_get_or_set_preserve_names_and_js_accessors_keep_property_name() {
+    let py = parse_and_lower(
+        "python",
+        "def get(url):\n    return url\ndef set(k, v):\n    return v\nclass Client:\n    def get(self, url):\n        return url\n    def set(self, k, v):\n        return v\n",
+    );
+    let py_fns: Vec<&str> = py.functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(py_fns, vec!["get", "set"]);
+    let py_cls_m: Vec<&str> = py.classes[0]
+        .methods
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(py_cls_m, vec!["get", "set"]);
+
+    let java = parse_and_lower(
+        "java",
+        "class Box { public String get() { return \"a\"; } public void set(String v) {} }",
+    );
+    let j_m: Vec<&str> = java.classes[0]
+        .methods
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(j_m, vec!["get", "set"]);
+
+    let js = parse_and_lower(
+        "javascript",
+        "class Holder { get value() { return this._v; } set value(v) { this._v = v; } get(k) { return k; } }",
+    );
+    let js_m: Vec<&str> = js.classes[0]
+        .methods
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    assert_eq!(js_m, vec!["value", "value", "get"]);
+}
